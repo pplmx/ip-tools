@@ -157,9 +157,14 @@ pub fn uri_authority(host: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Owned(host.trim().to_string());
     }
     let bare = wire_host(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(_)) => std::borrow::Cow::Owned(format!("[{bare}]")),
-        _ => std::borrow::Cow::Borrowed(bare),
+    let is_ipv6 = bare.parse::<std::net::Ipv6Addr>().is_ok()
+        || bare
+            .split_once('%')
+            .is_some_and(|(addr, zone)| !zone.is_empty() && addr.parse::<std::net::Ipv6Addr>().is_ok());
+    if is_ipv6 {
+        std::borrow::Cow::Owned(format!("[{bare}]"))
+    } else {
+        std::borrow::Cow::Borrowed(bare)
     }
 }
 
@@ -343,6 +348,11 @@ mod tests {
         // literal (RFC 3986 §3.2.2); a bare `::1` override is re-bracketed.
         assert_eq!(uri_authority("[::1]"), "[::1]");
         assert_eq!(uri_authority("::1"), "[::1]");
+        // Scoped IPv6 literals fail `IpAddr` parsing but still need brackets
+        // in a URI authority; `wire_authority` already treats them as IPv6.
+        assert_eq!(uri_authority("[fe80::1%eth0]"), "[fe80::1%eth0]");
+        assert_eq!(uri_authority("fe80::1%eth0"), "[fe80::1%eth0]");
+        assert_eq!(uri_authority_at("fe80::1%eth0", 8443), "[fe80::1%eth0]:8443");
         assert_eq!(uri_authority("vhost.example"), "vhost.example");
         assert_eq!(uri_authority("1.2.3.4"), "1.2.3.4");
     }

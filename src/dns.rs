@@ -9,7 +9,7 @@
 use crate::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, FailureKind, ProbeError, ResolverKind};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+    ConnectionConfig, LookupIpStrategy, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig, ResolverOpts,
 };
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
@@ -621,10 +621,8 @@ pub async fn doh_query(
 
     // TLS handshake to the endpoint (its hostname as SNI), then one HTTP/1.1
     // GET whose body is the DNS wire-format response.
-    let roots = (!insecure).then(crate::tls::roots);
-    let mode = roots
-        .as_ref()
-        .map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
+    let roots = (!insecure).then(crate::tls::roots_ref);
+    let mode = roots.map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
     let conn = match crate::tls::connect_to(
         SocketAddr::new(ip, eport),
         &ehost,
@@ -855,10 +853,8 @@ pub async fn dot_query(
 
     // DoT carries raw DNS over TLS (no ALPN, no HTTP): TCP connect, then a
     // rustls handshake to the endpoint hostname, then length-prefixed framing.
-    let roots = (!insecure).then(crate::tls::roots);
-    let mode = roots
-        .as_ref()
-        .map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
+    let roots = (!insecure).then(crate::tls::roots_ref);
+    let mode = roots.map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
     let conn = match crate::tls::connect_to(
         SocketAddr::new(ip, eport),
         &ehost,
@@ -1093,42 +1089,54 @@ fn validate_endpoint_host(host: &str, label: &str, endpoint: &str) -> Result<(),
 
 /// Resolve an encrypted-DNS endpoint's hostname to one connectable address
 /// (`IPv4` first), using the system resolver. `IP` literals pass through
-/// unchanged. Both family lookups share one `timeout` deadline, and an elapsed
-/// deadline is reported as `Timeout` (not a DNS lookup failure).
+/// unchanged. Both family lookups share one `timeout` deadline, query in
+/// parallel, and an elapsed deadline is reported as `Timeout` (not a DNS
+/// lookup failure).
 async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<IpAddr, ProbeError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
-    let resolver = TokioResolver::builder_tokio()
-        .map_err(|e| ProbeError {
-            kind: FailureKind::Dns,
-            message: format!("could not build resolver for DNS endpoint host: {e}"),
-        })?
-        .build()
-        .map_err(|e| ProbeError {
-            kind: FailureKind::Dns,
-            message: format!("could not build resolver for DNS endpoint host: {e}"),
-        })?;
-    let wanted = |rec: &hickory_resolver::proto::rr::Record| match rec.data {
-        RData::A(ip) => Some(IpAddr::from(*ip)),
-        RData::AAAA(ip) => Some(IpAddr::from(*ip)),
-        _ => None,
-    };
+    let mut builder = TokioResolver::builder_tokio().map_err(|e| ProbeError {
+        kind: FailureKind::Dns,
+        message: format!("could not build resolver for DNS endpoint host: {e}"),
+    })?;
+    let options = builder.options_mut();
+    options.timeout = timeout;
+    options.attempts = 1;
+    options.cache_size = 0;
+    options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+    let resolver = builder.build().map_err(|e| ProbeError {
+        kind: FailureKind::Dns,
+        message: format!("could not build resolver for DNS endpoint host: {e}"),
+    })?;
     let lookup = async {
-        if let Ok(lookup) = resolver.ipv4_lookup(host).await
-            && let Some(ip) = lookup.answers().iter().find_map(wanted)
-        {
-            return Ok(ip);
+        match resolver.lookup_ip(host).await {
+            Ok(ips) => {
+                let mut first_v6 = None;
+                for ip in ips {
+                    if ip.is_ipv4() {
+                        return Ok(ip);
+                    }
+                    first_v6.get_or_insert(ip);
+                }
+                first_v6.ok_or_else(|| ProbeError {
+                    kind: FailureKind::Dns,
+                    message: format!("DNS endpoint host {host:?} resolved to no addresses"),
+                })
+            }
+            Err(err) if err.is_nx_domain() => Err(ProbeError {
+                kind: FailureKind::Dns,
+                message: format!("DNS endpoint host {host:?} does not exist (NXDOMAIN)"),
+            }),
+            Err(hickory_resolver::net::NetError::Timeout) => Err(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
+            }),
+            Err(err) => Err(ProbeError {
+                kind: FailureKind::Dns,
+                message: format!("could not resolve DNS endpoint host {host:?} via the system resolver: {err}"),
+            }),
         }
-        if let Ok(lookup) = resolver.ipv6_lookup(host).await
-            && let Some(ip) = lookup.answers().iter().find_map(wanted)
-        {
-            return Ok(ip);
-        }
-        Err(ProbeError {
-            kind: FailureKind::Dns,
-            message: format!("could not resolve DNS endpoint host {host:?} via the system resolver"),
-        })
     };
     tokio::time::timeout(timeout, lookup).await.unwrap_or_else(|_| {
         Err(ProbeError {

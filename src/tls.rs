@@ -42,8 +42,11 @@ pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// Shared ring-backed [`rustls::crypto::CryptoProvider`].
+static PROVIDER: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::LazyLock::new(|| Arc::new(ring_provider()));
+
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(ring_provider())
+    Arc::clone(&PROVIDER)
 }
 
 // Trusted roots, loaded once per process.
@@ -58,9 +61,9 @@ static ROOTS: std::sync::LazyLock<rustls::RootCertStore> = std::sync::LazyLock::
     store
 });
 
-/// Load the system trust store once per process.
-pub(crate) fn roots() -> rustls::RootCertStore {
-    ROOTS.clone()
+/// Borrow the system trust store loaded once per process.
+pub(crate) fn roots_ref() -> &'static rustls::RootCertStore {
+    &ROOTS
 }
 
 /// Which trust configuration a TLS connection should use.
@@ -281,7 +284,14 @@ pub(crate) async fn connect_to(
 /// Perform a single TLS handshake to `destination` presenting `sni`, bounded
 /// by `timeout`, and record a complete observation.
 pub async fn probe(destination: SocketAddr, sni: &str, timeout: Duration) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Roots(&roots()), TlsProtocol::Auto).await
+    probe_impl(
+        destination,
+        sni,
+        timeout,
+        TlsMode::Roots(roots_ref()),
+        TlsProtocol::Auto,
+    )
+    .await
 }
 
 /// [`probe`] offering only the given TLS protocol version.
@@ -291,7 +301,7 @@ pub async fn probe_with_version(
     timeout: Duration,
     protocol: TlsProtocol,
 ) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Roots(&roots()), protocol).await
+    probe_impl(destination, sni, timeout, TlsMode::Roots(roots_ref()), protocol).await
 }
 
 /// [`probe`] trusting an explicit root store, for verifying TLS fixtures.

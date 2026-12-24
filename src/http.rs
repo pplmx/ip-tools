@@ -46,7 +46,7 @@ pub async fn probe(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         crate::tls::TlsProtocol::Auto,
         MAX_BODY_BYTES,
         None,
@@ -132,7 +132,7 @@ pub async fn probe_with_version(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         protocol,
         MAX_BODY_BYTES,
         None,
@@ -198,7 +198,7 @@ pub async fn probe_insecure(
 /// `--output-body` capture.
 ///
 /// `max_body_bytes` bounds the response-body read (and thus the `--output-body`
-/// write); pass the crate constant `MAX_BODY_BYTES` (1 MiB) for the default.
+/// write); pass 1 MiB (`1_048_576`) for the default.
 /// `output` is `Some(path)` to persist the bounded body verbatim (so a WAF
 /// block page, JS challenge, captive-portal prompt or API error is inspectable
 /// without re-running in curl). The observation (status/snippet/size/latency)
@@ -224,7 +224,7 @@ pub async fn probe_with_version_output(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         protocol,
         max_body_bytes,
         output,
@@ -605,7 +605,9 @@ where
     let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
     // Snapshot the probe latency before the optional file write: the capture
     // artifact is an output side effect, not part of the network round trip.
-    let latency_ms = Some(start.elapsed().as_millis() as u64);
+    // An incomplete body is a timeout/failure observation, not a successful
+    // overall latency sample.
+    let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     // Only a body that actually completed (end-of-stream or the configured
     // cap) may replace the capture. A stalled/incomplete body has `ended ==
     // false`; writing the accumulated prefix would create an empty file or

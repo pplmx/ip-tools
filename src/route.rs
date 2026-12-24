@@ -21,7 +21,8 @@ pub struct RouteHop {
     pub ttl: u8,
     /// Router address responding for this hop, if any.
     pub addr: Option<IpAddr>,
-    /// Reverse hostname of the router, if resolvable.
+    /// Reverse hostname populated by reporting/CLI layers when resolved; the
+    /// library `traceroute` leaves this `None` (it performs no reverse DNS).
     pub hostname: Option<String>,
     /// Round-trip time in milliseconds.
     pub rtt_ms: Option<u64>,
@@ -172,7 +173,7 @@ pub fn traceroute(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop
 
 #[cfg(target_os = "linux")]
 fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop>, String> {
-    let IpAddr::V4(_) = target else {
+    let IpAddr::V4(target_v4) = target else {
         return Err("route diagnostics are currently IPv4-only on Linux".to_string());
     };
 
@@ -182,6 +183,7 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
     let mut hops = Vec::new();
 
     for ttl in 1..=cfg.max_hops {
+        let mut terminal_reply = false;
         let mut hop = RouteHop {
             ttl,
             addr: None,
@@ -227,11 +229,15 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
             while std::time::Instant::now() < deadline {
                 match recv_icmp(icmp_fd.0, &mut buf, deadline) {
                     Ok(None) => break, // timeout
-                    Ok(Some((src, inner_udp_src))) => {
-                        if inner_udp_src == local_port {
+                    Ok(Some((src, reply))) => {
+                        if reply.src_port == local_port
+                            && reply.dst_port == probe_dest.port()
+                            && reply.quoted_dst == target_v4
+                        {
                             hop.addr = Some(src);
                             hop.rtt_ms = Some(start.elapsed().as_millis() as u64);
                             hop.lost = false;
+                            terminal_reply = reply.icmp_type == 3 || src == target;
                             break;
                         }
                     }
@@ -251,9 +257,11 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
         }
 
         hops.push(hop);
-        // Terminate once the destination itself answered (port-unreachable).
-        let last = hops.last().expect("hop pushed");
-        if last.addr == Some(target) && !last.lost {
+        // Stop once the destination (or a router) returned destination
+        // unreachable, or the destination itself answered a probe. Without
+        // this, a type-3 reply would be recorded as an ordinary hop and the
+        // trace would continue to `max_hops` even though it already ended.
+        if terminal_reply {
             break;
         }
     }
@@ -330,10 +338,10 @@ fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Receive one ICMP reply, returning `(source_ip, inner_udp_source_port)` or
-/// `None` on timeout. Returns the source IP directly from the socket address.
+/// Receive one ICMP reply, returning `(source_ip, decoded_reply)` or `None` on
+/// timeout. Returns the source IP directly from the socket address.
 #[cfg(target_os = "linux")]
-fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::Result<Option<(IpAddr, u16)>> {
+fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::Result<Option<(IpAddr, IcmpReply)>> {
     // SAFETY: all-zero is a valid initialized basis for the C `sockaddr_in`
     // output structure that `recvfrom` fills in below.
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -363,8 +371,8 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
         if n > 0 {
             let src_ip_raw = u32::from_be(addr.sin_addr.s_addr);
             let src = IpAddr::V4(Ipv4Addr::from(src_ip_raw));
-            if let Some((_t, src_port)) = parse_icmp_udp_src(buf, n as usize) {
-                return Ok(Some((src, src_port)));
+            if let Some(reply) = parse_icmp_reply(buf, n as usize) {
+                return Ok(Some((src, reply)));
             }
             continue;
         }
@@ -386,11 +394,23 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
     }
 }
 
-/// Parse an ICMP reply and return the offending datagram's UDP source port.
+/// Decoded ICMP error quoting one of our IPv4/UDP probes.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IcmpReply {
+    icmp_type: u8,
+    icmp_code: u8,
+    src_port: u16,
+    dst_port: u16,
+    quoted_dst: Ipv4Addr,
+}
+
+/// Parse an ICMP error and return its type/code plus the quoted UDP endpoints
+/// and destination address.
 ///
 /// Layout: `outer IP header` + `ICMP header (8)` + `offending IP header` + `UDP`.
 #[cfg(target_os = "linux")]
-const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
+const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
     if len < 28 || len > buf.len() {
         return None;
     }
@@ -399,6 +419,7 @@ const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
         return None;
     }
     let icmp_type = buf[outer_ihl];
+    let icmp_code = buf[outer_ihl + 1];
     // Time-exceeded (11) and destination-unreachable (3) echo the offending
     // datagram; anything else (e.g. echo-reply) we ignore.
     if icmp_type != 11 && icmp_type != 3 {
@@ -426,15 +447,28 @@ const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
     if udp_start + 4 > len {
         return None;
     }
+    let quoted_dst = Ipv4Addr::new(
+        buf[inner_start + 16],
+        buf[inner_start + 17],
+        buf[inner_start + 18],
+        buf[inner_start + 19],
+    );
     let src_port = u16::from_be_bytes([buf[udp_start], buf[udp_start + 1]]);
-    Some((icmp_type, src_port))
+    let dst_port = u16::from_be_bytes([buf[udp_start + 2], buf[udp_start + 3]]);
+    Some(IcmpReply {
+        icmp_type,
+        icmp_code,
+        src_port,
+        dst_port,
+        quoted_dst,
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::RouteHop;
     use super::aggregate_runs;
-    use super::parse_icmp_udp_src;
+    use super::parse_icmp_reply;
 
     #[test]
     fn aggregate_runs_saturates_answered_at_u16_max() {
@@ -481,12 +515,13 @@ mod tests {
     #[test]
     fn parses_inner_udp_source_port() {
         let p = build_icmp_time_exceeded(0x1234);
-        assert_eq!(parse_icmp_udp_src(&p, p.len()), Some((11, 0x1234)));
+        let reply = parse_icmp_reply(&p, p.len()).expect("valid ICMP reply");
         assert_eq!(
-            parse_icmp_udp_src(&p[..20], p.len()),
-            None,
-            "len must not exceed buffer"
+            (reply.icmp_type, reply.icmp_code, reply.src_port, reply.dst_port),
+            (11, 0, 0x1234, 0x829a)
         );
+        assert_eq!(reply.quoted_dst, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(parse_icmp_reply(&p[..20], p.len()), None, "len must not exceed buffer");
     }
 
     #[test]
@@ -498,17 +533,20 @@ mod tests {
         // type surfaced so the traceroute recognizes the end.
         let mut p = build_icmp_time_exceeded(0x1234);
         p[20] = 3; // type: destination unreachable
-        assert_eq!(parse_icmp_udp_src(&p, p.len()), Some((3, 0x1234)));
+        let reply = parse_icmp_reply(&p, p.len()).expect("destination unreachable");
+        assert_eq!(reply.icmp_type, 3);
+        assert_eq!(reply.src_port, 0x1234);
+        assert_eq!(reply.dst_port, 0x829a);
     }
 
     #[test]
     fn rejects_non_icmp_types() {
         let mut p = build_icmp_time_exceeded(0x1234);
         p[20] = 0; // echo reply
-        assert_eq!(parse_icmp_udp_src(&p, p.len()), None);
+        assert_eq!(parse_icmp_reply(&p, p.len()), None);
         // A redirect (type 5) also carries no offending datagram to act on.
         p[20] = 5;
-        assert_eq!(parse_icmp_udp_src(&p, p.len()), None);
+        assert_eq!(parse_icmp_reply(&p, p.len()), None);
     }
 
     #[test]
@@ -520,16 +558,16 @@ mod tests {
         // IP starts at index 28: version nibble at 28, protocol at 37.
         let mut no_udp = build_icmp_time_exceeded(0x1234);
         no_udp[37] = 1; // inner protocol: ICMP instead of UDP
-        assert_eq!(parse_icmp_udp_src(&no_udp, no_udp.len()), None);
+        assert_eq!(parse_icmp_reply(&no_udp, no_udp.len()), None);
 
         let mut no_ipv4 = build_icmp_time_exceeded(0x1234);
         no_ipv4[28] = (no_ipv4[28] & 0x0f) | 0x60; // inner version: 6 instead of 4
-        assert_eq!(parse_icmp_udp_src(&no_ipv4, no_ipv4.len()), None);
+        assert_eq!(parse_icmp_reply(&no_ipv4, no_ipv4.len()), None);
     }
 
     #[test]
     fn rejects_short_buffers() {
-        assert_eq!(parse_icmp_udp_src(&[0u8; 8], 8), None);
+        assert_eq!(parse_icmp_reply(&[0u8; 8], 8), None);
     }
 
     #[test]
@@ -539,11 +577,11 @@ mod tests {
         // header bytes. Both are malformed and must be rejected.
         let mut outer = build_icmp_time_exceeded(0x1234);
         outer[0] = 0x40; // outer IHL 0
-        assert_eq!(parse_icmp_udp_src(&outer, outer.len()), None);
+        assert_eq!(parse_icmp_reply(&outer, outer.len()), None);
 
         let mut inner = build_icmp_time_exceeded(0x1234);
         inner[28] = 0x40; // inner IHL 0
-        assert_eq!(parse_icmp_udp_src(&inner, inner.len()), None);
+        assert_eq!(parse_icmp_reply(&inner, inner.len()), None);
     }
 }
 

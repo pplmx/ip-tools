@@ -36,7 +36,7 @@ pub async fn probe(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         crate::tls::TlsProtocol::Auto,
         MAX_BODY_BYTES,
         None,
@@ -64,7 +64,7 @@ pub async fn probe_with_version(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         protocol,
         MAX_BODY_BYTES,
         None,
@@ -149,7 +149,7 @@ pub async fn probe_with_version_output(
         headers,
         body,
         timeout,
-        crate::tls::TlsMode::Roots(&crate::tls::roots()),
+        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         protocol,
         max_body_bytes,
         output,
@@ -444,7 +444,7 @@ async fn probe_impl(
     let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
     // Snapshot the probe latency before the optional file write: the capture
     // artifact is an output side effect, not part of the network round trip.
-    let latency_ms = Some(start.elapsed().as_millis() as u64);
+    let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     if ended
         && let Some(path) = body_output
         && let Err(e) = crate::http::common::write_body_to_file(path, &full_body)

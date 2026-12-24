@@ -1108,12 +1108,15 @@ impl Expectation {
             if !found {
                 let shown = body.map_or_else(|| "none".to_string(), escape_control_chars);
                 let mut reason = format!("body missing {needle:?} (snippet {shown})");
-                // The needle is matched against the bounded first-1-KiB snippet,
-                // so a "missing" needle on a larger body only means "not in the
-                // prefix". Say so, or a needle past the cap would be
-                // indistinguishable from a genuinely absent one.
-                if body_bytes.is_some_and(|n| n > SNIPPET_BODY_BYTES) {
-                    reason.push_str(" (the needle may lie beyond the 1 KiB snippet)");
+                // The needle is matched against the captured snippet (up to
+                // 1 KiB, or less when the body-read cap is lower), so a
+                // "missing" needle on a truncated body only means "not in the
+                // snippet". The snippet's trailing ellipsis also catches a
+                // capped body smaller than 1 KiB.
+                let snippet_truncated =
+                    body_bytes.is_some_and(|n| n > SNIPPET_BODY_BYTES) || body.is_some_and(|b| b.ends_with('…'));
+                if snippet_truncated {
+                    reason.push_str(" (the needle may lie beyond the captured body snippet)");
                 }
                 reasons.push(reason);
             }
@@ -2555,12 +2558,21 @@ mod tests {
             .violation(&dest, Some(200), Some("prefix"), Some(2048), false)
             .unwrap();
         assert!(
-            reason.contains("the needle may lie beyond the 1 KiB snippet"),
+            reason.contains("the needle may lie beyond the captured body snippet"),
             "a body past the snippet cap must not claim the needle is truly absent: {reason}"
+        );
+        // A lower --max-body-bytes cap can truncate below 1 KiB; the snippet
+        // ellipsis still marks the missing needle as potentially beyond it.
+        let reason = e
+            .violation(&dest, Some(200), Some("prefix…"), Some(512), false)
+            .unwrap();
+        assert!(
+            reason.contains("the needle may lie beyond the captured body snippet"),
+            "a small capped snippet must carry the caveat: {reason}"
         );
         // No body bytes observed (a bodyless response): no caveat either.
         let reason = e.violation(&dest, Some(200), None, None, false).unwrap();
-        assert!(!reason.contains("beyond the 1 KiB snippet"), "{reason}");
+        assert!(!reason.contains("beyond the captured body snippet"), "{reason}");
     }
 
     #[test]

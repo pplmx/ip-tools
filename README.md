@@ -471,9 +471,9 @@ diagnostic-relevant ones — server identity (`server`, `x-powered-by`,
 *which* server or CDN actually answered is visible in both modes.
 
 The probes also capture a **bounded textual snippet of the response body**
-(the first 1024 bytes, lossy-UTF8, with an explicit `…` when the body
-continues past that cap): the human report shows a `body content:` line and
-`--json` carries the `body_snippet` field. Because the body is what makes a
+(the first 1024 bytes, or fewer when `--max-body-bytes` is lower, lossy-UTF8,
+with an explicit `…` when the body continues past that cap): the human report
+shows a `body content:` line and `--json` carries the `body_snippet` field. Because the body is what makes a
 status code meaningful — a WAF block page, an auth/JSON error, a rate-limit
 message, a JS challenge, a captive-portal prompt — surfacing it completes the
 HTTP observation (request control, headers, status, and now content).
@@ -482,7 +482,7 @@ HTTP observation (request control, headers, status, and now content).
 full response body (bounded to the request's body-read cap) verbatim to a
 file, so an operator can inspect the actual bytes of a block page, challenge,
 or API error without re-running in curl — the in-memory report still shows
-only the 1 KiB snippet and the total byte count. The path is checked for
+only the captured snippet (up to 1 KiB) and the total byte count. The path is checked for
 writability before any probe runs **without truncating an existing file**,
 and the body is written only once a probe actually produces one — so a path
 that cannot be written fails the run up front, while a failed probe leaves a

@@ -381,7 +381,7 @@ pub(super) fn latency_instability_rules(input: &DiagnosticInput, out: &mut Vec<D
             continue;
         };
         let base = p50.max(1);
-        if p95 < 3 * base || reported.contains(&p.destination) {
+        if p95 < base.saturating_mul(3) || reported.contains(&p.destination) {
             continue;
         }
         reported.push(p.destination);
