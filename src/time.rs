@@ -4,6 +4,12 @@
 //! (`YYYY-MM-DDTHH:MM:SSZ`), so the crate keeps this arithmetic local instead of
 //! depending on a calendar crate.
 
+/// Remaining time before `deadline`, falling back to `fallback` when the
+/// deadline could not be represented (e.g. a caller supplied `Duration::MAX`).
+pub fn remaining_timeout(deadline: Option<std::time::Instant>, fallback: std::time::Duration) -> std::time::Duration {
+    deadline.map_or(fallback, |d| d.saturating_duration_since(std::time::Instant::now()))
+}
+
 /// Days since 1970-01-01 for a proleptic-Gregorian civil date (Hinnant's
 /// algorithm).
 pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

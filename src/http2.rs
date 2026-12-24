@@ -232,6 +232,7 @@ async fn probe_impl(
     body_output: Option<&std::path::Path>,
 ) -> HttpObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     // Name the protocol up front so a *failed* observation keeps its identity
     // (an h2 failure would otherwise look like a bare base and the HTTP/2 row
     // of a failing host would be mislabeled).
@@ -246,15 +247,22 @@ async fn probe_impl(
         });
     }
 
-    let conn = match crate::tls::connect_to(destination, host, crate::tls::ALPN_H2, timeout, mode, protocol).await {
-        Ok(c) => c,
-        Err(failure) => return base.with_failure(failure),
-    };
+    let connect_budget = crate::time::remaining_timeout(deadline, timeout);
+    let conn =
+        match crate::tls::connect_to(destination, host, crate::tls::ALPN_H2, connect_budget, mode, protocol).await {
+            Ok(c) => c,
+            Err(failure) => return base.with_failure(failure),
+        };
     let tls_obs = build_tls_observation(&conn, destination, host);
     // Keep the completed handshake on every later failure observation too.
     base.tls = Some(tls_obs);
 
-    let (mut send_request, connection) = match tokio::time::timeout(timeout, h2::client::handshake(conn.stream)).await {
+    let (mut send_request, connection) = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        h2::client::handshake(conn.stream),
+    )
+    .await
+    {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => return base.with_failure(http_error("HTTP/2 handshake", &e)),
         Err(_) => {
@@ -344,7 +352,8 @@ async fn probe_impl(
             send_error = Some(http_error("http/2 body send", &e));
         }
     }
-    let response = match tokio::time::timeout(timeout, response_future).await {
+    let response = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), response_future).await
+    {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             return base.with_failure(send_error.unwrap_or_else(|| http_error("http/2 response", &e)));
@@ -377,13 +386,12 @@ async fn probe_impl(
     let mut body_capped = false;
     let mut snippet: Vec<u8> = Vec::with_capacity(BODY_SNIPPET_BYTES);
     let mut full_body: Vec<u8> = Vec::new();
-    // Whole-body budget: a slow-dripping body cannot stall past --timeout.
-    // Compute the remaining budget from elapsed time so a huge library
-    // `Duration` cannot overflow `Instant + timeout`.
-    let body_start = tokio::time::Instant::now();
+    // The whole request + body exchange shares the probe's one wall-clock
+    // deadline: a slow handshake leaves less time for the body, and a
+    // slow-dripping body cannot keep extending the timeout.
     let mut cap_reached = false;
     loop {
-        let remaining = timeout.saturating_sub(body_start.elapsed());
+        let remaining = crate::time::remaining_timeout(deadline, timeout);
         if remaining.is_zero() {
             break;
         }

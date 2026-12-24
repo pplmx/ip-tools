@@ -203,6 +203,7 @@ async fn probe_impl(
     body_output: Option<&std::path::Path>,
 ) -> HttpObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     // Name the protocol up front so a *failed* observation keeps its identity:
     // the QUIC diagnostics and the QUIC-only filtering signal match on
     // `protocol == "HTTP/3"`, so a failed h3 probe that lost its protocol
@@ -249,7 +250,7 @@ async fn probe_impl(
     // connect future is driven, and is recorded on the TLS observation (the
     // h1/h2 TLS observations carry their handshake latency too).
     let handshake_start = Instant::now();
-    let quic_conn = match tokio::time::timeout(timeout, connecting).await {
+    let quic_conn = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), connecting).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             let kind = classify_quic_handshake_error(&e);
@@ -276,7 +277,12 @@ async fn probe_impl(
 
     // HTTP/3 connection over the QUIC connection.
     let h3_quinn = h3_quinn::Connection::new(quic_conn.clone());
-    let (driver, mut send_request) = match tokio::time::timeout(timeout, h3::client::new(h3_quinn)).await {
+    let (driver, mut send_request) = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        h3::client::new(h3_quinn),
+    )
+    .await
+    {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => return base.with_failure(failure(FailureKind::Http, format!("http/3 setup failed: {e}"))),
         Err(_) => {
@@ -341,7 +347,12 @@ async fn probe_impl(
         Err(e) => return base.with_failure(failure(FailureKind::Protocol, format!("could not build request: {e}"))),
     };
 
-    let req_stream = match tokio::time::timeout(timeout, send_request.send_request(request)).await {
+    let req_stream = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        send_request.send_request(request),
+    )
+    .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return base.with_failure(failure(FailureKind::Http, format!("http/3 request failed: {e}"))),
         Err(_) => {
@@ -361,7 +372,12 @@ async fn probe_impl(
     let response = {
         let upload = async {
             if let Some(bytes) = body {
-                match tokio::time::timeout(timeout, send_stream.send_data(bytes::Bytes::copy_from_slice(bytes))).await {
+                match tokio::time::timeout(
+                    crate::time::remaining_timeout(deadline, timeout),
+                    send_stream.send_data(bytes::Bytes::copy_from_slice(bytes)),
+                )
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         return Err(failure(FailureKind::Http, format!("http/3 body send failed: {e}")));
@@ -378,7 +394,7 @@ async fn probe_impl(
             // the request side never completed — blame the request, not a later
             // response timeout (which would otherwise mislabel an un-flushable
             // upload).
-            match tokio::time::timeout(timeout, send_stream.finish()).await {
+            match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), send_stream.finish()).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(e)) => Err(failure(FailureKind::Http, format!("http/3 request finish failed: {e}"))),
                 Err(_) => Err(failure(
@@ -408,7 +424,9 @@ async fn probe_impl(
 
         loop {
             if upload_done {
-                match tokio::time::timeout(timeout, &mut response_future).await {
+                match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), &mut response_future)
+                    .await
+                {
                     Ok(Ok(response)) => break response,
                     Ok(Err(err)) => {
                         // Preserve the more specific upload error when the peer
@@ -488,13 +506,12 @@ async fn probe_impl(
     let mut body_capped = false;
     let mut snippet: Vec<u8> = Vec::with_capacity(BODY_SNIPPET_BYTES);
     let mut full_body: Vec<u8> = Vec::new();
-    // Whole-body budget: a slow-dripping body cannot stall past --timeout.
-    // Compute the remaining budget from elapsed time so a huge library
-    // `Duration` cannot overflow `Instant + timeout`.
-    let body_start = tokio::time::Instant::now();
+    // The whole request + body exchange shares the probe's one wall-clock
+    // deadline: a slow handshake leaves less time for the body, and a
+    // slow-dripping body cannot keep extending the timeout.
     let mut cap_reached = false;
     loop {
-        let remaining = timeout.saturating_sub(body_start.elapsed());
+        let remaining = crate::time::remaining_timeout(deadline, timeout);
         if remaining.is_zero() {
             break;
         }

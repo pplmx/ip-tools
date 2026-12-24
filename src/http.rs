@@ -307,6 +307,7 @@ async fn probe_impl(
     body_output: Option<&std::path::Path>,
 ) -> HttpObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     let base = HttpObservation {
         protocol: Some("HTTP/1.1".to_string()),
         ..HttpObservation::base(destination, host, method, path)
@@ -314,7 +315,17 @@ async fn probe_impl(
 
     // 1. TLS handshake (HTTP/1.1 ALPN).
     let tls_obs;
-    let conn = match crate::tls::connect_to(destination, host, crate::tls::ALPN_HTTP1, timeout, mode, protocol).await {
+    let connect_budget = crate::time::remaining_timeout(deadline, timeout);
+    let conn = match crate::tls::connect_to(
+        destination,
+        host,
+        crate::tls::ALPN_HTTP1,
+        connect_budget,
+        mode,
+        protocol,
+    )
+    .await
+    {
         Ok(c) => {
             tls_obs = build_tls_observation(&c, destination, host);
             c
@@ -353,13 +364,19 @@ async fn plain_impl(
     body_output: Option<&std::path::Path>,
 ) -> HttpObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     let base = HttpObservation {
         protocol: Some("HTTP/1.1".to_string()),
         ..HttpObservation::base(destination, host, method, path)
     };
 
     // 1. Raw TCP connect (no TLS).
-    let stream = match tokio::time::timeout(timeout, TcpStream::connect(destination)).await {
+    let stream = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        TcpStream::connect(destination),
+    )
+    .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return base.with_failure(ProbeError {
@@ -423,19 +440,21 @@ where
     // HTTP-layer step can fail, so a failed request/body still carries the
     // negotiated TLS evidence the model documents.
     base.tls = tls;
+    let deadline = start.checked_add(timeout);
 
     // 2. Drive the hyper HTTP/1.1 connection.
     let handshake = hyper::client::conn::http1::handshake(io);
-    let (mut sender, connection) = match tokio::time::timeout(timeout, handshake).await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return base.with_failure(http_error("HTTP/1.1 handshake", &e)),
-        Err(_) => {
-            return base.with_failure(ProbeError {
-                kind: FailureKind::Timeout,
-                message: format!("http/1.1 handshake to {destination} timed out after {timeout:?}"),
-            });
-        }
-    };
+    let (mut sender, connection) =
+        match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), handshake).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return base.with_failure(http_error("HTTP/1.1 handshake", &e)),
+            Err(_) => {
+                return base.with_failure(ProbeError {
+                    kind: FailureKind::Timeout,
+                    message: format!("http/1.1 handshake to {destination} timed out after {timeout:?}"),
+                });
+            }
+        };
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -506,7 +525,12 @@ where
 
     // TTFB: time from sending the request to receiving the response headers.
     let ttfb_start = Instant::now();
-    let response = match tokio::time::timeout(timeout, sender.send_request(request)).await {
+    let response = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        sender.send_request(request),
+    )
+    .await
+    {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return base.with_failure(http_error("http request", &e)),
         Err(_) => {
@@ -541,17 +565,12 @@ where
     // snippet alone would force a re-run in curl to inspect a WAF page, a JS
     // challenge, a captive-portal prompt or an API error).
     let mut full_body: Vec<u8> = Vec::new();
-    // The whole body read is one operation: a deadline from the first byte so
-    // a slow-dripping body (a fresh chunk every <timeout period) cannot stall
-    // the probe past `--timeout` indefinitely — each read bounded by the same
-    // wall clock, not a separately-reset per-frame timer. Computing the
-    // remaining budget from elapsed time (rather than `Instant + timeout`)
-    // also avoids an overflow panic for a library caller passing a huge
-    // `Duration`.
-    let body_start = tokio::time::Instant::now();
+    // The whole request + body exchange shares the probe's one wall-clock
+    // deadline: a slow-dripping body cannot keep extending the timeout, and a
+    // slow handshake leaves less time for the body.
     let mut cap_reached = false;
     loop {
-        let remaining = timeout.saturating_sub(body_start.elapsed());
+        let remaining = crate::time::remaining_timeout(deadline, timeout);
         if remaining.is_zero() {
             break;
         }

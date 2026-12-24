@@ -195,6 +195,7 @@ pub(crate) async fn connect_to(
     protocol: TlsProtocol,
 ) -> Result<TlsConnection, ProbeError> {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     // Validate/encode the SNI before opening a socket: an invalid server name
     // is a caller error that must not perform network I/O (the CLI validates
     // it at parse, but library callers reach this directly).
@@ -205,7 +206,12 @@ pub(crate) async fn connect_to(
         });
     };
 
-    let stream = match tokio::time::timeout(timeout, TcpStream::connect(destination)).await {
+    let stream = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        TcpStream::connect(destination),
+    )
+    .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return Err(ProbeError {
@@ -226,7 +232,7 @@ pub(crate) async fn connect_to(
         TlsMode::Insecure => insecure_client_config(alpn, protocol),
     });
     let handshake = connector.connect(name, stream);
-    let tls_stream = match tokio::time::timeout(timeout, handshake).await {
+    let tls_stream = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), handshake).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             let kind = classify_tls_error(&e);
