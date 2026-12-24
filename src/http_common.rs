@@ -182,21 +182,33 @@ pub fn push_body_snippet(snippet: &mut Vec<u8>, data: &[u8]) {
     snippet.extend_from_slice(&data[..take]);
 }
 
+/// Result of feeding one response-body chunk through the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyCapStatus {
+    /// The retained byte count reached `max_body_bytes` with this chunk.
+    pub cap_reached: bool,
+    /// This chunk itself carried bytes beyond the remaining budget, so the
+    /// body is definitely longer than the retained cap (no extra read needed).
+    pub overflowed: bool,
+}
+
 /// Accumulate one response-body chunk into the observation, honoring the
 /// `--max-body-bytes` read cap as a **strict** bound: the chunk is truncated
 /// to the remaining budget before the snippet (and the retained `--output-body`
 /// copy, when requested) is extended, so the retained bytes — and therefore
 /// the reported `body_bytes` — can never exceed the cap even by a partial
-/// frame, and a 0-byte cap reads nothing at all. Returns `true` once the cap
-/// is reached so the caller can stop reading further frames.
+/// frame, and a 0-byte cap reads nothing at all. `overflowed` distinguishes a
+/// chunk that was truncated here from one that landed exactly on the cap; the
+/// caller reads one more frame to tell an exact-end body from a longer one.
 pub fn push_bounded_body(
     snippet: &mut Vec<u8>,
     full_body: Option<&mut Vec<u8>>,
     bytes_read: &mut u64,
     max_body_bytes: u64,
     data: &[u8],
-) -> bool {
+) -> BodyCapStatus {
     let remaining = max_body_bytes.saturating_sub(*bytes_read);
+    let overflowed = (data.len() as u64) > remaining;
     let take = (data.len() as u64).min(remaining) as usize;
     let bounded = &data[..take];
     push_body_snippet(snippet, bounded);
@@ -204,7 +216,10 @@ pub fn push_bounded_body(
     if let Some(full_body) = full_body {
         full_body.extend_from_slice(bounded);
     }
-    *bytes_read >= max_body_bytes
+    BodyCapStatus {
+        cap_reached: *bytes_read >= max_body_bytes,
+        overflowed,
+    }
 }
 
 /// Build the lossy-UTF8 text snippet from the captured bytes. Returns `None`
@@ -316,37 +331,42 @@ mod tests {
     fn cap_truncates_a_oversized_chunk_to_the_remaining_budget() {
         let mut snippet = Vec::new();
         let mut read = 0u64;
-        let capped = push_bounded_body(&mut snippet, None, &mut read, 5, b"abcdefghij");
+        let status = push_bounded_body(&mut snippet, None, &mut read, 5, b"abcdefghij");
         assert_eq!(read, 5, "only the cap budget is consumed");
         assert_eq!(snippet, b"abcde");
-        assert!(capped, "reaching the cap must flag the end");
+        assert!(status.cap_reached, "reaching the cap must flag the end");
+        assert!(status.overflowed, "the chunk itself carried bytes beyond the cap");
     }
 
     #[test]
     fn zero_cap_reads_nothing_but_is_immediately_capped() {
         let mut snippet = Vec::new();
         let mut read = 0u64;
-        let capped = push_bounded_body(&mut snippet, None, &mut read, 0, b"hello");
+        let status = push_bounded_body(&mut snippet, None, &mut read, 0, b"hello");
         assert_eq!(read, 0);
         assert_eq!(snippet, Vec::<u8>::new());
-        assert!(capped);
+        assert!(status.cap_reached);
+        assert!(status.overflowed, "any non-empty body exceeds a zero cap");
     }
 
     #[test]
     fn accumulation_stops_exactly_at_the_cap_across_chunks() {
         let mut snippet = Vec::new();
         let mut read = 0u64;
-        assert!(!push_bounded_body(&mut snippet, None, &mut read, 10, b"abcdef"));
+        let first = push_bounded_body(&mut snippet, None, &mut read, 10, b"abcdef");
+        assert!(!first.cap_reached && !first.overflowed);
+        let second = push_bounded_body(&mut snippet, None, &mut read, 10, b"ghij");
         assert!(
-            push_bounded_body(&mut snippet, None, &mut read, 10, b"ghij"),
-            "the chunk crossing the cap flags the end"
+            second.cap_reached && !second.overflowed,
+            "a chunk landing exactly on the cap is not itself evidence of truncation"
         );
         assert_eq!(read, 10);
         assert_eq!(snippet, b"abcdefghij");
 
-        // A further chunk (would only appear if the caller ignored the flag)
-        // retains nothing.
-        assert!(push_bounded_body(&mut snippet, None, &mut read, 10, b"xxxx"));
+        // A further chunk (would only appear after the caller probed for more)
+        // retains nothing and marks the body truncated.
+        let third = push_bounded_body(&mut snippet, None, &mut read, 10, b"xxxx");
+        assert!(third.cap_reached && third.overflowed);
         assert_eq!(read, 10);
         assert_eq!(snippet, b"abcdefghij");
     }

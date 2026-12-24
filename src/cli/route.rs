@@ -72,11 +72,12 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    let timeout = Duration::from_millis(timeout_ms);
     let cfg = TracerouteConfig {
         // `--max-hops 0` / `--probes-per-hop 0` were rejected up front, so no
         // clamp is needed here (a `.max(1)` would be unreachable dead code).
         max_hops,
-        timeout: Duration::from_millis(timeout_ms),
+        timeout,
         probes_per_hop,
     };
 
@@ -84,7 +85,7 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         return run_route_repeat(sub_m, dest_ip, cfg, count, json, csv, style).await;
     }
 
-    let hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
+    let mut hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
             eprintln!("Error: {e}");
@@ -96,23 +97,8 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         }
     };
 
-    // Reverse-resolve router addresses (best effort).
-    let mut hops = hops;
-    if let Ok(builder) = hickory_resolver::TokioResolver::builder_tokio() {
-        if let Ok(resolver) = builder.build() {
-            for hop in &mut hops {
-                if let Some(addr) = hop.addr {
-                    if let Ok(lookup) = resolver.reverse_lookup(addr).await {
-                        if let Some(rec) = lookup.answers().first() {
-                            if let hickory_resolver::proto::rr::RData::PTR(name) = &rec.data {
-                                hop.hostname = Some(name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Reverse-resolve router addresses (best effort, bounded by --timeout).
+    resolve_hop_hostnames(&mut hops, timeout).await;
 
     // `--strict`: a lost hop is an observation (routers routinely filter
     // TTL-expired replies), but scripting/CI often wants a non-zero exit when
@@ -154,6 +140,7 @@ async fn run_route_repeat(
     csv: bool,
     style: Style,
 ) -> ExitCode {
+    let hostname_timeout = cfg.timeout;
     let mut repeat = match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat(dest_ip, cfg, count)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -169,7 +156,7 @@ async fn run_route_repeat(
     // Best-effort reverse hostname for hops answered by one stable router. A
     // hop whose router changed between runs is the divergence itself — naming
     // one of the addresses would be misleading — so those stay unlabelled.
-    resolve_repeat_hostnames(&mut repeat).await;
+    resolve_repeat_hostnames(&mut repeat, hostname_timeout).await;
 
     // `--strict`: a hop that never answered across any run is a fully-lost
     // hop (the repeat analogue of a lost single-trace hop).
@@ -197,23 +184,68 @@ async fn run_route_repeat(
     }
 }
 
+/// Reverse-resolve all hop addresses concurrently (best effort), bounding each
+/// lookup by `timeout`. Previously each lookup was sequential and unbounded,
+/// so a black-holed reverse resolver could hold the trace for 30 × OS DNS
+/// timeouts after the probe itself had already finished.
+async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) -> Vec<(usize, Option<String>)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let Ok(builder) = hickory_resolver::TokioResolver::builder_tokio() else {
+        return Vec::new();
+    };
+    let Ok(resolver) = builder.build() else {
+        return Vec::new();
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, addr) in entries {
+        let resolver = resolver.clone();
+        tasks.spawn(async move {
+            let hostname = match tokio::time::timeout(timeout, resolver.reverse_lookup(addr)).await {
+                Ok(Ok(lookup)) => lookup.answers().iter().find_map(|rec| match &rec.data {
+                    hickory_resolver::proto::rr::RData::PTR(name) => Some(name.to_string()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            (idx, hostname)
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(pair) = res {
+            results.push(pair);
+        }
+    }
+    results
+}
+
+/// Reverse-resolve every answered hop in a single trace (best effort).
+async fn resolve_hop_hostnames(hops: &mut [RouteHop], timeout: Duration) {
+    let entries: Vec<(usize, IpAddr)> = hops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, hop)| hop.addr.map(|addr| (idx, addr)))
+        .collect();
+    for (idx, hostname) in reverse_lookup_all(entries, timeout).await {
+        if let (Some(hostname), Some(hop)) = (hostname, hops.get_mut(idx)) {
+            hop.hostname = Some(hostname);
+        }
+    }
+}
+
 /// Reverse-resolve each repeat hop's single router address (best effort).
-async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat) {
-    if let Ok(builder) = hickory_resolver::TokioResolver::builder_tokio() {
-        if let Ok(resolver) = builder.build() {
-            for hop in &mut repeat.hops {
-                if hop.addrs.len() != 1 {
-                    continue;
-                }
-                let addr = hop.addrs[0];
-                if let Ok(lookup) = resolver.reverse_lookup(addr).await {
-                    if let Some(rec) = lookup.answers().first() {
-                        if let hickory_resolver::proto::rr::RData::PTR(name) = &rec.data {
-                            hop.hostname = Some(name.to_string());
-                        }
-                    }
-                }
-            }
+async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat, timeout: Duration) {
+    let entries: Vec<(usize, IpAddr)> = repeat
+        .hops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, hop)| (hop.addrs.len() == 1).then_some((idx, hop.addrs[0])))
+        .collect();
+    for (idx, hostname) in reverse_lookup_all(entries, timeout).await {
+        if let (Some(hostname), Some(hop)) = (hostname, repeat.hops.get_mut(idx)) {
+            hop.hostname = Some(hostname);
         }
     }
 }

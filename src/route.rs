@@ -263,10 +263,10 @@ impl Drop for RawSocket {
     }
 }
 
-/// Open a raw ICMP socket with a receive timeout for non-blocking reads.
+/// Open a raw ICMP socket with a short receive timeout per read.
 #[cfg(target_os = "linux")]
 fn open_icmp_socket() -> Result<i32, String> {
-    use libc::{setsockopt, socket, timeval, AF_INET, IPPROTO_ICMP, SOCK_RAW, SOL_SOCKET, SO_RCVTIMEO};
+    use libc::{socket, AF_INET, IPPROTO_ICMP, SOCK_RAW};
     use std::io;
 
     let fd = unsafe { socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) };
@@ -276,20 +276,40 @@ fn open_icmp_socket() -> Result<i32, String> {
             io::Error::last_os_error()
         ));
     }
+    if let Err(e) = set_icmp_recv_timeout(fd, Duration::from_millis(100)) {
+        // Never leak the raw socket when configuring it fails.
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(format!("failed to configure raw ICMP socket receive timeout: {e}"));
+    }
+    Ok(fd)
+}
+
+/// Apply a receive timeout to the raw ICMP socket. `recv_icmp` refreshes this
+/// to the remaining probe deadline before every read, so a short `--timeout`
+/// (or the tail of a longer one) is honored instead of waiting a fixed 100 ms.
+#[cfg(target_os = "linux")]
+fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
+    use libc::{setsockopt, timeval, SOL_SOCKET, SO_RCVTIMEO};
+
     let tv = timeval {
-        tv_sec: 0,
-        tv_usec: 100_000, // 100ms poll granularity; the caller enforces the deadline
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
     };
-    unsafe {
+    let rc = unsafe {
         setsockopt(
             fd,
             SOL_SOCKET,
             SO_RCVTIMEO,
             (&raw const tv).cast(),
             std::mem::size_of::<timeval>() as u32,
-        );
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(fd)
+    Ok(())
 }
 
 /// Receive one ICMP reply, returning `(source_ip, inner_udp_source_port)` or
@@ -299,7 +319,14 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut addr_len: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     loop {
-        // Use a short non-blocking receive so we can respect the deadline.
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        // Bind each receive to the remaining probe deadline (the OS will block
+        // at most that long), instead of a fixed 100 ms poll that overshot
+        // short timeouts and the deadline tail.
+        set_icmp_recv_timeout(fd, deadline.saturating_duration_since(now))?;
         let n = unsafe {
             libc::recvfrom(
                 fd,
@@ -320,10 +347,8 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
         }
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut {
-            if std::time::Instant::now() >= deadline {
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            // The timeout was the remaining deadline (or an early wakeup):
+            // the loop start decides whether the probe is actually expired.
             continue;
         }
         if std::time::Instant::now() >= deadline {
@@ -342,7 +367,7 @@ const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
         return None;
     }
     let outer_ihl = ((buf[0] & 0x0f) as usize) * 4;
-    if outer_ihl + 8 > len {
+    if outer_ihl < 20 || outer_ihl + 8 > len {
         return None;
     }
     let icmp_type = buf[outer_ihl];
@@ -366,6 +391,9 @@ const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
         return None;
     }
     let inner_ihl = ((buf[inner_start] & 0x0f) as usize) * 4;
+    if inner_ihl < 20 {
+        return None;
+    }
     let udp_start = inner_start + inner_ihl;
     if udp_start + 4 > len {
         return None;
@@ -469,6 +497,20 @@ mod tests {
     #[test]
     fn rejects_short_buffers() {
         assert_eq!(parse_icmp_udp_src(&[0u8; 8], 8), None);
+    }
+
+    #[test]
+    fn rejects_zero_header_lengths() {
+        // An outer IHL of 0 would index the ICMP type from the IP header; an
+        // inner IHL of 0 would read the UDP "source port" from the inner IP
+        // header bytes. Both are malformed and must be rejected.
+        let mut outer = build_icmp_time_exceeded(0x1234);
+        outer[0] = 0x40; // outer IHL 0
+        assert_eq!(parse_icmp_udp_src(&outer, outer.len()), None);
+
+        let mut inner = build_icmp_time_exceeded(0x1234);
+        inner[28] = 0x40; // inner IHL 0
+        assert_eq!(parse_icmp_udp_src(&inner, inner.len()), None);
     }
 }
 

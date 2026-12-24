@@ -141,13 +141,17 @@ pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<su
 /// by `http`, `http2` and `http3`.
 pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> String {
     let mut out =
-        String::from("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure\n");
+        String::from("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped\n");
     for (host, results) in per_target {
         for o in results {
             // The HTTPS probes embed the negotiated TLS handshake in each
             // observation, so expose it in CSV (mirroring `tls --csv`) — a
             // fleet sweep otherwise loses the cert/protocol-version evidence.
             let tls = o.tls.as_ref();
+            // The presented identity is what TLS observed, or the host the
+            // probe was asked to present when no TLS layer exists (a failed
+            // connection or a cleartext `--plain` row).
+            let presented_sni = tls.map_or(o.host.as_str(), |t| t.sni.as_str());
             out.push_str(&csv_field(host));
             out.push(',');
             out.push_str(&csv_field(&o.destination.to_string()));
@@ -164,7 +168,7 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             out.push(',');
             out.push_str(&csv_field(&opt(o.latency_ms)));
             out.push(',');
-            out.push_str(&csv_field(tls.map_or("", |t| t.sni.as_str())));
+            out.push_str(&csv_field(presented_sni));
             out.push(',');
             out.push_str(&csv_field(tls.and_then(|t| t.version.as_deref()).unwrap_or("")));
             out.push(',');
@@ -189,10 +193,10 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             // (wrong-host / wildcard mismatch), empty when no certificate was
             // observed at all — so a spreadsheet can tell the mismatch from a
             // failed handshake.
-            out.push_str(match (cert, tls.map(|t| t.sni.as_str())) {
-                (Some(c), Some(sni)) if cert_covers_hostname(sni, &c.sans) => "yes",
-                (Some(_), Some(_)) => "no",
-                _ => "",
+            out.push_str(match cert {
+                Some(c) if cert_covers_hostname(presented_sni, &c.sans) => "yes",
+                Some(_) => "no",
+                None => "",
             });
             out.push(',');
             // The observed response headers (the diagnostic-relevant set the
@@ -211,6 +215,11 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             out.push_str(&csv_field(
                 &o.failure.as_ref().map_or_else(String::new, |e| e.kind.to_string()),
             ));
+            // Whether `body_bytes` stopped at `--max-body-bytes` (1) or the
+            // response ended there naturally (0) — appended last so existing
+            // column positions stay stable.
+            out.push(',');
+            out.push_str(if o.body_capped { "1" } else { "0" });
             out.push('\n');
         }
     }
@@ -325,7 +334,7 @@ mod tests {
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
-            Some("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure")
+            Some("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped")
         );
         assert!(
             lines
@@ -344,10 +353,38 @@ mod tests {
         assert_eq!(
             lines.next(),
             Some(
-                "example.com,192.0.2.3:443,HTTP/1.1,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,,,,,,server: fixture,ok,"
+                "example.com,192.0.2.3:443,HTTP/1.1,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,,,,,,server: fixture,ok,,0"
             ),
             "cert-less row renders blank sans and covers: {out}"
         );
         assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn render_http_csv_marks_a_capped_body() {
+        let mut capped = obs("192.0.2.5:443", None);
+        capped.body_capped = true;
+        let out = render_http_csv(&[("example.com".to_string(), vec![capped])]);
+        let row = out.lines().nth(1).expect("data row");
+        assert!(row.ends_with(",1"), "capped body must set body_capped=1: {row}");
+
+        let normal = obs("192.0.2.6:443", None);
+        let out = render_http_csv(&[("example.com".to_string(), vec![normal])]);
+        let row = out.lines().nth(1).expect("data row");
+        assert!(row.ends_with(",0"), "complete body must set body_capped=0: {row}");
+    }
+
+    #[test]
+    fn render_http_csv_keeps_presented_sni_without_a_tls_observation() {
+        // A failed connect or a cleartext `--plain` row has no TLS observation,
+        // but the presented host/SNI is still known and must not leave the sni
+        // column blank.
+        let mut plain = obs("192.0.2.4:80", None);
+        plain.tls = None;
+        plain.protocol = Some("HTTP/1.1".into());
+        let out = render_http_csv(&[("example.com".to_string(), vec![plain])]);
+        let row = out.lines().nth(1).expect("data row");
+        let columns: Vec<&str> = row.split(',').collect();
+        assert_eq!(columns.get(8).copied(), Some("example.com"), "sni column: {row}");
     }
 }

@@ -256,13 +256,15 @@ for more than one host; `--strict` aggregates failed probes across all targets.
 `host,destination,success,latency_ms,failure`; `tls` adds the handshake details
 (version/cipher/ALPN/certificate subject/issuer/expiry); `http`/`http2`/`http3`
 carry the response `protocol,status,location,body_bytes,ttfb_ms,latency_ms,
-sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure`
+sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped`
 — the negotiated TLS handshake each HTTPS observation already embeds, plus the
 certificate SAN list and `covers <sni>` verdict, the observed response
 headers (`server`, `via`, `cf-ray`, `cache-control`, … joined as `Name: value`
-pairs) and the bounded **body snippet** (WAF page / JS challenge / auth or API
-error / captive-portal prompt), so a fleet sweep keeps the cert/protocol-version,
-server/edge and content evidence (HTTP/3's QUIC summary exposes version + ALPN).
+pairs), the bounded **body snippet** (WAF page / JS challenge / auth or API
+error / captive-portal prompt) and whether `body_bytes` hit the body cap
+(`body_capped=1`) or the response ended there naturally (`0`), so a fleet sweep
+keeps the cert/protocol-version, server/edge, content and truncation evidence
+(HTTP/3's QUIC summary exposes version + ALPN).
 `probe --csv` instead reports the aggregated `--count` latency statistics (the
 HTTP repeat rows also carry `ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms` — the
 server-response latency — while transport-repeat rows leave those empty), and
@@ -454,10 +456,13 @@ HTTP observation (request control, headers, status, and now content).
 full response body (bounded to the request's body-read cap) verbatim to a
 file, so an operator can inspect the actual bytes of a block page, challenge,
 or API error without re-running in curl — the in-memory report still shows
-only the 1 KiB snippet and the total byte count. The file is created (and the
-path verified writable) before any probe runs, so a path that cannot be
-written fails the run up front; only a failure mid-write (e.g. disk full) is
-best-effort and reported on stderr.
+only the 1 KiB snippet and the total byte count. The path is checked for
+writability before any probe runs **without truncating an existing file**,
+and the body is written only once a probe actually produces one — so a path
+that cannot be written fails the run up front, while a failed probe leaves a
+previous capture intact (and does not leave an empty file for a new path).
+Only a failure mid-write (e.g. disk full) is best-effort and reported on
+stderr.
 
 `--max-body-bytes N` raises or lowers that response-body read cap (default
 `1048576`, i.e. 1 MiB) and the `--output-body` write together, so a genuinely
@@ -791,9 +796,12 @@ ip-tools route example.com --strict || echo "a hop was lost"
 ```
 
 `--strict` is per-command: a failed/address probe (each address), any failed
-attempt (repeated `probe`), any failed DNS lookup (`dns`), any non-`Healthy`
-diagnosis (`diagnose`) or any lost hop (`route`). Output is still rendered in
-full; only the exit code changes.
+attempt (repeated `probe`), any configured resolver lookup that failed while
+another resolver answered (the probe family prints a `Warning:` even without
+`--strict`; `diagnose` raises a non-`Healthy` DNS diagnosis for the same
+condition), any failed DNS lookup (`dns`), any non-`Healthy` diagnosis
+(`diagnose`) or any lost hop (`route`). Output is still rendered in full;
+only the exit code changes.
 
 Two cases exit `1` **even without `--strict`**, because the run could not
 complete at all: a target that produced no address to probe — the hostname

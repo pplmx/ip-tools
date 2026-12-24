@@ -481,6 +481,19 @@ async fn default_verification_rejects_self_signed_but_insecure_accepts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http3_default_verification_reports_certificate_failure() {
+    let fixture = FixtureServer::start().await;
+    let obs = http3::probe(fixture.udp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let failure = obs.failure.as_ref().expect("self-signed cert must be rejected");
+    assert_eq!(
+        failure.kind,
+        ip_tools::FailureKind::Certificate,
+        "HTTP/3 certificate rejection must be classified as Certificate: {failure:?}"
+    );
+    assert_eq!(obs.protocol.as_deref(), Some("HTTP/3"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_probes_work_insecure_against_self_signed_fixture() {
     let fixture = FixtureServer::start().await;
     let h1 = http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
@@ -589,6 +602,7 @@ async fn max_body_bytes_is_a_strict_bound_for_all_protocols() {
     )
     .await;
     assert_eq!(h1.body_bytes, Some(cap), "http1 must stop exactly at the cap: {h1:?}");
+    assert!(h1.body_capped, "http1 oversize body must be flagged capped: {h1:?}");
 
     let h2 = http2::probe_insecure_with_version_output(
         fixture.tcp_addr(),
@@ -604,6 +618,7 @@ async fn max_body_bytes_is_a_strict_bound_for_all_protocols() {
     )
     .await;
     assert_eq!(h2.body_bytes, Some(cap), "http2 must stop exactly at the cap: {h2:?}");
+    assert!(h2.body_capped, "http2 oversize body must be flagged capped: {h2:?}");
 
     let h3 = http3::probe_insecure_output(
         fixture.udp_addr(),
@@ -618,6 +633,117 @@ async fn max_body_bytes_is_a_strict_bound_for_all_protocols() {
     )
     .await;
     assert_eq!(h3.body_bytes, Some(cap), "http3 must stop exactly at the cap: {h3:?}");
+    assert!(h3.body_capped, "http3 oversize body must be flagged capped: {h3:?}");
+}
+
+/// A body whose length lands exactly on `--max-body-bytes` is complete, not
+/// capped: the cap was reached but the stream ended there.
+#[tokio::test(flavor = "multi_thread")]
+async fn body_exactly_at_the_cap_is_not_marked_capped() {
+    let fixture = FixtureServer::start().await;
+    let cap = 2u64; // the fixture's Normal response body is "ok"
+
+    let h1 = http::probe_insecure_with_version_output(
+        fixture.tcp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        tls::TlsProtocol::Auto,
+        cap,
+        None,
+    )
+    .await;
+    assert_eq!(h1.body_bytes, Some(cap), "http1 exact-cap body: {h1:?}");
+    assert!(
+        !h1.body_capped,
+        "http1 exact-cap body must not be marked capped: {h1:?}"
+    );
+
+    let h2 = http2::probe_insecure_with_version_output(
+        fixture.tcp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        tls::TlsProtocol::Auto,
+        cap,
+        None,
+    )
+    .await;
+    assert_eq!(h2.body_bytes, Some(cap), "http2 exact-cap body: {h2:?}");
+    assert!(
+        !h2.body_capped,
+        "http2 exact-cap body must not be marked capped: {h2:?}"
+    );
+
+    let h3 = http3::probe_insecure_output(
+        fixture.udp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        cap,
+        None,
+    )
+    .await;
+    assert_eq!(h3.body_bytes, Some(cap), "http3 exact-cap body: {h3:?}");
+    assert!(
+        !h3.body_capped,
+        "http3 exact-cap body must not be marked capped: {h3:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_body_transport_error_keeps_observed_response_metadata() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind plain listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nServer: partial-fixture\r\nContent-Length: 10\r\n\r\nabc")
+            .await
+            .expect("write partial response");
+        let _ = stream.shutdown().await;
+    });
+
+    let obs = http::probe_plain(addr, "localhost", "GET", "/", &[], None, timeout()).await;
+    server.await.expect("server task");
+    assert!(
+        obs.failure.is_some(),
+        "a body truncated before content-length must fail: {obs:?}"
+    );
+    assert_eq!(
+        obs.status,
+        Some(200),
+        "headers arrived before the body error, so status must be retained: {obs:?}"
+    );
+    assert!(
+        obs.ttfb_ms.is_some(),
+        "TTFB was observed when the headers arrived: {obs:?}"
+    );
+    assert!(
+        obs.headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("server") && value == "partial-fixture"),
+        "response headers must be retained on the failure observation: {obs:?}"
+    );
+    assert!(
+        obs.body_bytes.is_none(),
+        "incomplete body must have no final size: {obs:?}"
+    );
 }
 
 /// The body must still be observable (non-zero) when a real body is served —
@@ -756,6 +882,30 @@ async fn http3_probe_times_out_when_server_never_responds() {
         ip_tools::FailureKind::Timeout,
         "expected a clean Timeout, got {obs:?}"
     );
+    assert!(
+        obs.tls.is_some(),
+        "the QUIC handshake succeeded, so the failed response must retain TLS evidence: {obs:?}"
+    );
+}
+
+/// A protocol-layer failure after the TLS handshake succeeds must retain the
+/// completed handshake evidence on the observation.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_protocol_failure_retains_completed_tls_evidence() {
+    let fixture = FixtureServer::start().await;
+    let path = "/a<b>"; // rejected by the URI builder after the transport handshake
+
+    let h1 = http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
+    assert!(h1.failure.is_some(), "h1 malformed path must fail: {h1:?}");
+    assert!(h1.tls.is_some(), "h1 HTTP-layer failure must keep TLS evidence: {h1:?}");
+
+    let h2 = http2::probe_insecure(fixture.tcp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
+    assert!(h2.failure.is_some(), "h2 malformed path must fail: {h2:?}");
+    assert!(h2.tls.is_some(), "h2 HTTP-layer failure must keep TLS evidence: {h2:?}");
+
+    let h3 = http3::probe_insecure(fixture.udp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
+    assert!(h3.failure.is_some(), "h3 malformed path must fail: {h3:?}");
+    assert!(h3.tls.is_some(), "h3 HTTP-layer failure must keep TLS evidence: {h3:?}");
 }
 
 /// A QUIC endpoint that completes the handshake but never establishes the h3
@@ -3170,7 +3320,7 @@ fn http_cli_csv_export_renders_status_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure"
+            "host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped"
         ),
         "CSV header: {stdout}"
     );

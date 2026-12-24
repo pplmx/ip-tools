@@ -7,9 +7,11 @@
 //! engine decides and considers GeoDNS/CDN/ECS/etc. as alternatives.
 
 use crate::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, FailureKind, ProbeError, ResolverKind};
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::TokioResolver;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
@@ -42,6 +44,12 @@ impl DnsClient {
         let apply_options = |out: &mut ResolverOpts| {
             out.timeout = timeout;
             out.attempts = attempts.max(1);
+            // Diagnostic lookups measure the live resolver, never a previous
+            // answer: `dns --count` must actually re-query on every attempt,
+            // and a latency/failure sample served from hickory's cache would
+            // mask flapping entirely. With the cache disabled, every `resolve`
+            // call reaches the configured resolver.
+            out.cache_size = 0;
         };
 
         // hickory 0.26 surfaces failures while building resolvers (e.g. the
@@ -57,6 +65,12 @@ impl DnsClient {
             let config = ResolverConfig::from_parts(None, Vec::new(), vec![name_server_config(server)]);
             let mut resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
             apply_options(resolver.options_mut());
+            // An explicit `--server` must answer from the wire, not from the
+            // local `/etc/hosts` table: otherwise a hosts-file name (`ubuntu`)
+            // would silently return the system entry for every configured
+            // resolver without sending a query. The system resolver keeps its
+            // hosts-file behavior (below).
+            resolver.options_mut().use_hosts_file = ResolveHosts::Never;
             if let Ok(resolver) = resolver.build() {
                 custom.insert(server, resolver);
             }
@@ -102,9 +116,11 @@ impl DnsClient {
         }
         // JoinSet delivers in completion order and `self.custom` is a HashMap
         // (random iteration per process) — both nondeterministic across runs.
-        // Sort by the canonical resolver spelling so single-shot rows render
-        // in a stable order (`--server A --server B` output no longer flips).
-        results.sort_by_key(|o| o.resolver.label());
+        // Sort with the documented resolver-kind order (system, custom, DoH,
+        // DoT) then the canonical label, so single-shot rows render stably and
+        // the system answer stays first (`--server A --server B` no longer
+        // flips, and a custom address never jumps ahead of `system`).
+        results.sort_by_key(|o| resolver_sort_key(&o.resolver));
         results
     }
 
@@ -144,10 +160,23 @@ impl DnsClient {
         }
         // Same deterministic ordering as [`DnsClient::resolve`]: the bucket
         // order above comes from HashMap iteration, so the repeat rows must be
-        // re-sorted by resolver to render identically across runs.
-        out.sort_by_key(|r| r.resolver.label());
+        // re-sorted by resolver kind/label to render identically across runs.
+        out.sort_by_key(|r| resolver_sort_key(&r.resolver));
         out
     }
+}
+
+/// Canonical resolver ordering: system first, then explicit servers, then
+/// encrypted transports (`DoH` before `DoT`), with the stable label as tiebreak.
+/// Shared by the single-shot and repeat paths so both render identically.
+fn resolver_sort_key(resolver: &ResolverKind) -> (u8, String) {
+    let rank = match resolver {
+        ResolverKind::System => 0,
+        ResolverKind::Custom(_) => 1,
+        ResolverKind::Doh(_) => 2,
+        ResolverKind::Dot(_) => 3,
+    };
+    (rank, resolver.label())
 }
 
 /// Aggregate one resolver's repeated DNS observations into a
@@ -501,6 +530,12 @@ pub async fn doh_query(
     };
 
     let status = response.status().as_u16();
+    if status != 200 {
+        return fail(
+            FailureKind::Dns,
+            format!("DoH endpoint {endpoint} responded HTTP {status}"),
+        );
+    }
     let body = response.into_body();
     let limited = Limited::new(body, DOH_MAX_BODY);
     let bytes = match tokio::time::timeout(timeout, limited.collect()).await {
@@ -526,12 +561,6 @@ pub async fn doh_query(
             )
         }
     };
-    if status != 200 {
-        return fail(
-            FailureKind::Dns,
-            format!("DoH endpoint {endpoint} responded HTTP {status}"),
-        );
-    }
     let parsed = match parse_dns_response(&bytes, record_type) {
         Ok(p) => p,
         Err(msg) => {
@@ -934,23 +963,32 @@ fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String> {
 
 /// Build a single-question DNS query message (RFC 1035 §4.1) with recursion
 /// requested and an arbitrary id.
+///
+/// The name is normalized through hickory's parser/IDNA encoder so the wire
+/// paths accept and encode the same hostnames as the system/`--server`
+/// resolver path (e.g. an IDN becomes its punycode labels, and invalid labels
+/// are rejected locally instead of sent as a malformed question).
 fn build_query(host: &str, record_type: DnsRecordType) -> Result<Vec<u8>, String> {
+    let name = Name::from_utf8(host).map_err(|e| format!("hostname {host:?} is not a valid DNS name: {e}"))?;
+    // `Name::from_utf8("")` yields an empty, non-FQDN name (`is_root()` is
+    // false because the FQDN flag is unset), while `"."` yields the root. Both
+    // name zero labels and must not turn into a query for the root zone.
+    if name.is_root() || name.iter().next().is_none() {
+        return Err(format!(
+            "hostname {host:?} is empty or the DNS root, not a queryable host"
+        ));
+    }
     let mut out = Vec::with_capacity(host.len() + 32);
     out.extend_from_slice(&0u16.to_be_bytes()); // id
     out.extend_from_slice(&0x0100u16.to_be_bytes()); // flags: RD
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/ARCOUNT
-                                                // A single trailing root dot (`example.com.`) is a legal fully-qualified
-                                                // form that the system-resolver path accepts; strip one so the DoH/DoT
-                                                // wire path resolves it identically instead of rejecting it as an invalid
-                                                // empty label. A double dot (`example.com..`) stays invalid below.
-    let name = host.strip_suffix('.').unwrap_or(host);
-    for label in name.split('.') {
+    for label in &name {
         if label.is_empty() || label.len() > 63 {
             return Err(format!("hostname {host:?} has an invalid DNS label"));
         }
         out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+        out.extend_from_slice(label);
     }
     out.push(0); // root label
     let qtype: u16 = match record_type {
@@ -1000,9 +1038,15 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
     let rcode = bytes[3] & 0x0F;
     let qdcount = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     let ancount = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+    if qdcount != 1 {
+        return Err(format!("expected exactly one question, got {qdcount}"));
+    }
     let mut pos = 12;
     for _ in 0..qdcount {
         pos = skip_name(bytes, pos)?; // question name
+        if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
+            return Err("truncated question header".to_string());
+        }
         pos += 4; // qtype + qclass
     }
     let mut recs = Vec::new();
@@ -1023,31 +1067,10 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
         if rtype == 5 {
             saw_cname = true;
         }
-        // Capture the first answer's TTL (class(2) + ttl(4) precede rdlength),
-        // but only from a record of the *wanted* type: an answer section often
-        // leads with a CNAME (aliasing) whose TTL is not the address record's
-        // caching bound, and the hickory-backed resolver path captures its TTL
-        // from type-matching records alone — the wire path must agree.
-        let is_wanted = match want {
-            DnsRecordType::A => rtype == 1,
-            DnsRecordType::Aaaa => rtype == 28,
-            DnsRecordType::Cname => rtype == 5,
-            DnsRecordType::Ns => rtype == 2,
-            DnsRecordType::Ptr => rtype == 12,
-            DnsRecordType::Mx => rtype == 15,
-            DnsRecordType::Txt => rtype == 16,
-            DnsRecordType::Soa => rtype == 6,
-            DnsRecordType::Caa => rtype == 257,
-            DnsRecordType::Srv => rtype == 33,
-        };
-        if is_wanted && first_ttl.is_none() {
-            first_ttl = Some(u32::from_be_bytes([
-                bytes[pos + 4],
-                bytes[pos + 5],
-                bytes[pos + 6],
-                bytes[pos + 7],
-            ]));
-        }
+        // The TTL is captured only after the wanted-type record decodes
+        // successfully: a malformed first answer must not supply a TTL (or be
+        // silently skipped as if it were NODATA).
+        let ttl = u32::from_be_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
         let rdlen = u16::from_be_bytes([bytes[pos + 8], bytes[pos + 9]]) as usize;
         pos += 10;
         let rdata_start = pos;
@@ -1058,26 +1081,64 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
         let rdata = &bytes[pos..end];
         pos = end;
         let rec = match rtype {
-            1 if want == DnsRecordType::A && rdlen == 4 => {
+            1 if want == DnsRecordType::A => {
+                if rdlen != 4 {
+                    return Err(format!("invalid A rdata length {rdlen}"));
+                }
                 Some(DnsRecord::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])))
             }
-            28 if want == DnsRecordType::Aaaa && rdlen == 16 => Some(DnsRecord::Aaaa(Ipv6Addr::from(
-                <[u8; 16]>::try_from(rdata).expect("rdlen checked above"),
-            ))),
-            5 if want == DnsRecordType::Cname => Some(DnsRecord::Cname(read_name(bytes, rdata_start)?.0)),
-            2 if want == DnsRecordType::Ns => Some(DnsRecord::Ns(read_name(bytes, rdata_start)?.0)),
-            12 if want == DnsRecordType::Ptr => Some(DnsRecord::Ptr(read_name(bytes, rdata_start)?.0)),
-            15 if want == DnsRecordType::Mx && rdlen >= 3 => {
+            28 if want == DnsRecordType::Aaaa => {
+                if rdlen != 16 {
+                    return Err(format!("invalid AAAA rdata length {rdlen}"));
+                }
+                Some(DnsRecord::Aaaa(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(rdata).expect("rdlen checked above"),
+                )))
+            }
+            5 if want == DnsRecordType::Cname => {
+                let (name, name_end) = read_name(bytes, rdata_start)?;
+                if name_end != end {
+                    return Err("CNAME rdata does not end at rdlength".to_string());
+                }
+                Some(DnsRecord::Cname(name))
+            }
+            2 if want == DnsRecordType::Ns => {
+                let (name, name_end) = read_name(bytes, rdata_start)?;
+                if name_end != end {
+                    return Err("NS rdata does not end at rdlength".to_string());
+                }
+                Some(DnsRecord::Ns(name))
+            }
+            12 if want == DnsRecordType::Ptr => {
+                let (name, name_end) = read_name(bytes, rdata_start)?;
+                if name_end != end {
+                    return Err("PTR rdata does not end at rdlength".to_string());
+                }
+                Some(DnsRecord::Ptr(name))
+            }
+            15 if want == DnsRecordType::Mx => {
+                if rdlen < 2 {
+                    return Err("truncated MX rdata".to_string());
+                }
                 let preference = u16::from_be_bytes([rdata[0], rdata[1]]);
-                let (exchange, _) = read_name(bytes, rdata_start + 2)?;
+                let (exchange, name_end) = read_name(bytes, rdata_start + 2)?;
+                if name_end != end {
+                    return Err("MX rdata does not end at rdlength".to_string());
+                }
                 Some(DnsRecord::Mx { preference, exchange })
             }
             16 if want == DnsRecordType::Txt => Some(DnsRecord::Txt(read_txt(rdata)?)),
             6 if want == DnsRecordType::Soa => {
                 let (mname, p1) = read_name(bytes, rdata_start)?;
+                if p1 > end {
+                    return Err("SOA mname exceeds rdlength".to_string());
+                }
                 let (rname, p2) = read_name(bytes, p1)?;
-                if p2 + 20 > bytes.len() {
-                    return Err("truncated soa rdata".to_string());
+                if p2.checked_add(20) != Some(end) {
+                    return Err(format!(
+                        "invalid SOA rdata length: expected 20 trailing bytes, got {}",
+                        end.saturating_sub(p2)
+                    ));
                 }
                 let field = |i: usize| {
                     u32::from_be_bytes(bytes[p2 + i * 4..p2 + i * 4 + 4].try_into().expect("bounds checked"))
@@ -1091,22 +1152,38 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
                     field(4)
                 )))
             }
-            257 if want == DnsRecordType::Caa && rdlen >= 2 => {
+            257 if want == DnsRecordType::Caa => {
+                if rdlen < 2 {
+                    return Err("truncated CAA rdata".to_string());
+                }
                 let flags = rdata[0];
                 let tag_len = usize::from(rdata[1]);
+                if !(1..=15).contains(&tag_len) {
+                    return Err(format!("invalid CAA tag length {tag_len}"));
+                }
                 let tag_end = 2 + tag_len;
                 if tag_end > rdata.len() {
-                    return Err("truncated caa rdata".to_string());
+                    return Err("truncated CAA tag".to_string());
                 }
-                let tag = String::from_utf8_lossy(&rdata[2..tag_end]).into_owned();
+                let tag_bytes = &rdata[2..tag_end];
+                if !tag_bytes.iter().all(u8::is_ascii_alphanumeric) {
+                    return Err("CAA tag must be ASCII alphanumeric".to_string());
+                }
+                let tag = String::from_utf8_lossy(tag_bytes).into_owned();
                 let value = String::from_utf8_lossy(&rdata[tag_end..]).into_owned();
                 Some(DnsRecord::Caa { flags, tag, value })
             }
-            33 if want == DnsRecordType::Srv && rdlen >= 6 => {
+            33 if want == DnsRecordType::Srv => {
+                if rdlen < 6 {
+                    return Err("truncated SRV rdata".to_string());
+                }
                 let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
                 let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
                 let port = u16::from_be_bytes([rdata[4], rdata[5]]);
-                let (target, _) = read_name(bytes, rdata_start + 6)?;
+                let (target, name_end) = read_name(bytes, rdata_start + 6)?;
+                if name_end != end {
+                    return Err("SRV rdata does not end at rdlength".to_string());
+                }
                 Some(DnsRecord::Srv {
                     priority,
                     weight,
@@ -1117,6 +1194,9 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
             _ => None, // other record types / mismatched queries are ignored
         };
         if let Some(rec) = rec {
+            if first_ttl.is_none() {
+                first_ttl = Some(ttl);
+            }
             recs.push(rec);
         }
     }

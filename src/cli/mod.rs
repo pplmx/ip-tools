@@ -17,7 +17,7 @@ mod tls;
 
 use clap::{command, crate_authors, Arg, ArgAction, ArgMatches, Command};
 use ip_tools::dns::DnsClient;
-use ip_tools::model::{DnsRecord, DnsRecordType};
+use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
 use ip_tools::report::to_json;
 use ip_tools::style::Style;
 use ip_tools::target::Target;
@@ -588,7 +588,26 @@ fn sni_arg() -> Arg {
     Arg::new("sni")
         .long("sni")
         .value_name("NAME")
+        .value_parser(validate_sni)
         .help("present this hostname as SNI (and HTTP Host) instead of the target host")
+}
+
+/// Validate a `--sni` value as a DNS name or IP literal. A typo (empty,
+/// whitespace, URL scheme, userinfo) previously reached the TLS layer and
+/// surfaced as a per-address `Protocol` failure with exit 0, looking like a
+/// network problem; reject it at argument parse like `--method`/`--path`.
+fn validate_sni(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("must be a non-empty DNS name or IP literal".to_string());
+    }
+    let bare = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(s);
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(s.to_string());
+    }
+    if rustls_pki_types::ServerName::try_from(s.to_string()).is_err() {
+        return Err(format!("'{s}' is not a valid DNS name or IP literal for --sni"));
+    }
+    Ok(s.to_string())
 }
 
 /// `--tls-version` argument for `tls`: offer only the given protocol version.
@@ -641,6 +660,14 @@ fn http_path_token(s: &str) -> Result<String, String> {
         return Err(format!(
             "'{shown}' contains whitespace or control characters that cannot appear in a request-target"
         ));
+    }
+    if s.contains('#') {
+        return Err(format!(
+            "'{s}' contains '#': a fragment is not sent in an HTTP request-target (hyper would silently truncate it)"
+        ));
+    }
+    if s.parse::<hyper::Uri>().is_err() {
+        return Err(format!("'{s}' is not a valid HTTP origin-form request-target"));
     }
     Ok(s.to_string())
 }
@@ -1057,9 +1084,10 @@ where
     // sweep can be re-sorted back to the caller's target order.
     type IndexedTarget<O> = (usize, Option<(String, Vec<O>)>);
     // Per-target resolution result (phase 1 of the two-phase sweep): the
-    // destination index plus the probe addresses, or `None` when the target
-    // produced no address (unresolvable, or emptied by the family scope).
-    type ResolvedTarget = (usize, Option<(String, Vec<SocketAddr>)>);
+    // destination index, the probe addresses (or `None` when the target
+    // produced no address: unresolvable or emptied by the family scope), and
+    // any configured resolver failures that must be surfaced to the operator.
+    type ResolvedTarget = (usize, Option<(String, Vec<SocketAddr>)>, Vec<String>);
 
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
@@ -1181,10 +1209,13 @@ where
             let progress = progress_for_tasks.clone();
             async move {
                 let result =
-                    resolve_for_tcp_servers(&target.host, &servers, &doh_endpoints, &dot_eps, insecure, timeout).await;
-                let output = match result {
-                    Ok(addrs) => {
-                        let destinations: Vec<SocketAddr> = addrs
+                    resolve_for_tcp_servers_detailed(&target.host, &servers, &doh_endpoints, &dot_eps, insecure, timeout)
+                        .await;
+                let (output, warnings) = match result {
+                    Ok(resolution) => {
+                        let warnings = resolution.warnings;
+                        let destinations: Vec<SocketAddr> = resolution
+                            .addresses
                             .into_iter()
                             .filter(|ip| match (ipv4_only, ipv6_only) {
                                 (true, _) => ip.is_ipv4(),
@@ -1204,22 +1235,30 @@ where
                                 "Error: target {} resolves, but the --ipv4/--ipv6 scope leaves no {fam} addresses to probe",
                                 target.host
                             );
-                            None
+                            (None, warnings)
                         } else {
-                            Some((target.host.clone(), destinations))
+                            (Some((target.host.clone(), destinations)), warnings)
                         }
                     }
                     Err(err) => {
                         eprintln!("Error: {err}");
-                        None
+                        (None, Vec::new())
                     }
                 };
                 progress.step(&target.host);
-                (idx, output)
+                (idx, output, warnings)
             }
         })
         .await;
-    resolved.sort_by_key(|(idx, _)| *idx);
+    resolved.sort_by_key(|(idx, _, _)| *idx);
+    let resolver_warnings: Vec<String> = resolved
+        .iter()
+        .flat_map(|(_, _, warnings)| warnings.iter().cloned())
+        .collect();
+    for warning in &resolver_warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let resolver_failure_count = resolver_warnings.len();
     // `--output-body` is one file per probe, so even a SINGLE target whose
     // name resolves to several destinations (dual-stack `localhost` → ::1 and
     // 127.0.0.1) would race the destinations' bodies onto the one path — the
@@ -1229,7 +1268,7 @@ where
     if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten() {
         let dest_count: usize = resolved
             .iter()
-            .filter_map(|(_, r)| r.as_ref().map(|(_, dests)| dests.len()))
+            .filter_map(|(_, r, _)| r.as_ref().map(|(_, dests)| dests.len()))
             .sum();
         if dest_count > 1 {
             eprintln!(
@@ -1240,18 +1279,18 @@ where
         // Pre-flight the artifact: an `--output-body` path the probe cannot
         // write (missing directory, no permission) used to surface only as a
         // stderr `Warning:` while the run still exited 0 — a capture-enabled
-        // health check silently losing its file with a green exit. Creating/
-        // truncating the file here fails the run up front, before any probe,
-        // whenever the write cannot even be started; a mid-write failure
-        // (disk full) stays best-effort with the warning above.
+        // health check silently losing its file with a green exit. Check the
+        // path up front without truncating an existing capture: the file is
+        // only written once a probe actually produces a body. A mid-write
+        // failure (disk full) stays best-effort with the warning above.
         //
-        // Only pre-create when a probe could actually write: with `dest_count
+        // Only pre-flight when a probe could actually write: with `dest_count
         // == 0` the target failed to resolve (or the `--ipv4/--ipv6` scope
         // emptied its pool) and the run below already fails loudly with "no
-        // address to probe" — truncating the artifact now would destroy a
+        // address to probe" — touching the artifact now would destroy a
         // previous valid capture for a run that never produces a body.
         if dest_count == 1 {
-            if let Err(e) = std::fs::File::create(std::path::Path::new(path)) {
+            if let Err(e) = preflight_output_body(path) {
                 eprintln!("Error: --output-body cannot write {path}: {e}");
                 return ExitCode::FAILURE;
             }
@@ -1269,7 +1308,7 @@ where
     progress.finish();
     let probe_items: Vec<(usize, String, SocketAddr)> = resolved
         .iter()
-        .flat_map(|(idx, output)| {
+        .flat_map(|(idx, output, _)| {
             output
                 .as_ref()
                 .map(|(host, dests)| dests.iter().map(move |d| (*idx, host.clone(), *d)))
@@ -1302,7 +1341,7 @@ where
         per_target[idx].get_or_insert_with(Vec::new).push(result);
     }
     let mut indexed: Vec<IndexedTarget<O>> = Vec::with_capacity(probe_tasks);
-    for (idx, output) in resolved {
+    for (idx, output, _) in resolved {
         match output {
             Some((target_host, _)) => {
                 let mut results = per_target[idx].take().unwrap_or_default();
@@ -1392,8 +1431,19 @@ where
             .iter()
             .flat_map(|(_, results)| results.iter().filter(|o| failed(o)))
             .count();
-        if failed_count > 0 {
+        let strict_failed = if failed_count > 0 {
             eprintln!("Error: {failed_count} probe(s) failed to complete (--strict)");
+            true
+        } else {
+            false
+        };
+        let resolver_failed = if resolver_failure_count > 0 {
+            eprintln!("Error: {resolver_failure_count} configured resolver lookup(s) failed (--strict)");
+            true
+        } else {
+            false
+        };
+        if strict_failed || resolver_failed {
             return ExitCode::FAILURE;
         }
     }
@@ -1539,6 +1589,107 @@ where
     out
 }
 
+/// Result of resolving one target, including failures from explicitly
+/// configured resolvers (`--server`/`--doh`/`--dot`) that did not answer even
+/// though another resolver supplied addresses.
+struct TargetResolution {
+    addresses: Vec<IpAddr>,
+    warnings: Vec<String>,
+}
+
+/// Record one DNS observation: collect addresses from successes, and track
+/// whether each explicitly configured resolver ever succeeded. The system
+/// resolver is not warned about when a custom resolver supplies an internal
+/// name the system resolver cannot see (that is normal split-horizon DNS).
+fn record_resolution_observation(
+    obs: &DnsObservation,
+    addrs: &mut Vec<IpAddr>,
+    explicit: &mut std::collections::BTreeMap<String, (bool, Option<String>)>,
+) {
+    if let Some(error) = &obs.error {
+        if !matches!(&obs.resolver, ResolverKind::System) {
+            let entry = explicit.entry(obs.resolver.label()).or_insert((false, None));
+            if entry.1.is_none() {
+                entry.1 = Some(error.message.clone());
+            }
+        }
+    } else {
+        if !matches!(&obs.resolver, ResolverKind::System) {
+            explicit.entry(obs.resolver.label()).or_insert((false, None)).0 = true;
+        }
+        addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
+    }
+}
+
+/// Resolve a hostname to its addresses via the system resolver plus any
+/// explicit `--server` and `--doh`/`--dot` resolvers (A + AAAA,
+/// de-duplicated, order-preserving), retaining warnings for configured
+/// resolvers that failed while another source answered. `insecure` is passed
+/// through to the encrypted (`--doh`/`--dot`) resolvers so IP-literal
+/// endpoints validate.
+async fn resolve_for_tcp_servers_detailed(
+    host: &str,
+    servers: &[SocketAddr],
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    insecure: bool,
+    timeout: Duration,
+) -> Result<TargetResolution, String> {
+    // Bracket-form IPv6 literals (`[::1]`, as parsed from `[::1]:443`) must be
+    // recognized as literals here, not sent to a resolver.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(TargetResolution {
+            addresses: vec![ip],
+            warnings: Vec::new(),
+        });
+    }
+    let client = DnsClient::new(servers, timeout, 1);
+    let mut addrs = Vec::new();
+    let mut explicit: std::collections::BTreeMap<String, (bool, Option<String>)> = std::collections::BTreeMap::new();
+    for rt in [DnsRecordType::A, DnsRecordType::Aaaa] {
+        for obs in client.resolve(host, rt).await {
+            record_resolution_observation(&obs, &mut addrs, &mut explicit);
+        }
+        for endpoint in doh_endpoints {
+            let obs = ip_tools::dns::doh_query(endpoint, host, rt, timeout, insecure).await;
+            record_resolution_observation(&obs, &mut addrs, &mut explicit);
+        }
+        for endpoint in dot_eps {
+            let obs = ip_tools::dns::dot_query(endpoint, host, rt, timeout, insecure).await;
+            record_resolution_observation(&obs, &mut addrs, &mut explicit);
+        }
+    }
+    let warnings: Vec<String> = explicit
+        .into_iter()
+        .filter_map(|(label, (had_success, error))| {
+            (!had_success).then(|| {
+                format!(
+                    "resolver {label} failed for {host}: {}",
+                    error.unwrap_or_else(|| "no successful A/AAAA lookup".to_string())
+                )
+            })
+        })
+        .collect();
+    // De-duplicate while preserving order.
+    let mut seen = std::collections::HashSet::new();
+    addrs.retain(|a| seen.insert(*a));
+    if addrs.is_empty() {
+        let detail = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", warnings.join("; "))
+        };
+        return Err(format!(
+            "hostname {host} did not resolve to any address via the configured resolvers{detail}"
+        ));
+    }
+    Ok(TargetResolution {
+        addresses: addrs,
+        warnings,
+    })
+}
+
 /// Resolve a hostname to its addresses via the system resolver plus any
 /// explicit `--server` and `--doh`/`--dot` resolvers (A + AAAA,
 /// de-duplicated, order-preserving). `insecure` is passed through to the
@@ -1554,42 +1705,28 @@ pub async fn resolve_for_tcp_servers(
     insecure: bool,
     timeout: Duration,
 ) -> Result<Vec<IpAddr>, String> {
-    // Bracket-form IPv6 literals (`[::1]`, as parsed from `[::1]:443`) must be
-    // recognized as literals here, not sent to a resolver.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
-    let client = DnsClient::new(servers, timeout, 1);
-    let mut addrs = Vec::new();
-    for rt in [DnsRecordType::A, DnsRecordType::Aaaa] {
-        for obs in client.resolve(host, rt).await {
-            if obs.error.is_none() {
-                addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
-            }
+    resolve_for_tcp_servers_detailed(host, servers, doh_endpoints, dot_eps, insecure, timeout)
+        .await
+        .map(|resolution| resolution.addresses)
+}
+
+/// Verify that `path` can be written without altering an existing file.
+///
+/// An existing path is opened write-only with no truncate; a missing path is
+/// created and immediately removed (proving the parent directory and filename
+/// are writable while leaving no empty artifact behind if the probe fails
+/// before producing a body).
+fn preflight_output_body(path: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            drop(file);
+            std::fs::remove_file(path)
         }
-        for endpoint in doh_endpoints {
-            let obs = ip_tools::dns::doh_query(endpoint, host, rt, timeout, insecure).await;
-            if obs.error.is_none() {
-                addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
-            }
-        }
-        for endpoint in dot_eps {
-            let obs = ip_tools::dns::dot_query(endpoint, host, rt, timeout, insecure).await;
-            if obs.error.is_none() {
-                addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
-            }
-        }
+        Err(e) => Err(e),
     }
-    if addrs.is_empty() {
-        return Err(format!(
-            "hostname {host} did not resolve to any address via the configured resolvers"
-        ));
-    }
-    // De-duplicate while preserving order.
-    let mut seen = std::collections::HashSet::new();
-    addrs.retain(|a| seen.insert(*a));
-    Ok(addrs)
 }
 
 /// Parse repeatable `--server` values as DNS server socket addresses.
@@ -2063,6 +2200,27 @@ mod tests {
         assert!(ipv6_port_hint("[2001:db8::1]:443").is_none());
         assert!(ipv6_port_hint("1.2.3.4:443").is_none());
         assert!(ipv6_port_hint("example.com:443").is_none());
+    }
+
+    #[test]
+    fn validate_sni_accepts_hostnames_and_ip_literals() {
+        for good in ["example.com", "localhost", "127.0.0.1", "[::1]"] {
+            assert!(validate_sni(good).is_ok(), "{good:?} should be accepted");
+        }
+        for bad in ["", "bad name", "https://example.com", "user@example.com", "[]"] {
+            assert!(validate_sni(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn http_path_token_rejects_fragments_and_invalid_uri_characters() {
+        assert_eq!(http_path_token("/healthz?probe=1").unwrap(), "/healthz?probe=1");
+        let fragment = http_path_token("/page#section").unwrap_err();
+        assert!(fragment.contains("fragment"), "{fragment}");
+        assert!(
+            http_path_token("/a<b>").is_err(),
+            "invalid URI characters must fail at argument parse"
+        );
     }
 
     #[test]

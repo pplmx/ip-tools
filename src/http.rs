@@ -399,7 +399,7 @@ async fn plain_impl(
 #[allow(clippy::too_many_lines)] // hand-written sequential HTTP steps are clearest inline
 async fn drive_http1<S>(
     io: TokioIo<S>,
-    base: HttpObservation,
+    mut base: HttpObservation,
     tls: Option<TlsObservation>,
     destination: SocketAddr,
     host: &str,
@@ -415,6 +415,12 @@ async fn drive_http1<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let tls_present = tls.is_some();
+    // Attach the already-completed TLS handshake to the observation before any
+    // HTTP-layer step can fail, so a failed request/body still carries the
+    // negotiated TLS evidence the model documents.
+    base.tls = tls;
+
     // 2. Drive the hyper HTTP/1.1 connection.
     let handshake = hyper::client::conn::http1::handshake(io);
     let (mut sender, connection) = match tokio::time::timeout(timeout, handshake).await {
@@ -446,11 +452,11 @@ where
             // when it is not the scheme default — parity with the default
             // authority and with the h2/h3 path, so a vhost keyed by host+port
             // routes identically across every protocol (RFC 7230 §5.4).
-            let v = crate::http_common::wire_authority(v, destination.port(), tls.is_some());
+            let v = crate::http_common::wire_authority(v, destination.port(), tls_present);
             custom_host = Some(v.clone());
             v
         }
-        None => crate::http_common::wire_authority(host, destination.port(), tls.is_some()),
+        None => crate::http_common::wire_authority(host, destination.port(), tls_present),
     };
     let mut builder = hyper::Request::builder()
         .method(method)
@@ -533,10 +539,20 @@ where
     // probe past `--timeout` indefinitely — each read bounded by the same wall
     // clock, not a separately-reset per-frame timer.
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut cap_reached = false;
     loop {
         let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
             Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(e))) => return base.with_failure(http_error("HTTP/1.1 body", &e)),
+            Ok(Some(Err(e))) => {
+                return HttpObservation {
+                    status: Some(status),
+                    location: location.clone(),
+                    headers: headers.clone(),
+                    ttfb_ms,
+                    failure: Some(http_error("HTTP/1.1 body", &e)),
+                    ..base
+                };
+            }
             Ok(None) => {
                 ended = true;
                 break;
@@ -544,34 +560,48 @@ where
             Err(_) => break, // body read timed out before completion
         };
         if let Ok(data) = frame.into_data() {
-            let capped = push_bounded_body(
+            if cap_reached {
+                // The previous chunk landed exactly on the cap. Only a further
+                // non-empty frame proves the body is longer than the cap.
+                if !data.is_empty() {
+                    body_capped = true;
+                    ended = true;
+                    break;
+                }
+                continue;
+            }
+            let status = push_bounded_body(
                 &mut snippet,
                 body_output.is_some().then_some(&mut full_body),
                 &mut bytes_read,
                 max_body_bytes,
                 &data[..],
             );
-            if capped {
+            if status.overflowed {
                 ended = true;
                 body_capped = true;
                 break;
             }
+            cap_reached = status.cap_reached;
         }
     }
     let body_bytes = ended.then_some(bytes_read);
-    let body_snippet = body_snippet_string(&snippet, (bytes_read as usize) > snippet.len());
+    let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
+    // Snapshot the probe latency before the optional file write: the capture
+    // artifact is an output side effect, not part of the network round trip.
+    let latency_ms = Some(start.elapsed().as_millis() as u64);
     if let Some(path) = body_output {
-        // The path was verified writable up front (run_probe_flow pre-creates
-        // it). A failure *here* is mid-write only (disk full, I/O error): it
-        // is reported on stderr but does not turn a completed probe into a
-        // failure — the observation is valid.
+        // The path was verified writable up front (run_probe_flow pre-flights
+        // it without truncating an existing capture). A failure *here* is
+        // mid-write only (disk full, I/O error): it is reported on stderr but
+        // does not turn a completed probe into a failure — the observation is
+        // valid.
         if let Err(e) = crate::http_common::write_body_to_file(path, &full_body) {
             eprintln!("Warning: could not write response body to {}: {e}", path.display());
         }
     }
 
     HttpObservation {
-        tls,
         status: Some(status),
         protocol,
         location,
@@ -579,7 +609,7 @@ where
         body_bytes,
         body_capped,
         body_snippet,
-        latency_ms: Some(start.elapsed().as_millis() as u64),
+        latency_ms,
         ttfb_ms,
         ..base
     }

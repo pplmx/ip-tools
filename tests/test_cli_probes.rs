@@ -608,6 +608,107 @@ fn http_cli_output_body_does_not_truncate_an_artifact_on_a_doomed_run() {
 }
 
 #[test]
+fn http_cli_output_body_preserves_existing_capture_when_probe_fails() {
+    // A resolvable target whose probe fails before producing a body must not
+    // truncate a previous valid capture at `--output-body`.
+    let tmp = std::env::temp_dir().join(format!("ip-tools-failed-output-{}.html", std::process::id()));
+    std::fs::write(&tmp, "PREVIOUS CAPTURE").expect("write prior artifact");
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1:1",
+            "--insecure",
+            "--output-body",
+            tmp.to_str().unwrap(),
+            "--timeout",
+            "300",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&tmp).expect("artifact still readable"),
+        "PREVIOUS CAPTURE",
+        "a failed probe must leave the prior artifact untouched"
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn http_cli_output_body_creates_no_empty_artifact_when_probe_fails() {
+    // Pre-flighting a not-yet-existing path must not leave an empty file
+    // behind when the probe fails before writing a body.
+    let tmp = std::env::temp_dir().join(format!("ip-tools-new-failed-output-{}.html", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1:1",
+            "--insecure",
+            "--output-body",
+            tmp.to_str().unwrap(),
+            "--timeout",
+            "300",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !tmp.exists(),
+        "a failed probe must not leave an empty pre-flight artifact behind"
+    );
+}
+
+#[test]
+fn probe_cli_surfaces_a_failed_configured_resolver_when_another_answers() {
+    let listener = local_tcp_listener();
+    let good = local_dns_server(&["127.0.0.1"], &[]);
+    // Bound but never answering: the bad resolver's lookups time out.
+    let silent = UdpSocket::bind("127.0.0.1:0").expect("bind silent dns");
+    let bad = silent.local_addr().expect("silent dns address");
+    let target = format!("resolver-warning.example:{}", listener.port());
+
+    let success = cmd()
+        .args([
+            "tcp",
+            &target,
+            "--server",
+            &good.to_string(),
+            "--server",
+            &bad.to_string(),
+            "--timeout",
+            "300",
+        ])
+        .assert()
+        .success();
+    let err = stderr(&success);
+    assert!(
+        err.contains("Warning: resolver") && err.contains(&bad.to_string()),
+        "failed configured resolver must be surfaced: {err}"
+    );
+
+    // The probe itself succeeds (the good resolver supplied the listener), so
+    // `--strict` can only fail because of the resolver failure.
+    let strict = cmd()
+        .args([
+            "tcp",
+            &target,
+            "--server",
+            &good.to_string(),
+            "--server",
+            &bad.to_string(),
+            "--timeout",
+            "300",
+            "--strict",
+        ])
+        .assert()
+        .failure();
+    let err = stderr(&strict);
+    assert!(
+        err.contains("configured resolver lookup(s) failed"),
+        "strict mode must fail on a configured resolver failure: {err}"
+    );
+}
+
+#[test]
 fn http_cli_rejects_output_body_across_a_multi_target_sweep() {
     // `--output-body` writes one file per probe; a multi-target sweep would
     // race every host's body onto the same path (last finisher wins), so it

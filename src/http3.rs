@@ -204,7 +204,7 @@ async fn probe_impl(
     // the QUIC diagnostics and the QUIC-only filtering signal match on
     // `protocol == "HTTP/3"`, so a failed h3 probe that lost its protocol
     // would be invisible to them.
-    let base = HttpObservation {
+    let mut base = HttpObservation {
         protocol: Some("HTTP/3".to_string()),
         ..HttpObservation::base(destination, host, method, path)
     };
@@ -233,7 +233,10 @@ async fn probe_impl(
     let handshake_start = Instant::now();
     let quic_conn = match tokio::time::timeout(timeout, connecting).await {
         Ok(Ok(c)) => c,
-        Ok(Err(e)) => return base.with_failure(failure(FailureKind::Quic, format!("quic handshake failed: {e}"))),
+        Ok(Err(e)) => {
+            let kind = classify_quic_handshake_error(&e);
+            return base.with_failure(failure(kind, format!("quic handshake failed: {e}")));
+        }
         Err(_) => {
             // A QUIC handshake timeout is almost always "the endpoint does not
             // speak HTTP/3" or "UDP/443 is filtered" (both silent), while TCP/
@@ -248,6 +251,10 @@ async fn probe_impl(
             ));
         }
     };
+    let tls_handshake_ms = handshake_start.elapsed().as_millis() as u64;
+    // The QUIC/TLS handshake is complete at this point; record it before any
+    // later HTTP/3-layer failure so the observation retains the TLS evidence.
+    base.tls = Some(quic_tls_summary(&quic_conn, destination, host, tls_handshake_ms));
 
     // HTTP/3 connection over the QUIC connection.
     let h3_quinn = h3_quinn::Connection::new(quic_conn.clone());
@@ -395,6 +402,7 @@ async fn probe_impl(
     let mut full_body: Vec<u8> = Vec::new();
     // Whole-body-deadline: a slow-dripping body cannot stall past --timeout.
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut cap_reached = false;
     loop {
         let chunk = match tokio::time::timeout_at(deadline, req_stream.recv_data()).await {
             Ok(Ok(Some(chunk))) => chunk,
@@ -403,30 +411,52 @@ async fn probe_impl(
                 break;
             }
             Err(_) => break, // body read timed out before completion
-            Ok(Err(e)) => return base.with_failure(failure(FailureKind::Http, format!("http/3 body failed: {e}"))),
+            Ok(Err(e)) => {
+                return HttpObservation {
+                    status: Some(status),
+                    location: location.clone(),
+                    headers: headers.clone(),
+                    ttfb_ms,
+                    failure: Some(failure(FailureKind::Http, format!("http/3 body failed: {e}"))),
+                    ..base
+                };
+            }
         };
-        let capped = push_bounded_body(
+        if cap_reached {
+            // The previous chunk landed exactly on the cap. Only a further
+            // non-empty frame proves the body is longer than the cap.
+            if chunk.chunk().is_empty() {
+                continue;
+            }
+            body_capped = true;
+            ended = true;
+            break;
+        }
+        let status = push_bounded_body(
             &mut snippet,
             body_output.is_some().then_some(&mut full_body),
             &mut bytes_read,
             max_body_bytes,
             chunk.chunk(),
         );
-        if capped {
+        if status.overflowed {
             ended = true;
             body_capped = true;
             break;
         }
+        cap_reached = status.cap_reached;
     }
 
-    let body_snippet = body_snippet_string(&snippet, (bytes_read as usize) > snippet.len());
+    let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
+    // Snapshot the probe latency before the optional file write: the capture
+    // artifact is an output side effect, not part of the network round trip.
+    let latency_ms = Some(start.elapsed().as_millis() as u64);
     if let Some(path) = body_output {
         if let Err(e) = crate::http_common::write_body_to_file(path, &full_body) {
             eprintln!("Warning: could not write response body to {}: {e}", path.display());
         }
     }
     HttpObservation {
-        tls: Some(quic_tls_summary(&quic_conn, destination, host, handshake_start)),
         status: Some(status),
         protocol: Some("HTTP/3".to_string()),
         location,
@@ -434,9 +464,44 @@ async fn probe_impl(
         body_bytes: ended.then_some(bytes_read),
         body_capped,
         body_snippet,
-        latency_ms: Some(start.elapsed().as_millis() as u64),
+        latency_ms,
         ttfb_ms,
         ..base
+    }
+}
+
+/// Map a QUIC handshake failure to a [`FailureKind`], preserving a local peer
+/// certificate validation failure as `Certificate` instead of lumping it into
+/// the generic transport/QUIC bucket (parity with the TLS probe).
+fn classify_quic_handshake_error(error: &quinn::ConnectionError) -> FailureKind {
+    let classify_crypto_alert = |code: u64| {
+        if !(0x100..=0x1ff).contains(&code) {
+            return None;
+        }
+        let alert = (code & 0xff) as u8;
+        matches!(
+            alert,
+            0x29 | 0x2a..=0x2e | 0x30 | 0x6f..=0x72 | 0x74
+        )
+        .then_some(FailureKind::Certificate)
+    };
+    match error {
+        quinn::ConnectionError::TransportError(t) => {
+            if let Some(kind) = classify_crypto_alert(u64::from(t.code)) {
+                return kind;
+            }
+            // A locally generated rustls verification error surfaces as a
+            // PROTOCOL_VIOLATION transport error whose reason names the
+            // rejected certificate rather than a crypto alert code.
+            if t.reason.to_ascii_lowercase().contains("certificate") {
+                return FailureKind::Certificate;
+            }
+            FailureKind::Quic
+        }
+        quinn::ConnectionError::ConnectionClosed(close) => {
+            classify_crypto_alert(u64::from(close.error_code)).unwrap_or(FailureKind::Quic)
+        }
+        _ => FailureKind::Quic,
     }
 }
 
@@ -445,7 +510,7 @@ fn quic_tls_summary(
     conn: &quinn::Connection,
     destination: SocketAddr,
     host: &str,
-    handshake_start: Instant,
+    tls_handshake_ms: u64,
 ) -> TlsObservation {
     let alpn = conn
         .handshake_data()
@@ -474,7 +539,7 @@ fn quic_tls_summary(
         cipher: None,
         alpn,
         certificate,
-        latency_ms: Some(handshake_start.elapsed().as_millis() as u64),
+        latency_ms: Some(tls_handshake_ms),
         failure: None,
     }
 }

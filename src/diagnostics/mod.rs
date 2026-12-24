@@ -758,6 +758,60 @@ mod tests {
         let d = out.iter().find(|d| d.category == DiagnosticCategory::Dns).unwrap();
         assert_eq!(d.confidence, Confidence::High);
     }
+
+    #[test]
+    fn partial_configured_resolver_failure_is_flagged_but_system_split_horizon_is_not() {
+        // A configured DoH resolver failing while the system answer succeeds
+        // is a real anomaly: the encrypted path the operator asked to verify
+        // was not actually exercised.
+        let failed_doh = DnsObservation {
+            hostname: "example.com".into(),
+            resolver: ResolverKind::Doh("https://doh.example/dns-query".into()),
+            record_type: DnsRecordType::A,
+            records: vec![],
+            ttl: None,
+            latency_ms: None,
+            error: Some(ProbeError {
+                kind: FailureKind::Dns,
+                message: "DoH request timed out".into(),
+            }),
+        };
+        let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1"), failed_doh];
+        let out = diagnose(&input(&dns, &[], &[], &[], &[]));
+        let d = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::Dns)
+            .expect("partial configured resolver failure must raise a Dns diagnosis");
+        assert!(
+            d.summary.contains("configured DNS resolvers failed"),
+            "summary must name the configured-resolver failure: {d:?}"
+        );
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.detail.contains("https://doh.example/dns-query")),
+            "evidence must identify the failed resolver: {d:?}"
+        );
+
+        // The reverse situation — the system resolver cannot see an internal
+        // name but the configured server resolves it — is normal split-horizon
+        // DNS and must not be reported as a resolver outage.
+        let custom_ok = DnsObservation {
+            hostname: "internal.example".into(),
+            resolver: ResolverKind::Custom("10.0.0.53:53".parse().unwrap()),
+            record_type: DnsRecordType::A,
+            records: vec![addr_rec("10.1.2.3")],
+            ttl: Some(60),
+            latency_ms: Some(5),
+            error: None,
+        };
+        let dns = [dns_fail("internal.example"), custom_ok];
+        let out = diagnose(&input(&dns, &[], &[], &[], &[]));
+        assert!(
+            !categories(&out).contains(&DiagnosticCategory::Dns),
+            "system split-horizon miss must not be a Dns diagnosis: {out:?}"
+        );
+    }
     #[test]
     fn ptr_failure_alone_does_not_raise_resolution_failure() {
         // `diagnose <ip-literal> --reverse` on an address with no PTR record

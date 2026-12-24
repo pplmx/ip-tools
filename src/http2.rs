@@ -235,7 +235,7 @@ async fn probe_impl(
     // Name the protocol up front so a *failed* observation keeps its identity
     // (an h2 failure would otherwise look like a bare base and the HTTP/2 row
     // of a failing host would be mislabeled).
-    let base = HttpObservation {
+    let mut base = HttpObservation {
         protocol: Some("HTTP/2".to_string()),
         ..HttpObservation::base(destination, host, method, path)
     };
@@ -245,6 +245,8 @@ async fn probe_impl(
         Err(failure) => return base.with_failure(failure),
     };
     let tls_obs = build_tls_observation(&conn, destination, host);
+    // Keep the completed handshake on every later failure observation too.
+    base.tls = Some(tls_obs);
 
     let (mut send_request, connection) = match tokio::time::timeout(timeout, h2::client::handshake(conn.stream)).await {
         Ok(Ok(pair)) => pair,
@@ -361,41 +363,64 @@ async fn probe_impl(
     let mut full_body: Vec<u8> = Vec::new();
     // Whole-body-deadline: a slow-dripping body cannot stall past --timeout.
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut cap_reached = false;
     loop {
         let chunk = match tokio::time::timeout_at(deadline, body.data()).await {
             Ok(Some(Ok(chunk))) => chunk,
-            Ok(Some(Err(e))) => return base.with_failure(http_error("http/2 body", &e)),
+            Ok(Some(Err(e))) => {
+                return HttpObservation {
+                    status: Some(status),
+                    location: location.clone(),
+                    headers: headers.clone(),
+                    ttfb_ms,
+                    failure: Some(http_error("http/2 body", &e)),
+                    ..base
+                };
+            }
             Ok(None) => {
                 ended = true;
                 break;
             }
             Err(_) => break, // body read timed out before completion
         };
-        let capped = push_bounded_body(
+        // The whole chunk was read off the wire (whatever was retained), so
+        // release its full flow-control window before any branch below.
+        let _ = body.flow_control().release_capacity(chunk.len());
+        if cap_reached {
+            // The previous chunk landed exactly on the cap. Only a further
+            // non-empty frame proves the body is longer than the cap.
+            if !chunk.is_empty() {
+                body_capped = true;
+                ended = true;
+                break;
+            }
+            continue;
+        }
+        let status = push_bounded_body(
             &mut snippet,
             body_output.is_some().then_some(&mut full_body),
             &mut bytes_read,
             max_body_bytes,
             &chunk[..],
         );
-        // The whole chunk was read off the wire (whatever was retained), so
-        // release its full flow-control window.
-        let _ = body.flow_control().release_capacity(chunk.len());
-        if capped {
+        if status.overflowed {
             ended = true;
             body_capped = true;
             break;
         }
+        cap_reached = status.cap_reached;
     }
 
-    let body_snippet = body_snippet_string(&snippet, (bytes_read as usize) > snippet.len());
+    let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
+    // Snapshot the probe latency before the optional file write: the capture
+    // artifact is an output side effect, not part of the network round trip.
+    let latency_ms = Some(start.elapsed().as_millis() as u64);
     if let Some(path) = body_output {
         if let Err(e) = crate::http_common::write_body_to_file(path, &full_body) {
             eprintln!("Warning: could not write response body to {}: {e}", path.display());
         }
     }
     HttpObservation {
-        tls: Some(tls_obs),
         status: Some(status),
         protocol: Some("HTTP/2".to_string()),
         location,
@@ -403,7 +428,7 @@ async fn probe_impl(
         body_bytes: ended.then_some(bytes_read),
         body_capped,
         body_snippet,
-        latency_ms: Some(start.elapsed().as_millis() as u64),
+        latency_ms,
         ttfb_ms,
         ..base
     }
