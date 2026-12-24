@@ -151,6 +151,32 @@ pub(super) fn family_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
                     "routing problem for one family".into(),
                 ],
             });
+        } else if !v4_ok && !v6_ok {
+            // Both families failed. If every failure is the local stack's
+            // no-route verdict, `connectivity_rules` deliberately stays quiet
+            // (no packet was ever sent), so without this branch the engine
+            // would fall through to Healthy for a host with no working route
+            // at all.
+            let bad: Vec<&TcpObservation> = input.tcp.iter().filter(|o| !o.success).collect();
+            if all_local_unreachability(&bad) {
+                out.push(Diagnosis {
+                    severity: Severity::Low,
+                    category: DiagnosticCategory::AddressFamily,
+                    confidence: Confidence::Medium,
+                    summary: format!(
+                        "IPv4 and IPv6 connectivity are locally unreachable (no route) for {}",
+                        input.hostname
+                    ),
+                    evidence: vec![Evidence {
+                        detail: "both families failed locally with network/host unreachable".into(),
+                    }],
+                    possible_causes: vec![
+                        "no IPv4 or IPv6 route on the probing host".into(),
+                        "local egress policy blocking both families".into(),
+                        "network interface down or without a usable address".into(),
+                    ],
+                });
+            }
         }
     }
     // A single-family probe (e.g. `--ipv6` scoping, or a name that only has

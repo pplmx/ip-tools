@@ -101,10 +101,11 @@ fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
         // exist (NXDOMAIN)'); other kinds (timeout, resets) carry information
         // and stay.
         (Some(err), _) => {
+            let message = escape_control_chars(&err.message);
             let detail = if matches!(err.kind, FailureKind::Dns) {
-                err.message.clone()
+                message
             } else {
-                format!("{} ({})", err.kind, err.message)
+                format!("{} ({message})", err.kind)
             };
             style.fail(detail)
         }
@@ -207,10 +208,10 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
             out.push_str(&format!("    SNI: {}\n", obs.sni));
         }
         if !obs.success {
-            let err = obs
-                .failure
-                .as_ref()
-                .map_or_else(|| "failed".to_string(), |e| format!("{} ({})", e.kind, e.message));
+            let err = obs.failure.as_ref().map_or_else(
+                || "failed".to_string(),
+                |e| format!("{} ({})", e.kind, escape_control_chars(&e.message)),
+            );
             out.push_str(&format!("    {}\n", style.fail(err)));
             continue;
         }
@@ -246,13 +247,20 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
     // An IPv6-literal SNI keeps its brackets (`Target::parse("[2001:db8::1]", _)`
     // stores the host as `[2001:db8::1]`), which fails to parse as an address.
     // Strip them so the presented name matches the bare IP SAN — the human
-    // report's `presented_name_differs` already trims for its sideline.
+    // report's `presented_name_differs` already trims for its sideline. A
+    // trailing root dot is equivalent for a DNS name (`example.com.`), so
+    // normalize it on both sides of the match.
     let sni = sni.trim_start_matches('[').trim_end_matches(']');
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
     if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
-        return sans.iter().any(|san| san.parse::<std::net::IpAddr>().ok() == Some(ip));
+        return sans.iter().any(|san| {
+            let san = san.strip_suffix('.').unwrap_or(san);
+            san.parse::<std::net::IpAddr>().ok() == Some(ip)
+        });
     }
     let sni_lower = sni.to_ascii_lowercase();
     sans.iter().any(|san| {
+        let san = san.strip_suffix('.').unwrap_or(san);
         let san_lower = san.to_ascii_lowercase();
         // A `*.` SAN covers exactly one left-most label below the suffix.
         san_lower.strip_prefix("*.").map_or_else(
@@ -269,6 +277,8 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
 /// expiry. The actionable lifetime annotation is painted — red when expired,
 /// yellow when expiring — so a terminal scan finds it.
 fn render_cert(style: Style, cert: &CertificateSummary) -> String {
+    let subject = escape_control_chars(&cert.subject);
+    let issuer = escape_control_chars(&cert.issuer);
     let valid = match (&cert.not_after_utc, &cert.not_before_utc) {
         (Some(a), Some(b)) => format!("valid {}..{}", b.trim_end_matches('Z'), a.trim_end_matches('Z')),
         _ => String::new(),
@@ -301,12 +311,10 @@ fn render_cert(style: Style, cert: &CertificateSummary) -> String {
     let sans = if cert.sans.is_empty() {
         String::new()
     } else {
-        format!("; sans: {}", cert.sans.join(", "))
+        let sans: Vec<String> = cert.sans.iter().map(|s| escape_control_chars(s)).collect();
+        format!("; sans: {}", sans.join(", "))
     };
-    format!(
-        "{} issued by {}{}{}{}",
-        cert.subject, cert.issuer, valid, lifetime, sans
-    )
+    format!("{subject} issued by {issuer}{valid}{lifetime}{sans}")
 }
 
 /// Number of days before expiry the certificate report flags as expiring.
@@ -434,14 +442,16 @@ fn render_status(style: Style, status: u16) -> String {
     }
 }
 
-/// Term-print-safe rendering of a server-controlled body snippet for the
-/// human report. C0 control characters — above all the ANSI ESC (`\x1b`) that
-/// a hostile body could otherwise use to spoof the tool's own styled verdicts,
-/// plus newlines that would split the `body content:` row — are emitted as
-/// visible escapes, so the report's rows and the terminal stay intact. JSON
-/// escapes by its serializer and CSV by its field quoting; this is the
-/// human-only guard.
-fn sanitize_snippet(s: &str) -> String {
+/// Term-print-safe rendering of server-controlled text (HTTP body snippets,
+/// certificate names/SANs, diagnosis evidence) for the human report. C0
+/// control characters — above all the ANSI ESC (`\x1b`) that a hostile body
+/// or certificate could otherwise use to spoof the tool's own styled verdicts,
+/// plus newlines that would split a report row — are emitted as visible
+/// escapes, so the report's rows and the terminal stay intact. JSON escapes by
+/// its serializer and CSV by its field quoting; this is the human-only guard,
+/// also applied when extracting certificate names so a hostile peer cannot
+/// smuggle control bytes into CSV/JSON either.
+pub(crate) fn escape_control_chars(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -452,10 +462,18 @@ fn sanitize_snippet(s: &str) -> String {
             '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {
                 out.push_str(&format!("\\x{:02x}", u32::from(c)));
             }
+            '\u{80}'..='\u{9f}' => {
+                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            }
             _ => out.push(c),
         }
     }
     out
+}
+
+/// Backwards-compatible local name for the body-snippet call sites/tests.
+fn sanitize_snippet(s: &str) -> String {
+    escape_control_chars(s)
 }
 
 /// Render HTTPS observations as human text.
@@ -505,7 +523,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                     "{} {} ({})",
                     obs.protocol.as_deref().unwrap_or("HTTP/1.1"),
                     failure.kind,
-                    failure.message
+                    escape_control_chars(&failure.message)
                 ))
             ));
             continue;
@@ -771,7 +789,11 @@ pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
 /// hostname is known, the bare address otherwise.
 fn route_host_cell(hop: &RouteHop) -> String {
     let addr = hop.addr.map_or_else(String::new, |a| a.to_string());
-    let hostname = hop.hostname.as_deref().filter(|n| !n.is_empty());
+    let hostname = hop
+        .hostname
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(escape_control_chars);
     match hostname {
         Some(n) => format!("{n} ({addr})"),
         None => addr,
@@ -782,7 +804,11 @@ fn route_host_cell(hop: &RouteHop) -> String {
 /// several distinct addresses across runs).
 fn route_repeat_host_cell(hop: &crate::RouteHopStats) -> String {
     let addrs = hop.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-    let hostname = hop.hostname.as_deref().filter(|n| !n.is_empty());
+    let hostname = hop
+        .hostname
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(escape_control_chars);
     match hostname {
         Some(n) => format!("{n} ({addrs})"),
         None => addrs,
@@ -874,17 +900,17 @@ pub fn render_diagnoses(style: &Style, diagnoses: &[Diagnosis]) -> String {
             d.category,
             d.confidence
         ));
-        out.push_str(&format!("    {}\n", d.summary));
+        out.push_str(&format!("    {}\n", escape_control_chars(&d.summary)));
         if !d.evidence.is_empty() {
             out.push_str("    Evidence:\n");
             for e in &d.evidence {
-                out.push_str(&format!("      - {}\n", e.detail));
+                out.push_str(&format!("      - {}\n", escape_control_chars(&e.detail)));
             }
         }
         if !d.possible_causes.is_empty() {
             out.push_str("    Possible causes:\n");
             for c in &d.possible_causes {
-                out.push_str(&format!("      - {c}\n"));
+                out.push_str(&format!("      - {}\n", escape_control_chars(c)));
             }
         }
         out.push('\n');
@@ -1919,6 +1945,10 @@ mod tests {
         assert!(!cert_covers_hostname("192.0.2.1", &sans(&["127.0.0.1"])));
         // No match.
         assert!(!cert_covers_hostname("other.example", &sans(&["example.com"])));
+        // A fully-qualified trailing root dot is equivalent for matching.
+        assert!(cert_covers_hostname("example.com.", &sans(&["example.com"])));
+        assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com."])));
+        assert!(cert_covers_hostname("127.0.0.1.", &sans(&["127.0.0.1"])));
     }
 
     #[test]
@@ -2302,6 +2332,42 @@ mod tests {
         assert!(render_tls(&colored, std::slice::from_ref(&tls_no)).contains("\x1b[31mno\x1b[0m"));
         assert!(
             render_tls(&colored, std::slice::from_ref(&tls_no)).contains("covers attacker.example: \x1b[31mno\x1b[0m")
+        );
+    }
+
+    #[test]
+    fn render_cert_escapes_server_controlled_control_characters() {
+        let cert = CertificateSummary {
+            subject: "CN=evil\x1b[31m\nOK".into(),
+            issuer: "CN=ca\r\x07".into(),
+            not_before_utc: None,
+            not_after_utc: None,
+            sans: vec!["ok.example\x1b[0m".into()],
+        };
+        let out = render_cert(Style::plain(), &cert);
+        assert!(!out.contains('\x1b'), "raw ESC must not reach the terminal: {out:?}");
+        assert!(!out.contains('\n'), "newline must not split the row: {out:?}");
+        assert!(out.contains("\\x1b"), "ESC must render visibly escaped: {out:?}");
+        assert!(out.contains("\\n"), "newline must render visibly escaped: {out:?}");
+    }
+
+    #[test]
+    fn render_diagnoses_escapes_server_controlled_evidence() {
+        let diagnosis = Diagnosis {
+            severity: Severity::Medium,
+            category: DiagnosticCategory::Certificate,
+            confidence: Confidence::Medium,
+            summary: "bad cert\x1b[31m".into(),
+            evidence: vec![Evidence {
+                detail: "subject CN=x\nCN=y".into(),
+            }],
+            possible_causes: vec!["cause\x1b[0m".into()],
+        };
+        let out = render_diagnoses(&Style::plain(), &[diagnosis]);
+        assert!(!out.contains('\x1b'), "raw ESC must not reach the terminal: {out:?}");
+        assert!(
+            out.contains("bad cert\\x1b[31m") && out.contains("CN=x\\nCN=y"),
+            "diagnosis text must be escaped: {out:?}"
         );
     }
 

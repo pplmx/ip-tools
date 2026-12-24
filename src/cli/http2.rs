@@ -52,7 +52,7 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
         style,
         render_http,
         |obs: &HttpObservation| obs.destination,
-        |obs: &HttpObservation| obs.failure.is_some(),
+        super::http::probe_failed,
         Some(super::http::render_http_csv),
         expect_check,
         move |host, dest, timeout| {

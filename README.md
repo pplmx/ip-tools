@@ -151,7 +151,7 @@ single-shot report.
 
 Example output:
 
-```
+```text
 DNS example.com
   system
     A   : 104.20.23.154, 172.66.147.243 (15 ms)
@@ -232,7 +232,8 @@ As with `--server`, every such resolver's answers feed the same addressed
 pool, so probing through an encrypted resolver is a steering-detection path
 that the *system* resolver cannot silently redirect. Endpoints whose
 certificate does not cover an IP-literal endpoint use `--insecure` (available
-on every probe command except `tcp`).
+on every probe command; on `tcp` it applies only to `--doh`/`--dot` endpoint
+certificate checks).
 
 ### TCP connectivity
 
@@ -286,7 +287,7 @@ ip-tools diagnose example.com --ipv4
 
 Example output:
 
-```
+```text
 TCP connect
   104.20.23.154:443        PASS      198 ms
   172.66.147.243:443       PASS      179 ms
@@ -303,10 +304,10 @@ ip-tools tls 10.0.0.5:443 --insecure   # skip certificate validation
 ip-tools tls example.com --tls-version 1.3   # offer TLS 1.3 only
 ```
 
-`--insecure` (also on `http`, `http2`, `http3` and `diagnose`) skips TLS/QUIC
-certificate validation — useful for self-signed or private-PKI endpoints.
-Signatures on the wire are still verified; only the certificate chain check is
-skipped.
+`--insecure` (also on `http`, `http2`, `http3`, `diagnose`, and `tcp` when
+resolving via `--doh`/`--dot`) skips TLS/QUIC certificate validation — useful
+for self-signed or private-PKI endpoints. Signatures on the wire are still
+verified; only the certificate chain check is skipped.
 
 `--tls-version 1.2|1.3` offers only that protocol version during the handshake
 (default `auto` = rustls defaults), so you can verify *which* TLS versions an
@@ -337,7 +338,7 @@ observation), so inspecting HTTPS in the terminal keeps the coverage signal.
 
 Example output:
 
-```
+```text
 TLS handshake
   104.20.23.154:443
     SNI: example.com
@@ -494,7 +495,7 @@ to before.
 
 Example output:
 
-```
+```text
 HTTPS
   104.20.23.154:443
     host: example.com
@@ -523,7 +524,7 @@ ip-tools http2 example.com --method HEAD
 
 Example output:
 
-```
+```text
 HTTPS
   104.20.23.154:443
     host: example.com
@@ -549,7 +550,7 @@ ip-tools http3 cloudflare.com --method GET
 
 Example output:
 
-```
+```text
 HTTPS
   104.16.132.229:443
     host: cloudflare.com
@@ -628,7 +629,7 @@ such line (its output is unchanged).
 Example output (on a host whose IPv6 has no route — the IPv4 path works, the
 IPv6 and QUIC paths fail locally):
 
-```
+```text
 DNS example.com
   system
     A   : 104.20.23.154, 172.66.147.243 (15 ms)
@@ -678,7 +679,7 @@ ip-tools route example.com --count 5  # repeat the trace to see path stability
 
 Example output:
 
-```
+```text
 Traceroute
    1  *
    2  10.135.5.254                             0 ms
@@ -756,7 +757,7 @@ ip-tools probe example.com --protocol http --expect-rate 0.97 --count 100
 
 Example output:
 
-```
+```text
 Repeated probes
   104.20.23.154:443
     attempts: 8
@@ -796,12 +797,13 @@ ip-tools route example.com --strict || echo "a hop was lost"
 ```
 
 `--strict` is per-command: a failed/address probe (each address), any failed
-attempt (repeated `probe`), any configured resolver lookup that failed while
-another resolver answered (the probe family prints a `Warning:` even without
-`--strict`; `diagnose` raises a non-`Healthy` DNS diagnosis for the same
-condition), any failed DNS lookup (`dns`), any non-`Healthy` diagnosis
-(`diagnose`) or any lost hop (`route`). Output is still rendered in full;
-only the exit code changes.
+attempt (repeated `probe`), any HTTP response whose headers arrived but whose
+body did not complete (also a `--expect-*` violation), any configured resolver
+lookup that failed while another resolver answered (the probe family prints a
+`Warning:` even without `--strict`; `diagnose` raises a non-`Healthy` DNS
+diagnosis for the same condition), any failed DNS lookup (`dns`), any
+non-`Healthy` diagnosis (`diagnose`) or any lost hop (`route`). Output is still
+rendered in full; only the exit code changes.
 
 Two cases exit `1` **even without `--strict`**, because the run could not
 complete at all: a target that produced no address to probe — the hostname
@@ -844,7 +846,7 @@ ip-tools completions powershell
 
 `ip-tools` separates measurement from diagnosis:
 
-```
+```text
 measurement layer  →  normalized observations  →  diagnostic engine  →  report
 ```
 
@@ -916,7 +918,7 @@ println!("success={} latency={:?}", obs.success, obs.latency_ms);
 
 Licensed under either of
 
- * Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
- * MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.

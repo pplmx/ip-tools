@@ -88,7 +88,7 @@ fn build_command() -> Command {
         .subcommand(probe_command(
             "tcp",
             "test TCP connectivity to a host:port across its addresses",
-            &[strict_arg(), ipv4_arg(), ipv6_arg(), csv_arg()],
+            &[insecure_arg(), strict_arg(), ipv4_arg(), ipv6_arg(), csv_arg()],
         ))
         .subcommand(probe_command(
             "tls",
@@ -348,6 +348,7 @@ fn doh_arg() -> Arg {
         .long("doh")
         .value_name("URL")
         .action(ArgAction::Append)
+        .value_parser(endpoint_arg)
         .help("DNS-over-HTTPS endpoint to query (repeatable), e.g. https://1.1.1.1/dns-query (use --insecure for IP-literal endpoints)")
 }
 
@@ -357,6 +358,7 @@ fn dot_arg() -> Arg {
         .long("dot")
         .value_name("HOST[:PORT]")
         .action(ArgAction::Append)
+        .value_parser(endpoint_arg)
         .help("DNS-over-TLS endpoint to query (repeatable), e.g. 1.1.1.1 (port defaults to 853; use --insecure for IP-literal endpoints)")
 }
 
@@ -590,6 +592,20 @@ fn sni_arg() -> Arg {
         .value_name("NAME")
         .value_parser(validate_sni)
         .help("present this hostname as SNI (and HTTP Host) instead of the target host")
+}
+
+/// Validate a `--doh` / `--dot` endpoint value: non-empty and free of
+/// whitespace/control characters. Both are hostname/URL-shaped, so whitespace
+/// is malformed and control bytes would otherwise flow into resolver labels
+/// and error text in reports.
+fn endpoint_arg(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("must be a non-empty endpoint".to_string());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{s:?} must not contain whitespace or control characters"));
+    }
+    Ok(s.to_string())
 }
 
 /// Validate a `--sni` value as a DNS name or IP literal. A typo (empty,
@@ -1813,6 +1829,11 @@ fn parse_header_line(line: &str) -> Result<(String, String), String> {
             "invalid header {line:?}: the value contains a control character"
         ));
     }
+    if !value.is_ascii() {
+        return Err(format!(
+            "invalid header {line:?}: the value must be ASCII (HTTP/2 field values are visible ASCII or HTAB)"
+        ));
+    }
     Ok((name.to_string(), value.to_string()))
 }
 
@@ -1853,7 +1874,66 @@ pub fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>,
             }
         }
     }
+    validate_host_header_override(&headers)?;
     Ok(headers)
+}
+
+/// Validate an explicit `host` header override as a URI authority before any
+/// probe runs. The HTTP/2 and HTTP/3 paths build `https://<host>/...` from
+/// this value; a bad override (space, invalid port, empty value, userinfo)
+/// otherwise surfaces as a per-address `Protocol` failure with exit 0, looking
+/// like a network problem. A bare IPv6 literal is accepted because the wire
+/// helpers re-bracket it; every other value must round-trip as an authority.
+fn validate_host_header_override(headers: &[(String, String)]) -> Result<(), String> {
+    let Some((_, value)) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host")) else {
+        return Ok(());
+    };
+    let bad = || format!("invalid 'host' header {value:?}: expected host[:port] (IPv6 literals in brackets)");
+    if value.is_empty() {
+        return Err("invalid 'host' header: the value must not be empty".to_string());
+    }
+    if value.contains('@') {
+        return Err(format!(
+            "invalid 'host' header {value:?}: userinfo is not allowed in a host authority"
+        ));
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(());
+    }
+    // `http::uri::Authority` accepts a non-numeric port textually (its
+    // `port()` accessor just returns None), so validate the port grammar here
+    // before the URI round-trip.
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return Err(bad());
+        };
+        if addr.is_empty() {
+            return Err(bad());
+        }
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or_else(bad)?),
+        };
+        (addr, port)
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err(bad());
+        }
+        (host, Some(port))
+    } else {
+        (value.as_str(), None)
+    };
+    if host.is_empty() || port.is_some_and(|p| p.is_empty() || p.parse::<u16>().is_err()) {
+        return Err(bad());
+    }
+    let candidate = format!("https://{value}/");
+    if candidate
+        .parse::<hyper::Uri>()
+        .is_ok_and(|uri| uri.authority().is_some_and(|authority| authority.as_str() == value))
+    {
+        return Ok(());
+    }
+    Err(bad())
 }
 
 /// Parse a sweep command's positional `target` list (each `host[:port]`),
@@ -1889,11 +1969,12 @@ fn ipv6_port_hint(input: &str) -> Option<String> {
 /// handlers, would eat the user's target lines and report them as malformed
 /// headers). Fail fast at the start of a run instead.
 pub fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
-    let uses_stdin =
-        |vals: Option<clap::parser::ValuesRef<'_, String>>| -> bool { vals.is_some_and(|mut v| v.any(|s| s == "-")) };
-    let count = usize::from(uses_stdin(sub_m.get_many::<String>("target")))
-        + usize::from(uses_stdin(sub_m.get_many::<String>("header")))
-        + usize::from(uses_stdin(sub_m.get_many::<String>("body")));
+    let stdin_uses = |vals: Option<clap::parser::ValuesRef<'_, String>>| -> usize {
+        vals.map_or(0, |v| v.filter(|s| s.as_str() == "-").count())
+    };
+    let count = stdin_uses(sub_m.get_many::<String>("target"))
+        + stdin_uses(sub_m.get_many::<String>("header"))
+        + stdin_uses(sub_m.get_many::<String>("body"));
     if count > 1 {
         return Err(
             "only one input may come from stdin ('-'): the target list, --header, and --body all read the same stdin"
@@ -2163,6 +2244,49 @@ mod tests {
     }
 
     #[test]
+    fn host_header_override_must_be_a_valid_authority() {
+        for good in [
+            "example.com",
+            "example.com:8443",
+            "1.2.3.4",
+            "[::1]",
+            "[::1]:8443",
+            "::1",
+        ] {
+            let headers = vec![("host".to_string(), good.to_string())];
+            assert!(
+                validate_host_header_override(&headers).is_ok(),
+                "{good:?} should be accepted as a host override"
+            );
+        }
+        for bad in [
+            "",
+            "bad host",
+            "example.com/path",
+            "example.com:notaport",
+            "user@example.com",
+            "example.com?x",
+        ] {
+            let headers = vec![("host".to_string(), bad.to_string())];
+            assert!(
+                validate_host_header_override(&headers).is_err(),
+                "{bad:?} should be rejected as a host override"
+            );
+        }
+        // No host override is fine.
+        assert!(validate_host_header_override(&[("accept".into(), "*/*".into())]).is_ok());
+    }
+
+    #[test]
+    fn endpoint_arg_rejects_empty_whitespace_and_control_input() {
+        assert!(endpoint_arg("https://1.1.1.1/dns-query").is_ok());
+        assert!(endpoint_arg("[::1]:853").is_ok());
+        for bad in ["", "https://1.1.1.1/a b", "1.1.1.1\n:853", "https://1.1.1.1/\x1b[31m"] {
+            assert!(endpoint_arg(bad).is_err(), "endpoint {bad:?} must be rejected");
+        }
+    }
+
+    #[test]
     fn header_line_validation_rejects_malformed_names_and_values() {
         // Well-formed headers parse, including punctuation-heavy tokens and
         // values with spaces/tabs.
@@ -2183,6 +2307,13 @@ mod tests {
         assert!(parse_header_line("x: a\x7fb")
             .unwrap_err()
             .contains("control character"));
+        // Non-ASCII Unicode cannot be put on the wire as a `HeaderValue`;
+        // reject it at parse instead of producing a per-address Protocol
+        // failure observation with exit 0.
+        let err = parse_header_line("x: café").unwrap_err();
+        assert!(err.contains("ASCII"), "non-ASCII header must fail clearly: {err}");
+        // HTAB is the one legal sub-0x20 byte in a field value.
+        assert_eq!(parse_header_line("x: a\tb").unwrap(), ("x".into(), "a\tb".into()));
     }
 
     #[test]

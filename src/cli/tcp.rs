@@ -11,6 +11,17 @@ use std::process::ExitCode;
 /// Resolve a target's addresses and probe TCP connectivity to each in
 /// parallel (bounded by `--concurrency`).
 pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
+    // `tcp` itself has no TLS handshake, but `--insecure` governs certificate
+    // validation for `--doh`/`--dot` resolver endpoints (parity with
+    // `probe --protocol tcp --insecure --doh/--dot`). Reject it only when no
+    // encrypted resolver is configured, where it would be a silent no-op.
+    let no_encrypted_resolver = sub_m.get_many::<String>("doh").is_none() && sub_m.get_many::<String>("dot").is_none();
+    if sub_m.get_flag("insecure") && no_encrypted_resolver {
+        eprintln!(
+            "Error: --insecure does not apply to tcp (no TLS handshake); it only disables --doh/--dot endpoint certificate checks"
+        );
+        return ExitCode::FAILURE;
+    }
     run_probe_flow(
         sub_m,
         style,

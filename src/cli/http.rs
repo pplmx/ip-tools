@@ -58,7 +58,7 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
         style,
         render_human,
         |obs: &HttpObservation| obs.destination,
-        |obs: &HttpObservation| obs.failure.is_some(),
+        probe_failed,
         Some(render_http_csv),
         expect_check,
         move |host, dest, timeout| {
@@ -118,11 +118,19 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
+/// Whether an HTTP-family observation failed to complete: either a transport/
+/// protocol failure or headers followed by a body that never reached its end
+/// (`body_bytes: None`). The latter is a successful header exchange but an
+/// incomplete probe, so `--strict` must count it as a failure too.
+pub(super) const fn probe_failed(obs: &HttpObservation) -> bool {
+    obs.failure.is_some() || (obs.status.is_some() && obs.body_bytes.is_none())
+}
+
 /// Build the per-observation `--expect-status` / `--expect-contains` checker
 /// for an HTTP-family probe from its parsed expectation. The asserted shape is
-/// evaluated per observed address; a probe that failed to complete carries no
-/// response to assert on, so it can never satisfy the expectation. Shared by
-/// `http`, `http2` and `http3`.
+/// evaluated per observed address; a probe that failed to complete — including
+/// a response whose headers arrived but whose body stalled — can never satisfy
+/// the expectation. Shared by `http`, `http2` and `http3`.
 pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<super::ExpectCheck<HttpObservation>> {
     let e = expectation?;
     Some(Box::new(move |obs: &HttpObservation| {
@@ -131,7 +139,7 @@ pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<su
             obs.status,
             obs.body_snippet.as_deref(),
             obs.body_bytes,
-            obs.failure.is_some(),
+            probe_failed(obs),
         )
     }) as super::ExpectCheck<HttpObservation>)
 }

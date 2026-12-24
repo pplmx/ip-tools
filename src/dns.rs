@@ -121,6 +121,14 @@ impl DnsClient {
         // the system answer stays first (`--server A --server B` no longer
         // flips, and a custom address never jumps ahead of `system`).
         results.sort_by_key(|o| resolver_sort_key(&o.resolver));
+        if results.is_empty() {
+            // Both the system resolver and every explicitly configured server
+            // failed to construct (e.g. an unreadable system resolver config).
+            // Returning an empty list made `dns` render a blank success with
+            // `--strict` still exiting 0; surface a real failure observation
+            // instead.
+            results.push(no_resolver_observation(host, record_type));
+        }
         results
     }
 
@@ -163,6 +171,24 @@ impl DnsClient {
         // re-sorted by resolver kind/label to render identically across runs.
         out.sort_by_key(|r| resolver_sort_key(&r.resolver));
         out
+    }
+}
+
+/// Build the failure observation used when no resolver could be constructed
+/// at all (system configuration unreadable and no custom server available).
+fn no_resolver_observation(host: &str, record_type: DnsRecordType) -> DnsObservation {
+    DnsObservation {
+        hostname: host.to_string(),
+        resolver: ResolverKind::System,
+        record_type,
+        records: Vec::new(),
+        ttl: None,
+        latency_ms: None,
+        error: Some(ProbeError {
+            kind: FailureKind::Dns,
+            message: "no DNS resolver available (system resolver configuration could not be read and no custom server was constructed)"
+                .to_string(),
+        }),
     }
 }
 
@@ -1678,6 +1704,16 @@ mod tests {
             "unbracketed IPv6 authority must be rejected up front"
         );
         assert!(parse_doh_url("https://a:b:c/dns-query").is_err());
+    }
+
+    #[test]
+    fn no_resolver_fallback_is_a_real_dns_failure_observation() {
+        let obs = no_resolver_observation("host.example", DnsRecordType::A);
+        assert_eq!(obs.resolver, ResolverKind::System);
+        assert_eq!(obs.records.len(), 0);
+        let err = obs.error.expect("fallback must carry an error");
+        assert_eq!(err.kind, FailureKind::Dns);
+        assert!(err.message.contains("no DNS resolver available"));
     }
 
     #[test]

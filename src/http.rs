@@ -546,6 +546,7 @@ where
             Ok(Some(Err(e))) => {
                 return HttpObservation {
                     status: Some(status),
+                    protocol: protocol.clone(),
                     location: location.clone(),
                     headers: headers.clone(),
                     ttfb_ms,

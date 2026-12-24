@@ -385,7 +385,7 @@ async fn encrypted_repeat(
 }
 
 /// Render every DNS row across every target as CSV: a header then one
-/// `host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl`
+/// `host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl,records`
 /// row per (resolver, record type). Single-shot rows are attempts=1; repeat
 /// rows use the aggregated latency statistics and carry the minimum record
 /// TTL observed across the successful answers (the caching-relevant bound).

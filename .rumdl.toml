@@ -27,3 +27,8 @@ punctuation = ".,;:!。，；：！"
 [MD060]
 enabled = true
 style = "aligned"
+
+# Changelog entries are long single-line audit records, and Unreleased keeps
+# multiple Fixed blocks from successive audit rounds; do not rewrite history.
+[per-file-ignores]
+"CHANGELOG.md" = ["MD013", "MD024"]

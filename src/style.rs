@@ -64,7 +64,8 @@ impl Style {
         Self::from_parts(
             no_color,
             std::io::stdout().is_terminal(),
-            std::env::var_os("NO_COLOR").is_some(),
+            // no-color.org: only a present *non-empty* value disables color.
+            std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
         )
     }
 

@@ -39,7 +39,8 @@ impl Progress {
         let shown = should_show(
             total,
             no_color_flag,
-            std::env::var_os("NO_COLOR").is_some(),
+            // no-color.org: only a present *non-empty* value quiets output.
+            std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
             std::io::stderr().is_terminal(),
         );
         Self {

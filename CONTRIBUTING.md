@@ -49,9 +49,10 @@ cargo test
 
 Git hooks (standalone husky-rs scripts in `.husky/`) are activated by
 pointing `core.hooksPath` at them — run `just init` once after cloning.
-They enforce the same checks as CI: `cargo fmt --check` and `cargo clippy` on
-commit, conventional commit messages, and full tests on push (`just quick`).
-To skip hooks for a commit, use `HUSKY=0 git commit`.
+They enforce `cargo fmt --check` on commit (pre-commit), conventional commit
+messages (commit-msg), and the full local gate on push (`just quick`: fmt,
+clippy, Markdown, docs, doctests, tests). To skip hooks for a commit, use
+`HUSKY=0 git commit`.
 
 ### Useful Commands
 

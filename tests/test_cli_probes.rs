@@ -301,6 +301,14 @@ fn stdin_conflict_fails_fast_without_consuming_stdin() {
         .assert()
         .failure()
         .stderr(contains("only one input may come from stdin"));
+    // Repeating the same stdin marker also conflicts: the second read would
+    // consume nothing and silently drop the operator's second target list.
+    cmd()
+        .args(["http", "-", "-"])
+        .write_stdin("1.1.1.1\n")
+        .assert()
+        .failure()
+        .stderr(contains("only one input may come from stdin"));
     // A single stdin consumer still works (target list from stdin).
     let addr = local_tcp_listener();
     cmd()
@@ -474,10 +482,10 @@ fn probe_cli_rejects_sni_for_a_tcp_repeat() {
 #[test]
 fn probe_cli_rejects_insecure_for_a_tcp_repeat() {
     // `--insecure` disables certificate verification — meaningless where there
-    // is no handshake. The standalone `tcp` subcommand doesn't define the flag,
-    // so `probe --protocol tcp --insecure` used to run a plain TCP repeat
-    // silently (exit 0). It must fail fast, while `--insecure` stays valid on
-    // the TLS-over-TCP protocols.
+    // is no handshake. Without an encrypted `--doh`/`--dot` resolver it must
+    // fail fast on both `probe --protocol tcp --insecure` and standalone
+    // `tcp --insecure`, while `--insecure` stays valid for the TLS-over-TCP
+    // protocols and for the encrypted resolver endpoints themselves.
     let addr = local_tcp_listener();
     cmd()
         .args([
@@ -494,6 +502,11 @@ fn probe_cli_rejects_insecure_for_a_tcp_repeat() {
         .assert()
         .failure()
         .stderr(contains("--insecure does not apply to --protocol tcp"));
+    cmd()
+        .args(["tcp", &addr.to_string(), "--insecure"])
+        .assert()
+        .failure()
+        .stderr(contains("--insecure does not apply to tcp"));
 }
 
 #[test]

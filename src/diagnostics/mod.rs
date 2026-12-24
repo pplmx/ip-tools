@@ -331,6 +331,47 @@ mod tests {
     }
 
     #[test]
+    fn both_families_locally_unreachable_are_not_reported_healthy() {
+        // A dual-stack target probed from a host with no usable route for
+        // either family: every TCP connect fails locally with ENETUNREACH.
+        // The total-loss rule suppresses destination blame, so the family
+        // rule must name the local no-route condition instead of Healthy.
+        let tcp = [
+            TcpObservation {
+                destination: "192.0.2.1:443".parse().unwrap(),
+                success: false,
+                latency_ms: None,
+                failure: Some(ProbeError {
+                    kind: FailureKind::NetworkUnreachable,
+                    message: "network unreachable".into(),
+                }),
+            },
+            TcpObservation {
+                destination: "[2001:db8::1]:443".parse().unwrap(),
+                success: false,
+                latency_ms: None,
+                failure: Some(ProbeError {
+                    kind: FailureKind::NetworkUnreachable,
+                    message: "network unreachable".into(),
+                }),
+            },
+        ];
+        let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
+        assert!(
+            !categories(&out).contains(&DiagnosticCategory::Healthy),
+            "dual-family local unreachability must not be Healthy: {out:?}"
+        );
+        let af = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::AddressFamily)
+            .expect("the local condition must be named");
+        assert!(
+            af.summary.contains("IPv4 and IPv6") && af.summary.contains("locally unreachable"),
+            "summary must name both locally-unreachable families: {af:?}"
+        );
+    }
+
+    #[test]
     fn single_family_locally_unreachable_is_not_reported_healthy() {
         // `diagnose --ipv6 <v6>` from a v4-only-routed host: every observation
         // is IPv6 (single family) and every one fails with a LOCAL no-route
@@ -812,6 +853,42 @@ mod tests {
             "system split-horizon miss must not be a Dns diagnosis: {out:?}"
         );
     }
+    #[test]
+    fn certificate_coverage_uses_http_embedded_tls_evidence() {
+        // An HTTP/3 observation can carry a certificate different from the
+        // standalone TCP TLS probe (or be the only TLS evidence in a synthetic
+        // input). The coverage rule must inspect both sources.
+        let dest: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let cert = crate::model::CertificateSummary {
+            subject: "CN=wrong.example".into(),
+            issuer: "CN=CA".into(),
+            not_before_utc: None,
+            not_after_utc: None,
+            sans: vec!["wrong.example".into()],
+        };
+        let mut http = HttpObservation::base(dest, "example.com", "GET", "/");
+        http.protocol = Some("HTTP/3".into());
+        http.status = Some(200);
+        http.body_bytes = Some(0);
+        http.tls = Some(TlsObservation {
+            destination: dest,
+            sni: "example.com".into(),
+            success: true,
+            version: Some("TLSv1.3".into()),
+            cipher: None,
+            alpn: Some("h3".into()),
+            certificate: Some(cert),
+            latency_ms: Some(5),
+            failure: None,
+        });
+        let out = diagnose(&input(&[], &[], &[], &[http], &[]));
+        assert!(
+            out.iter()
+                .any(|d| d.category == DiagnosticCategory::Certificate && d.summary.contains("does not cover")),
+            "HTTP/3 certificate coverage must be diagnosed: {out:?}"
+        );
+    }
+
     #[test]
     fn ptr_failure_alone_does_not_raise_resolution_failure() {
         // `diagnose <ip-literal> --reverse` on an address with no PTR record

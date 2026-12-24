@@ -21,6 +21,14 @@ impl Target {
     /// Returns [`DiagError::InvalidTarget`] when the port is non-numeric or
     /// the input is malformed.
     pub fn parse(input: &str, default_port: u16) -> Result<Self> {
+        // Control characters are never valid in a host or port and would
+        // otherwise flow unescaped into DNS errors and human/CSV reports.
+        // Check the raw input before trimming so a trailing tab/newline is not
+        // silently normalized away.
+        if input.chars().any(char::is_control) {
+            return Err(invalid(input.trim(), "contains control characters"));
+        }
+
         // Normalize surrounding whitespace up front: the stored `host` is what
         // later hits DNS/resolution, so `" example.com "` (a paste/quote slip
         // from a library caller — the CLI trims before this) must not keep its
@@ -191,6 +199,16 @@ mod tests {
             assert!(
                 err.contains("[]"),
                 "empty-bracket error should name the input {input}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_control_characters_in_targets() {
+        for bad in ["example.com\n:443", "exa\x1bmple.com", "example.com\t"] {
+            assert!(
+                Target::parse(bad, 443).is_err(),
+                "control input must be rejected: {bad:?}"
             );
         }
     }

@@ -105,6 +105,10 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         eprintln!("Error: no targets to probe (the target list is empty)");
         return ExitCode::FAILURE;
     }
+    // JSON shape is determined by the invocation, not by how many hosts
+    // happened to resolve: a multi-target sweep that loses one host must stay
+    // an array, never silently collapse into a single-object document.
+    let single = targets.len() == 1;
 
     // A `--sni` override presents a chosen hostname as SNI (and HTTP `Host`)
     // while the probe pipeline still connects to each target's resolved
@@ -227,8 +231,10 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let out_ok = if csv {
         print_stdout(&render_csv(&reports))
     } else if json {
-        if reports.len() == 1 {
-            print_stdout(&format!("{}\n", to_json(&reports[0])))
+        if single {
+            reports
+                .first()
+                .is_none_or(|report| print_stdout(&format!("{}\n", to_json(report))))
         } else {
             print_stdout(&format!("{}\n", to_json(&reports)))
         }
@@ -536,9 +542,16 @@ impl DiagnoseReport {
     /// probes) and the verdicts as human text, so multi-target output is the
     /// concatenation of each host's report.
     fn render_human(&self, style: Style, plain: bool) -> String {
+        // The DNS heading is kept even for an IP-literal target with no
+        // resolver observations: it identifies the report block (and peers
+        // with human output from earlier releases).
         let mut out = render_dns(&style, &self.target, &self.dns);
         out.push_str(&render_tcp(&style, &self.tcp));
-        out.push_str(&render_tls(&style, &self.tls));
+        // `--plain` skips the TLS phase entirely; do not print an empty TLS
+        // section heading as if the probe had run.
+        if !plain && !self.tls.is_empty() {
+            out.push_str(&render_tls(&style, &self.tls));
+        }
         // A `--plain` run has no TLS layer and so is headed `HTTP`, not
         // `HTTPS` (see `render_http_plain`).
         let http_section = if plain {
@@ -700,7 +713,9 @@ async fn collect_http_probes(
         })
         .await;
 
-    let mut http2: Vec<HttpObservation> =
+    let mut http2: Vec<HttpObservation> = if plain {
+        Vec::new()
+    } else {
         parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
             let (host, method, path, headers, body) = (
                 host_2.clone(),
@@ -742,9 +757,12 @@ async fn collect_http_probes(
                 }
             }
         })
-        .await;
+        .await
+    };
 
-    let mut http3: Vec<HttpObservation> =
+    let mut http3: Vec<HttpObservation> = if plain {
+        Vec::new()
+    } else {
         parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
             let (host, method, path, headers, body) = (
                 host_3.clone(),
@@ -784,7 +802,8 @@ async fn collect_http_probes(
                 }
             }
         })
-        .await;
+        .await
+    };
 
     // Deterministic per protocol: each vector arrives in JoinSet completion
     // order; within a protocol group the rows are re-sorted to the canonical

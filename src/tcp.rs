@@ -86,6 +86,10 @@ pub(crate) fn classify_io_error(e: &std::io::Error) -> FailureKind {
         std::io::ErrorKind::ConnectionRefused => ConnectionRefused,
         std::io::ErrorKind::ConnectionReset => ConnectionReset,
         std::io::ErrorKind::TimedOut => Timeout,
+        // Portable kinds (notably Windows, whose raw WSA codes are not the
+        // Unix errno values mapped below).
+        std::io::ErrorKind::NetworkUnreachable => NetworkUnreachable,
+        std::io::ErrorKind::HostUnreachable => HostUnreachable,
         _ => match e.raw_os_error() {
             // ENETUNREACH: 101 = Linux, 64 = macOS. EADDRNOTAVAIL: 99 = Linux,
             // 49 = macOS ("cannot assign requested address" — no usable local
@@ -136,6 +140,14 @@ mod tests {
     fn classifies_timeout_by_kind() {
         let e = std::io::Error::new(std::io::ErrorKind::TimedOut, "t");
         assert_eq!(classify_io_error(&e), FailureKind::Timeout);
+    }
+
+    #[test]
+    fn classifies_unreachable_by_portable_kind() {
+        let net = std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "net");
+        let host = std::io::Error::new(std::io::ErrorKind::HostUnreachable, "host");
+        assert_eq!(classify_io_error(&net), FailureKind::NetworkUnreachable);
+        assert_eq!(classify_io_error(&host), FailureKind::HostUnreachable);
     }
 
     #[test]

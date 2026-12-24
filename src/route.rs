@@ -228,7 +228,11 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
                             break;
                         }
                     }
-                    Err(_) => {}
+                    // A persistent receive error (e.g. a descriptor/socket
+                    // failure) is a local transport error, not a lost hop:
+                    // propagating it stops the caller from busy-spinning on
+                    // the error until the per-probe deadline expires.
+                    Err(e) => return Err(format!("failed to receive ICMP reply: {e}")),
                 }
             }
             // The hop answered: sending the remaining probes is wasted work —
@@ -293,6 +297,10 @@ fn open_icmp_socket() -> Result<i32, String> {
 fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
     use libc::{setsockopt, timeval, SOL_SOCKET, SO_RCVTIMEO};
 
+    // A zero `timeval` means "wait forever" to `SO_RCVTIMEO`; the remaining
+    // probe deadline can be sub-microsecond near the end of a 1 ms timeout,
+    // which would otherwise turn a bounded receive into an indefinite block.
+    let timeout = timeout.max(Duration::from_micros(1));
     let tv = timeval {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_usec: timeout.subsec_micros() as libc::suseconds_t,
@@ -351,6 +359,11 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
             // the loop start decides whether the probe is actually expired.
             continue;
         }
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            // A signal interrupted the blocking receive; retry until the
+            // probe deadline instead of surfacing a spurious local error.
+            continue;
+        }
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
@@ -363,7 +376,7 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
 /// Layout: `outer IP header` + `ICMP header (8)` + `offending IP header` + `UDP`.
 #[cfg(target_os = "linux")]
 const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
-    if len < 28 {
+    if len < 28 || len > buf.len() {
         return None;
     }
     let outer_ihl = ((buf[0] & 0x0f) as usize) * 4;
@@ -454,6 +467,11 @@ mod tests {
     fn parses_inner_udp_source_port() {
         let p = build_icmp_time_exceeded(0x1234);
         assert_eq!(parse_icmp_udp_src(&p, p.len()), Some((11, 0x1234)));
+        assert_eq!(
+            parse_icmp_udp_src(&p[..20], p.len()),
+            None,
+            "len must not exceed buffer"
+        );
     }
 
     #[test]

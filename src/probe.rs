@@ -312,8 +312,12 @@ fn http_outcome(obs: HttpObservation) -> (bool, Option<u64>, Option<FailureKind>
         }
         (true, obs.latency_ms, None, obs.status, obs.ttfb_ms)
     } else {
+        // A failure after headers arrived (e.g. a transport error mid-body)
+        // still observed a status and a TTFB; keep them alongside the failure
+        // kind so the repeat distribution does not lose what the server did
+        // answer, matching the stalled-body branch above.
         let kind = obs.failure.map(|f| f.kind);
-        (false, None, kind, None, None)
+        (false, None, kind, obs.status, obs.ttfb_ms)
     }
 }
 
@@ -342,8 +346,9 @@ where
         }
         // TTFB is the time until response headers arrive, so it is a valid
         // sample for every attempt that reached headers — including one whose
-        // body later stalled (the single-shot probe reports its ttfb too).
-        // Transport failures carry `None` and are unaffected.
+        // body later failed/stalled (the single-shot probe reports its ttfb
+        // too). Transport failures before headers carry `None` and are
+        // unaffected.
         if let Some(ttfb_ms) = ttfb_ms {
             ttfb.push(ttfb_ms);
         }
@@ -355,7 +360,9 @@ where
         }
     }
 
-    let failures_total: usize = failures.values().sum();
+    // Failed attempts are the exact complement of successes, even if an
+    // attempt ever arrives without a classified failure kind.
+    let failures_total = attempts.saturating_sub(successes);
     let mut failure_counts: Vec<FailureCount> = failures
         .into_iter()
         .map(|(kind, count)| FailureCount { kind, count })
@@ -414,6 +421,25 @@ mod tests {
             ttfb_ms: Some(0),             // headers answered immediately
             failure: None,
         }
+    }
+
+    #[test]
+    fn http_outcome_keeps_status_and_ttfb_for_a_failed_observation() {
+        // A transport error after the headers arrived carries both a classified
+        // failure and the observed status/TTFB; the repeat aggregate must keep
+        // the response evidence rather than dropping it.
+        let mut obs = stalled_obs(50);
+        obs.failure = Some(crate::model::ProbeError {
+            kind: FailureKind::Http,
+            message: "body reset".into(),
+        });
+        obs.body_bytes = None;
+        let (ok, latency, kind, status, ttfb) = http_outcome(obs);
+        assert!(!ok);
+        assert_eq!(latency, None);
+        assert_eq!(kind, Some(FailureKind::Http));
+        assert_eq!(status, Some(200), "status observed before the body error must survive");
+        assert_eq!(ttfb, Some(0), "TTFB observed before the body error must survive");
     }
 
     #[test]

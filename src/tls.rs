@@ -425,8 +425,11 @@ const fn cipher_name(cs: rustls::CipherSuite) -> &'static str {
 pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option<CertificateSummary> {
     use x509_parser::prelude::*;
     let (_, cert) = parse_x509_certificate(der.as_ref()).ok()?;
-    let subject = cert.subject().to_string();
-    let issuer = cert.issuer().to_string();
+    // Certificate names and SANs are peer-controlled: escape C0 control bytes
+    // (including ESC and newlines) before they enter the public model, so no
+    // human report, CSV cell or JSON consumer can receive a terminal escape.
+    let subject = crate::report::escape_control_chars(&cert.subject().to_string());
+    let issuer = crate::report::escape_control_chars(&cert.issuer().to_string());
     let sans = cert
         .subject_alternative_name()
         .ok()
@@ -436,6 +439,7 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
                 .general_names
                 .iter()
                 .filter_map(|gn| general_name_string(gn))
+                .map(|s| crate::report::escape_control_chars(&s))
                 .collect()
         })
         .unwrap_or_default();

@@ -1059,6 +1059,90 @@ async fn http3_probe_fails_against_closed_udp_port() {
     );
 }
 
+#[test]
+fn http_cli_strict_counts_an_incomplete_body_as_failure() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+    let tcp = fixture.tcp_addr().to_string();
+    let udp = fixture.udp_addr().to_string();
+
+    for (cmd, addr) in [("http", &tcp), ("http2", &tcp), ("http3", &udp)] {
+        let output = Command::cargo_bin("ip-tools")
+            .expect("ip-tools binary")
+            .args([
+                cmd,
+                addr,
+                "--insecure",
+                "--header",
+                "host: stall.invalid",
+                "--timeout",
+                "500",
+                "--strict",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("run {cmd} --strict: {e}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "{cmd} --strict must fail when the body never completes: {stdout}"
+        );
+        assert!(
+            stdout.contains("incomplete"),
+            "{cmd} report should explain the incomplete body: {stdout}"
+        );
+    }
+
+    // Without --strict the same incomplete response remains an exit-0
+    // observation (the historical default), with the warning in the report.
+    let output = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "http",
+            &tcp,
+            "--insecure",
+            "--header",
+            "host: stall.invalid",
+            "--timeout",
+            "500",
+        ])
+        .output()
+        .expect("run http without --strict");
+    assert!(
+        output.status.success(),
+        "an incomplete body is still an exit-0 observation without --strict"
+    );
+
+    // An expectation is a verdict on a completed response: an incomplete body
+    // must fail it even when the received head's status matches the assertion.
+    let output = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "http",
+            &tcp,
+            "--insecure",
+            "--header",
+            "host: stall.invalid",
+            "--timeout",
+            "500",
+            "--expect-status",
+            "200",
+        ])
+        .output()
+        .expect("run http --expect-status against stalled body");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an incomplete body must violate --expect-status even when the head is 200"
+    );
+    assert!(
+        stderr.contains("expectation violated") && stderr.contains("failed to complete"),
+        "expectation violation must explain the incomplete probe: {stderr}"
+    );
+}
+
 /// A server that sends headers and then trickles body bytes forever (a fresh
 /// chunk every <timeout period) must not bypass the probe's wall-clock bound:
 /// the body read is one operation bounded by `--timeout`, so an endless
@@ -3007,6 +3091,73 @@ fn probe_cli_plain_repeats_cleartext_http() {
 }
 
 #[test]
+fn diagnose_cli_plain_does_not_attempt_tls_http2_probes() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind plain listener");
+    let addr = listener.local_addr().expect("plain listener addr");
+    let tls_hellos = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tls_hellos);
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let counter = Arc::clone(&counter);
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut first = [0u8; 1];
+                if !matches!(stream.read(&mut first), Ok(1)) {
+                    return;
+                }
+                // A TLS/HTTP2 probe starts with a ClientHello (record type
+                // 0x16). A plain HTTP/1.1 probe starts with its request line.
+                if first[0] == 0x16 {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                let mut request = vec![first[0]];
+                let mut buf = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "diagnose",
+            &addr.to_string(),
+            "--plain",
+            "--count",
+            "1",
+            "--timeout",
+            "500",
+        ])
+        .output()
+        .expect("run diagnose --plain");
+    assert!(
+        out.status.success(),
+        "diagnose --plain should succeed against a plaintext server: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Let any per-connection handler observe its first byte before asserting.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        tls_hellos.load(Ordering::SeqCst),
+        0,
+        "diagnose --plain must not run TLS/HTTP2 probes (or discard their results)"
+    );
+}
+
+#[test]
 fn diagnose_cli_plain_probes_cleartext_http_end_to_end() {
     // The full pipeline with --plain must observe a cleartext endpoint
     // truthfully: without --plain it would raise a false "TLS handshake fails
@@ -3978,6 +4129,49 @@ fn diagnose_cli_multiple_targets_render_each_and_emit_json_array() {
         targets.contains(&host2.as_str()),
         "report for {host2} missing: {targets:?}"
     );
+}
+
+#[test]
+fn diagnose_multi_target_json_stays_array_when_one_target_is_unresolved() {
+    // JSON shape follows the invocation, not the number of resolved hosts: a
+    // two-target sweep whose second target is emptied by `--ipv4` must emit a
+    // one-element array (never silently collapse into a single-object report).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+    let addr = fixture.tcp_addr().to_string();
+
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "diagnose",
+            &addr,
+            "[::1]",
+            "--ipv4",
+            "--insecure",
+            "--json",
+            "--timeout",
+            "1500",
+        ])
+        .output()
+        .expect("run mixed-resolved diagnose --json");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an unresolved target must fail the sweep even when the other host resolved"
+    );
+    assert!(
+        stderr.contains("produced no address"),
+        "the error must name the unresolved target(s): {stderr}"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("diagnose --json must parse");
+    let reports = parsed
+        .as_array()
+        .expect("a >1 target invocation must stay a JSON array when one host is unresolved");
+    assert_eq!(reports.len(), 1, "only the resolved host has a report: {parsed}");
+    assert_eq!(reports[0]["target"], "127.0.0.1");
 }
 
 #[test]

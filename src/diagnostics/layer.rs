@@ -67,11 +67,13 @@ pub(super) fn http_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>
         });
         let layer_failed = (own_failure && !inherited_tcp) || h.status.is_some_and(|s| s >= 400);
         if layer_failed {
-            failing.push(format!(
-                "{} -> {}",
-                h.destination,
-                h.status.map_or_else(|| "error".into(), |s| s.to_string())
-            ));
+            let outcome = match (h.status, h.failure.as_ref()) {
+                (Some(status), Some(err)) => format!("{status} ({})", err.kind),
+                (Some(status), None) => status.to_string(),
+                (None, Some(err)) => format!("error ({})", err.kind),
+                (None, None) => "error".to_string(),
+            };
+            failing.push(format!("{} -> {outcome}", h.destination));
         }
     }
     if !failing.is_empty() {
@@ -329,7 +331,10 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
     // Keying on the rendered summary keeps genuinely different certificates
     // (a distinct subject on one address) reported separately.
     let mut reported: Vec<(String, String)> = Vec::new();
-    for t in input.tls {
+    // Include TLS certificate evidence embedded in HTTP observations (notably
+    // HTTP/3/QUIC, which may present a different certificate on the UDP path
+    // than the standalone TCP TLS probe saw).
+    for t in input.tls.iter().chain(input.http.iter().filter_map(|h| h.tls.as_ref())) {
         let Some(cert) = t.certificate.as_ref() else { continue };
         let mut push = |summary: String, diagnosis: Diagnosis| {
             if !reported.contains(&(t.sni.clone(), summary)) {
@@ -444,7 +449,10 @@ pub(super) fn certificate_coverage_rules(input: &DiagnosticInput, out: &mut Vec<
     // host presents the same wrong-host certificate on each address, and each
     // observed cause yields one verdict, not one per resolved address.
     let mut reported: Vec<String> = Vec::new();
-    for t in input.tls {
+    // Include HTTP-embedded TLS certificate evidence for parity with the
+    // lifetime rule (HTTP/3 can observe a certificate the TCP TLS probe did
+    // not see).
+    for t in input.tls.iter().chain(input.http.iter().filter_map(|h| h.tls.as_ref())) {
         let Some(cert) = t.certificate.as_ref() else { continue };
         // A certificate with no SAN data cannot be matched; treat as not
         // covered (it would not validate for the host anyway).
