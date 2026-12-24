@@ -328,7 +328,7 @@ mod tests {
         let mut read = 0u64;
         let capped = push_bounded_body(&mut snippet, None, &mut read, 0, b"hello");
         assert_eq!(read, 0);
-        assert!(snippet.is_empty());
+        assert_eq!(snippet, Vec::<u8>::new());
         assert!(capped);
     }
 

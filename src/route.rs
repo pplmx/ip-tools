@@ -337,7 +337,7 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
 ///
 /// Layout: `outer IP header` + `ICMP header (8)` + `offending IP header` + `UDP`.
 #[cfg(target_os = "linux")]
-fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
+const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
     if len < 28 {
         return None;
     }
@@ -543,7 +543,7 @@ mod repeat_tests {
         assert_eq!(h1.rtt.count, 1);
         let h2 = &rep.hops[1];
         assert_eq!(h2.answered, 0, "a fully-lost hop never answers");
-        assert!(h2.addrs.is_empty());
+        assert_eq!(h2.addrs, Vec::<std::net::IpAddr>::new());
     }
 
     #[test]

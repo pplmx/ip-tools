@@ -26,7 +26,7 @@ async fn tcp_repeat_to_live_listener_is_all_success() {
     assert!((result.success_rate - 1.0).abs() < f64::EPSILON);
     assert!(result.latency.count == 8, "8 latency samples expected");
     assert!(result.latency.min.is_some());
-    assert!(result.failure_counts.is_empty());
+    assert_eq!(result.failure_counts, Vec::<ip_tools::model::FailureCount>::new());
     acceptor.join().expect("acceptor thread finished");
 }
 
@@ -41,5 +41,5 @@ async fn tcp_repeat_to_unroutable_address_is_all_failure() {
     assert_eq!(result.failures, 4);
     assert!((result.success_rate - 0.0).abs() < f64::EPSILON);
     assert_eq!(result.latency.count, 0);
-    assert!(!result.failure_counts.is_empty());
+    assert_ne!(result.failure_counts, Vec::<ip_tools::model::FailureCount>::new());
 }

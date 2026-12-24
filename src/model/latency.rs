@@ -131,7 +131,7 @@ mod tests {
         let sum = s.summarize();
         assert_eq!(sum.count, 0);
         assert!(sum.min.is_none() && sum.p50.is_none() && sum.jitter.is_none());
-        assert!(sum.samples.is_empty());
+        assert_eq!(sum.samples, Vec::<u64>::new());
     }
 
     #[test]

@@ -576,13 +576,13 @@ mod tests {
             .iter()
             .find(|o| o.record_type == DnsRecordType::A)
             .expect("A observation");
-        assert!(a6.records.is_empty());
+        assert_eq!(a6.records, Vec::<DnsRecord>::new());
         assert!(obs6.iter().all(|o| o.error.is_none()));
 
         // `--ipv6` (AAAA-only) still yields a per-record-type observation.
         let obs_v6_only = literal_observations("1.1.1.1", v4, &[DnsRecordType::Aaaa]);
         assert_eq!(obs_v6_only.len(), 1);
-        assert!(obs_v6_only[0].records.is_empty());
+        assert_eq!(obs_v6_only[0].records, Vec::<DnsRecord>::new());
     }
 
     #[test]

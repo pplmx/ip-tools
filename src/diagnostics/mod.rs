@@ -813,7 +813,7 @@ mod tests {
             .find(|d| d.category == DiagnosticCategory::PossibleNetworkFiltering);
         assert!(f.is_some(), "filtering diagnosis should fire with multiple signals");
         assert_eq!(f.unwrap().confidence, Confidence::Low);
-        assert!(!f.unwrap().possible_causes.is_empty());
+        assert_ne!(f.unwrap().possible_causes, Vec::<String>::new());
     }
 
     #[test]

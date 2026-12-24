@@ -6,7 +6,6 @@ rust-version = "1.88"
 description = "Network observability and diagnostics: DNS, TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, route and repeated-probe probes with evidence-based diagnosis"
 authors = ["Mystic"]
 repository = "https://github.com/pplmx/ip-tools"
-homepage = "https://github.com/pplmx/ip-tools"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["network", "diagnostics", "dns", "tcp", "tls", "http", "quic", "cli"]

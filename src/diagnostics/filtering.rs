@@ -249,7 +249,7 @@ mod tests {
     fn single_signal_does_not_fire() {
         // One reset alone must not raise a filtering conclusion.
         let tcp = [tcp("1.1.1.1:443", false, FailureKind::ConnectionReset)];
-        assert!(filtering(false, &tcp, &[], &[], &[]).is_empty());
+        assert_eq!(filtering(false, &tcp, &[], &[], &[]), Vec::<Confidence>::new());
     }
 
     #[test]

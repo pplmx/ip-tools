@@ -839,7 +839,7 @@ async fn http_repeat_against_fixture_aggregates_all_protocols() {
     .await;
     assert_eq!(h3.successes, c, "http3 repeat should be all-success: {h3:?}");
     assert_eq!(h3.latency.count, c, "http3 repeat should yield latency samples");
-    assert!(h3.failure_counts.is_empty());
+    assert_eq!(h3.failure_counts, Vec::<ip_tools::model::FailureCount>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]

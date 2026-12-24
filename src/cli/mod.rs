@@ -1854,7 +1854,7 @@ mod tests {
         // A panicking probe future must not bubble up; its result is dropped
         // (and reported on stderr), so the caller still gets a Vec.
         let results = parallel_map(vec![1u8, 2u8], 1, |_| async move { panic!("probe task panicked") }).await;
-        assert!(results.is_empty());
+        assert!(results.is_empty(), "panicking tasks must not be propagated");
     }
 
     #[tokio::test]

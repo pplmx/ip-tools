@@ -868,7 +868,7 @@ mod tests {
         let mut out = Vec::new();
         // Without a healthy TCP/HTTP path, quic_rules stays silent.
         quic_rules(&input(&[], &only_h3_fail, &[]), &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<Diagnosis>::new());
     }
 
     #[test]
@@ -1273,7 +1273,7 @@ mod tests {
         let obs = [http("1.1.1.1:443", "HTTP/2", Some(204), None)];
         let mut out = Vec::new();
         http_layer_rules(&input(&[], &obs, &[]), &mut out);
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<Diagnosis>::new());
     }
 
     #[test]
@@ -1366,7 +1366,7 @@ mod tests {
             },
             &mut out,
         );
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<Diagnosis>::new());
     }
 
     #[test]
@@ -1374,7 +1374,11 @@ mod tests {
         let all_fail = [probes(3, 3)];
         let mut out = Vec::new();
         intermittent_rules(&input(&[], &[], &all_fail), &mut out);
-        assert!(out.is_empty(), "all-failure with no successes is not intermittent");
+        assert_eq!(
+            out,
+            Vec::<Diagnosis>::new(),
+            "all-failure with no successes is not intermittent"
+        );
 
         let mixed = [probes(1, 4)];
         let mut out = Vec::new();

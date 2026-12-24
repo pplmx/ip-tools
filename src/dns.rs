@@ -1651,7 +1651,7 @@ mod tests {
         nxdomain[7] = 0; // ANCOUNT 0: NXDOMAIN carries no answers
         let nx = parse_dns_response(&nxdomain, DnsRecordType::A).unwrap();
         assert_eq!(nx.rcode, 3);
-        assert!(nx.records.is_empty());
+        assert_eq!(nx.records, Vec::<DnsRecord>::new());
 
         // malformed messages are rejected, not misread
         assert!(parse_dns_response(&bytes[..6], DnsRecordType::A).is_err());
@@ -1721,13 +1721,13 @@ mod tests {
         // callers can say "chained, not followed" instead of a false
         // "no records found".
         let parsed = parse_dns_response(&response_with(&[(5, name_ptr.clone())]), DnsRecordType::A).unwrap();
-        assert!(parsed.records.is_empty(), "no A behind the CNAME: {:?}", parsed.records);
+        assert_eq!(parsed.records, Vec::<DnsRecord>::new(), "no A behind the CNAME");
         assert!(parsed.saw_cname, "a CNAME-only A answer is not plain NODATA");
 
         // A true NODATA answer (a different record type present, no alias)
         // keeps `saw_cname` false.
         let parsed = parse_dns_response(&response_with(&[(16, vec![0])]), DnsRecordType::A).unwrap();
-        assert!(parsed.records.is_empty());
+        assert_eq!(parsed.records, Vec::<DnsRecord>::new());
         assert!(!parsed.saw_cname, "a non-CNAME answer is plain NODATA");
 
         // Asking for the CNAME itself returns it as the wanted record and
@@ -1888,7 +1888,7 @@ mod tests {
             .iter()
             .find(|o| o.resolver == ResolverKind::Custom(addr))
             .expect("custom resolver observation");
-        assert!(o.records.is_empty());
+        assert_eq!(o.records, Vec::<DnsRecord>::new());
         // The observation must be a failure; the exact kind is hickory's (a
         // Timeout on Linux, a Dns "no connections available" error on Windows
         // where the UDP connect fails immediately).
