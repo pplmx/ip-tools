@@ -178,7 +178,7 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
 
     // RAII guard so the raw ICMP socket is closed even on early-return error
     // paths (bind/set_ttl failures), not just on the happy path.
-    let icmp_fd = RawSocket(open_icmp_socket()?);
+    let icmp_fd = open_icmp_socket()?;
     let mut hops = Vec::new();
 
     for ttl in 1..=cfg.max_hops {
@@ -278,7 +278,7 @@ impl Drop for RawSocket {
 
 /// Open a raw ICMP socket with a short receive timeout per read.
 #[cfg(target_os = "linux")]
-fn open_icmp_socket() -> Result<i32, String> {
+fn open_icmp_socket() -> Result<RawSocket, String> {
     use libc::{AF_INET, IPPROTO_ICMP, SOCK_RAW, socket};
     use std::io;
 
@@ -290,15 +290,12 @@ fn open_icmp_socket() -> Result<i32, String> {
             io::Error::last_os_error()
         ));
     }
-    if let Err(e) = set_icmp_recv_timeout(fd, Duration::from_millis(100)) {
-        // Never leak the raw socket when configuring it fails. SAFETY: `fd` was
-        // just returned by `socket` and is still owned by this local binding.
-        unsafe {
-            libc::close(fd);
-        }
+    // Wrap immediately so every error path below drops (closes) the fd.
+    let socket = RawSocket(fd);
+    if let Err(e) = set_icmp_recv_timeout(socket.0, Duration::from_millis(100)) {
         return Err(format!("failed to configure raw ICMP socket receive timeout: {e}"));
     }
-    Ok(fd)
+    Ok(socket)
 }
 
 /// Apply a receive timeout to the raw ICMP socket. `recv_icmp` refreshes this

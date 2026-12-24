@@ -21,6 +21,7 @@ use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
 use ip_tools::report::to_json;
 use ip_tools::style::Style;
 use ip_tools::target::Target;
+use ip_tools::text::escape_control_chars;
 use ip_tools::{get_local_ip, list_net_ifs};
 use progress::Progress;
 use serde::Serialize;
@@ -1105,7 +1106,7 @@ impl Expectation {
         if let Some(needle) = &self.contains {
             let found = body.is_some_and(|b| b.contains(needle.as_str()));
             if !found {
-                let shown = body.map_or_else(|| "none".to_string(), escape_control_text);
+                let shown = body.map_or_else(|| "none".to_string(), escape_control_chars);
                 let mut reason = format!("body missing {needle:?} (snippet {shown})");
                 // The needle is matched against the bounded first-1-KiB snippet,
                 // so a "missing" needle on a larger body only means "not in the
@@ -2016,28 +2017,6 @@ pub fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, Strin
         }
     }
     Ok(servers)
-}
-
-/// Escape control characters in server- or caller-controlled text before it is
-/// printed to stderr (the human report has the same guard via
-/// `report::escape_control_chars`; the CLI cannot import that private
-/// helper).
-fn escape_control_text(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\x1b' => out.push_str("\\x1b"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\x{:02x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Quote a value for a CSV field per RFC 4180: quote when it contains a

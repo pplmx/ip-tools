@@ -64,8 +64,11 @@ from the binary CLI:
 - `src/dns.rs`, `src/tcp.rs`, `src/tls.rs`, `src/http.rs` + `src/http/`,
   `src/http2.rs`, `src/http3.rs` — protocol probes and shared HTTP helpers.
 - `src/diagnostics.rs` + `src/diagnostics/` — deterministic diagnostic engine.
-- `src/report.rs`, `src/style.rs`, `src/target.rs`, `src/local_ip.rs` — shared
-  rendering, terminal styling, target parsing and legacy local-IP helpers.
+- `src/cert.rs`, `src/time.rs` — private certificate/date domain helpers shared
+  by probes, diagnostics and reports.
+- `src/report.rs`, `src/style.rs`, `src/text.rs`, `src/target.rs`,
+  `src/local_ip.rs` — shared rendering, terminal styling/text escaping, target
+  parsing and legacy local-IP helpers.
 - `src/bin/ip-tools/main.rs` + `src/bin/ip-tools/cli.rs` + `src/bin/ip-tools/cli/`
   — binary-only CLI (argument tree, handlers, progress rendering).
 - `tests/` — CLI and local-fixture integration tests; `benches/` — benchmarks.

@@ -28,10 +28,16 @@ pub struct FixtureServer {
     stalled_quic_addr: SocketAddr,
     /// Root store containing the server's self-signed certificate.
     pub roots: RootCertStore,
-    /// Held so the server tasks stay alive for the lifetime of the fixture;
-    /// dropped (detaching) on teardown.
-    #[allow(dead_code)]
+    /// Aborted on teardown so ephemeral listeners do not outlive the fixture.
     handles: Vec<JoinHandle<()>>,
+}
+
+impl Drop for FixtureServer {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
 }
 
 impl FixtureServer {

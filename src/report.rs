@@ -12,11 +12,17 @@
 // `format_push_string` lint (pedantic) flags this deliberately-chosen style.
 #![allow(clippy::format_push_string)]
 
+use crate::cert::CERT_EXPIRY_WINDOW_DAYS;
+pub use crate::cert::cert_covers_hostname;
 use crate::model::{
     CertificateSummary, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecordType, DnsRepeatResult, FailureKind,
-    HttpObservation, ProbeResult, ResolverKind, Severity, TcpObservation, TlsObservation,
+    HttpObservation, ProbeResult, Severity, TcpObservation, TlsObservation,
 };
 use crate::style::Style;
+use crate::text::escape_control_chars;
+#[cfg(test)]
+pub(crate) use crate::time::{civil_from_days, days_from_civil, rfc3339_relative};
+use crate::time::{days_until_from_rfc3339, rfc3339_is_in_past};
 use crate::{RouteHop, RouteRepeat};
 
 /// Whether the presented host/SNI differs from the destination's literal
@@ -53,7 +59,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
         }
     }
     for resolver in seen_resolvers {
-        out.push_str(&format!("  {}\n", escape_control_chars(&resolver_label(&resolver))));
+        out.push_str(&format!("  {}\n", escape_control_chars(&resolver.label())));
         for rt in ALL_DNS_RECORD_TYPES {
             let matched: Vec<&DnsObservation> = observations
                 .iter()
@@ -143,10 +149,6 @@ fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
             }
         }
     }
-}
-
-fn resolver_label(r: &ResolverKind) -> String {
-    r.label()
 }
 
 const fn rt_label(rt: DnsRecordType) -> &'static str {
@@ -262,48 +264,10 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
     out
 }
 
-/// Whether any subject alternative name covers the presented hostname/`SNI`.
-///
-/// Uses `RFC 6125`-style matching: an `IP`-literal `SNI` must match an
-/// `IPAddress` SAN exactly, and a DNS `SNI` matches a `DNSName` SAN
-/// case-insensitively, where a leading `*.` wildcard matches only a single
-/// left-most label.
-#[must_use]
-pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
-    // An IPv6-literal SNI keeps its brackets (`Target::parse("[2001:db8::1]", _)`
-    // stores the host as `[2001:db8::1]`), which fails to parse as an address.
-    // Strip them so the presented name matches the bare IP SAN — the human
-    // report's `presented_name_differs` already trims for its sideline. A
-    // trailing root dot is equivalent for a DNS name (`example.com.`), so
-    // normalize it on both sides of the match.
-    let sni = sni.trim_start_matches('[').trim_end_matches(']');
-    let sni = sni.strip_suffix('.').unwrap_or(sni);
-    if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
-        return sans.iter().any(|san| {
-            let san = san.strip_suffix('.').unwrap_or(san);
-            san.parse::<std::net::IpAddr>().ok() == Some(ip)
-        });
-    }
-    let sni_lower = sni.to_ascii_lowercase();
-    sans.iter().any(|san| {
-        let san = san.strip_suffix('.').unwrap_or(san);
-        let san_lower = san.to_ascii_lowercase();
-        // A `*.` SAN covers exactly one left-most label below the suffix.
-        san_lower.strip_prefix("*.").map_or_else(
-            || san_lower == sni_lower,
-            |wildcard| {
-                sni_lower
-                    .split_once('.')
-                    .is_some_and(|(label, rest)| !label.is_empty() && rest == wildcard)
-            },
-        )
-    })
-}
-
 /// Render a certificate summary compactly for the terminal, annotated with
 /// the remaining lifetime when it is actionable: `expired`, `expires today`
 /// for a certificate running out today, or `expires in N day(s)` within
-/// [`RENDER_CERT_EXPIRY_WINDOW_DAYS`], or nothing for a comfortably-far
+/// [`CERT_EXPIRY_WINDOW_DAYS`], or nothing for a comfortably-far
 /// expiry. The actionable lifetime annotation is painted — red when expired,
 /// yellow when expiring — so a terminal scan finds it.
 fn render_cert(style: Style, cert: &CertificateSummary) -> String {
@@ -336,7 +300,7 @@ fn render_cert(style: Style, cert: &CertificateSummary) -> String {
                 style.fail(" (expired)")
             } else if days == 0 {
                 style.warn(" (expires today)")
-            } else if days <= RENDER_CERT_EXPIRY_WINDOW_DAYS {
+            } else if days <= CERT_EXPIRY_WINDOW_DAYS {
                 style.warn(format!(" (expires in {days} day{})", if days == 1 { "" } else { "s" }))
             } else {
                 String::new()
@@ -351,145 +315,6 @@ fn render_cert(style: Style, cert: &CertificateSummary) -> String {
     format!("{subject} issued by {issuer}{valid}{lifetime}{sans}")
 }
 
-/// Number of days before expiry the certificate report flags as expiring.
-/// Shared with the diagnostic engine so a `diagnose` health sweep raises the
-/// same expiry window the human TLS report annotates.
-pub(crate) const RENDER_CERT_EXPIRY_WINDOW_DAYS: i64 = 30;
-
-/// Whether an RFC 3339 UTC timestamp denotes an instant already in the past.
-/// Distinct from [`days_until_from_rfc3339`] (calendar-day granularity): a
-/// cert that expired this morning is `days == 0` all day but has passed and
-/// must read `expired`, not `expires today`. Parses the fixed
-/// `YYYY-MM-DDTHH:MM:SSZ` shape the tool's own cert summaries are always in
-/// ([`crate::tls`] `format_utc`); anything unparseable is never "in the past"
-/// (the day-level helper already guards the date shape).
-fn rfc3339_fields(rfc3339: &str) -> Option<(i64, i64, i64, i64, i64, i64)> {
-    let bytes = rfc3339.as_bytes();
-    if bytes.len() != 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-        || bytes[19] != b'Z'
-    {
-        return None;
-    }
-    let field = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = rfc3339.get(range)?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let year = field(0..4)?;
-    let month = field(5..7)?;
-    let day = field(8..10)?;
-    let hour = field(11..13)?;
-    let minute = field(14..16)?;
-    let second = field(17..19)?;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let month_days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=59).contains(&second)
-    {
-        return None;
-    }
-    Some((year, month, day, hour, minute, second))
-}
-
-pub(crate) fn rfc3339_is_in_past(rfc3339: &str) -> bool {
-    let Some((y, mo, d, h, mi, s)) = rfc3339_fields(rfc3339) else {
-        return false;
-    };
-    let now_secs = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |dur| dur.as_secs()),
-    )
-    .unwrap_or(0);
-    days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s <= now_secs
-}
-
-/// Days from today until the date encoded in an RFC 3339 UTC timestamp
-/// (`YYYY-MM-DDTHH:MM:SSZ`); negative when that date is already past.
-/// `None` when the string is not recognizably that shape.
-pub(crate) fn days_until_from_rfc3339(rfc3339: &str) -> Option<i64> {
-    let (year, month, day, _, _, _) = rfc3339_fields(rfc3339)?;
-    let now_days = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs()
-            / 86_400,
-    )
-    .ok()?;
-    Some(days_from_civil(year, month, day) - now_days)
-}
-
-/// Build an RFC 3339 UTC date string `N` days from today (negative = past),
-/// at 23:59:59Z, shared by the TLS report tests and the diagnostic engine
-/// tests. The near-end-of-day time keeps a `days == 0` fixture from being
-/// read as already-passed once midnight passes — a notAfter *today* at
-/// 23:59:59Z is (except for the final second of a UTC day) still in the
-/// future, so the "expires today" boundary stays testable.
-#[cfg(test)]
-pub(crate) fn rfc3339_days_from_now(days: i64) -> String {
-    let now_days = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("epoch")
-            .as_secs()
-            / 86_400,
-    )
-    .expect("days fit i64");
-    let (y, m, d) = civil_from_days(now_days + days);
-    format!("{y:04}-{m:02}-{d:02}T23:59:59Z")
-}
-
-/// Build an RFC 3339 UTC timestamp `offset_secs` from now (negative = past),
-/// for tests of the `days == 0` already-passed boundary: a notAfter an hour
-/// ago is always in the past, so it must read `expired` regardless of which
-/// calendar day it falls on.
-#[cfg(test)]
-pub(crate) fn rfc3339_relative(offset_secs: i64) -> String {
-    let now = std::time::SystemTime::now();
-    let t = if offset_secs >= 0 {
-        now + std::time::Duration::from_secs(offset_secs as u64)
-    } else {
-        now - std::time::Duration::from_secs(offset_secs.unsigned_abs())
-    };
-    let secs = t.duration_since(std::time::UNIX_EPOCH).expect("epoch").as_secs();
-    let (y, m, d) = civil_from_days(i64::try_from(secs / 86_400).expect("days fit i64"));
-    let rem = secs % 86_400;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// Days since 1970-01-01 for a proleptic-Gregorian civil date (Hinnant's
-/// algorithm, the inverse of `tls.rs format_utc`).
-pub(crate) const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// Render an HTTP status code, colored by class: 2xx green, 3xx yellow,
 /// 4xx/5xx red, everything else plain (`0`/unknown stays plain).
 #[must_use]
@@ -501,40 +326,6 @@ fn render_status(style: Style, status: u16) -> String {
         400..=599 => style.fail(text),
         _ => text,
     }
-}
-
-/// Term-print-safe rendering of server-controlled text (HTTP body snippets,
-/// certificate names/SANs, diagnosis evidence) for the human report. C0
-/// control characters — above all the ANSI ESC (`\x1b`) that a hostile body
-/// or certificate could otherwise use to spoof the tool's own styled verdicts,
-/// plus newlines that would split a report row — are emitted as visible
-/// escapes, so the report's rows and the terminal stay intact. JSON escapes by
-/// its serializer and CSV by its field quoting; this is the human-only guard,
-/// also applied when extracting certificate names so a hostile peer cannot
-/// smuggle control bytes into CSV/JSON either.
-pub(crate) fn escape_control_chars(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\x1b' => out.push_str("\\x1b"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {
-                out.push_str(&format!("\\x{:02x}", u32::from(c)));
-            }
-            '\u{80}'..='\u{9f}' => {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Backwards-compatible local name for the body-snippet call sites/tests.
-fn sanitize_snippet(s: &str) -> String {
-    escape_control_chars(s)
 }
 
 /// Render HTTPS observations as human text.
@@ -680,7 +471,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
         }
         if let Some(snippet) = &obs.body_snippet {
             out.push_str("    body content: ");
-            out.push_str(&sanitize_snippet(snippet));
+            out.push_str(&escape_control_chars(snippet));
             out.push('\n');
         }
         if obs.failure.is_none() || obs.latency_ms.is_some() {
@@ -708,7 +499,7 @@ pub fn render_dns_repeat(style: &Style, host: &str, results: &[DnsRepeatResult])
         out.push_str(&format!(
             "    success:  {} ({:.1}%)\n",
             r.successes,
-            r.success_rate() * 100.0
+            r.success_rate * 100.0
         ));
         out.push_str(&format!(
             "    failure:  {}\n",
@@ -747,6 +538,7 @@ pub fn render_dns_repeat(style: &Style, host: &str, results: &[DnsRepeatResult])
 ///
 /// Panics if serialization fails; this cannot happen for the tool's own
 /// types, which are all `Serialize`.
+#[must_use]
 pub fn to_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).expect("serialization to JSON cannot fail")
 }
@@ -1026,23 +818,6 @@ pub fn render_diagnoses(style: &Style, diagnoses: &[Diagnosis]) -> String {
     out
 }
 
-#[cfg(test)]
-pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        if m <= 2 { y + 1 } else { y },
-        u32::try_from(m).expect("month"),
-        u32::try_from(d).expect("day"),
-    )
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2517,14 +2292,14 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_snippet_neutralizes_terminal_control_characters() {
+    fn escape_control_chars_neutralizes_terminal_control_characters() {
         // ANSI escape (would spoof the tool's own verdict color), newlines
         // (would split the body-content row), and other C0 controls must all
         // render as visible escapes; ordinary text passes through unchanged.
-        assert_eq!(sanitize_snippet("ok"), "ok");
-        assert_eq!(sanitize_snippet("\x1b[31mFAIL\x1b[0m"), "\\x1b[31mFAIL\\x1b[0m");
-        assert_eq!(sanitize_snippet("line1\nline2"), "line1\\nline2");
-        assert_eq!(sanitize_snippet("a\tb"), "a\\tb");
-        assert_eq!(sanitize_snippet("nul\x00byte"), "nul\\x00byte");
+        assert_eq!(escape_control_chars("ok"), "ok");
+        assert_eq!(escape_control_chars("\x1b[31mFAIL\x1b[0m"), "\\x1b[31mFAIL\\x1b[0m");
+        assert_eq!(escape_control_chars("line1\nline2"), "line1\\nline2");
+        assert_eq!(escape_control_chars("a\tb"), "a\\tb");
+        assert_eq!(escape_control_chars("nul\x00byte"), "nul\\x00byte");
     }
 }

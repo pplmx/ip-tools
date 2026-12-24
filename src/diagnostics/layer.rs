@@ -436,9 +436,10 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
     // than the standalone TCP TLS probe saw).
     for t in input.tls.iter().chain(input.http.iter().filter_map(|h| h.tls.as_ref())) {
         let Some(cert) = t.certificate.as_ref() else { continue };
-        let mut push = |summary: String, diagnosis: Diagnosis| {
-            if !reported.contains(&(t.sni.clone(), summary)) {
-                reported.push((t.sni.clone(), diagnosis.summary.clone()));
+        let mut push = |diagnosis: Diagnosis| {
+            let key = (t.sni.clone(), diagnosis.summary.clone());
+            if !reported.contains(&key) {
+                reported.push(key);
                 out.push(diagnosis);
             }
         };
@@ -450,37 +451,31 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
         // Integer-day granularity means only strictly-future dates are flagged
         // (a same-day notBefore avoids short-period clock jitter).
         if let Some(not_before) = cert.not_before_utc.as_deref()
-            && let Some(days) = crate::report::days_until_from_rfc3339(not_before)
+            && let Some(days) = crate::time::days_until_from_rfc3339(not_before)
             && days > 0
         {
-            push(
-                format!(
+            push(Diagnosis {
+                severity: Severity::Medium,
+                category: DiagnosticCategory::Certificate,
+                confidence: Confidence::Medium,
+                summary: format!(
                     "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
                     t.sni, cert.subject
                 ),
-                Diagnosis {
-                    severity: Severity::Medium,
-                    category: DiagnosticCategory::Certificate,
-                    confidence: Confidence::Medium,
-                    summary: format!(
-                        "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
-                        t.sni, cert.subject
-                    ),
-                    evidence: vec![Evidence {
-                        detail: format!("peer certificate notBefore is in the future: {not_before}"),
-                    }],
-                    possible_causes: vec![
-                        "certificate issued with a future notBefore (misissuance)".into(),
-                        "server or client clock skew".into(),
-                        "certificate deployed before its validity window began".into(),
-                    ],
-                },
-            );
+                evidence: vec![Evidence {
+                    detail: format!("peer certificate notBefore is in the future: {not_before}"),
+                }],
+                possible_causes: vec![
+                    "certificate issued with a future notBefore (misissuance)".into(),
+                    "server or client clock skew".into(),
+                    "certificate deployed before its validity window began".into(),
+                ],
+            });
         }
         let Some(not_after) = cert.not_after_utc.as_deref() else {
             continue;
         };
-        let Some(days) = crate::report::days_until_from_rfc3339(not_after) else {
+        let Some(days) = crate::time::days_until_from_rfc3339(not_after) else {
             continue;
         };
         // `days == 0` spans the whole expiry day; a notAfter that is already
@@ -488,51 +483,45 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
         // expiry with the harsher Medium/High verdict — not the Low "expires
         // today" the calendar-day diff alone would phrase it as. Matches
         // `render_cert`, which the human report uses for the same certificate.
-        let expired = days < 0 || (days == 0 && crate::report::rfc3339_is_in_past(not_after));
+        let expired = days < 0 || (days == 0 && crate::time::rfc3339_is_in_past(not_after));
         if expired {
             let ago = if days == 0 {
                 "today".to_string()
             } else {
                 format!("{} day(s) ago", -days)
             };
-            push(
-                format!("Certificate for {} expired {ago} (subject {})", t.sni, cert.subject),
-                Diagnosis {
-                    severity: Severity::Medium,
-                    category: DiagnosticCategory::Certificate,
-                    confidence: Confidence::High,
-                    summary: format!("Certificate for {} expired {ago} (subject {})", t.sni, cert.subject),
-                    evidence: vec![Evidence {
-                        detail: format!("peer certificate notAfter is in the past: {not_after}"),
-                    }],
-                    possible_causes: vec![
-                        "certificate not renewed before its notAfter".into(),
-                        "operator is serving a stale/revoked deployment".into(),
-                    ],
-                },
-            );
-        } else if days <= crate::report::RENDER_CERT_EXPIRY_WINDOW_DAYS {
+            push(Diagnosis {
+                severity: Severity::Medium,
+                category: DiagnosticCategory::Certificate,
+                confidence: Confidence::High,
+                summary: format!("Certificate for {} expired {ago} (subject {})", t.sni, cert.subject),
+                evidence: vec![Evidence {
+                    detail: format!("peer certificate notAfter is in the past: {not_after}"),
+                }],
+                possible_causes: vec![
+                    "certificate not renewed before its notAfter".into(),
+                    "operator is serving a stale/revoked deployment".into(),
+                ],
+            });
+        } else if days <= crate::cert::CERT_EXPIRY_WINDOW_DAYS {
             // Phrase a 0-day expiry as "today" to match the human TLS report's
             // `render_cert` (which renders `days == 0` as `expires today`), so
             // `diagnose` and `tls` agree on the same certificate's lifetime.
             let when = if days == 0 {
-                "today"
+                "today".to_string()
             } else {
-                &format!("in {days} day(s)")
+                format!("in {days} day(s)")
             };
-            push(
-                format!("Certificate for {} expires {when} (subject {})", t.sni, cert.subject),
-                Diagnosis {
-                    severity: Severity::Low,
-                    category: DiagnosticCategory::Certificate,
-                    confidence: Confidence::Medium,
-                    summary: format!("Certificate for {} expires {when} (subject {})", t.sni, cert.subject),
-                    evidence: vec![Evidence {
-                        detail: format!("peer certificate notAfter is {when}: {not_after}"),
-                    }],
-                    possible_causes: vec!["certificate approaching its renewal date".into()],
-                },
-            );
+            push(Diagnosis {
+                severity: Severity::Low,
+                category: DiagnosticCategory::Certificate,
+                confidence: Confidence::Medium,
+                summary: format!("Certificate for {} expires {when} (subject {})", t.sni, cert.subject),
+                evidence: vec![Evidence {
+                    detail: format!("peer certificate notAfter is {when}: {not_after}"),
+                }],
+                possible_causes: vec!["certificate approaching its renewal date".into()],
+            });
         }
     }
 }
@@ -578,7 +567,7 @@ pub(super) fn certificate_coverage_rules(input: &DiagnosticInput, out: &mut Vec<
             }
             continue;
         }
-        if !crate::report::cert_covers_hostname(&t.sni, &cert.sans) {
+        if !crate::cert::cert_covers_hostname(&t.sni, &cert.sans) {
             let summary = format!(
                 "Certificate for {} does not cover the presented hostname (subject {})",
                 t.sni, cert.subject
@@ -1805,7 +1794,7 @@ mod tests {
     #[test]
     fn certificate_lifetime_raises_expired_and_expiring() {
         // An expired cert is a High-confidence Medium diagnosis.
-        let expired = [tls_with_cert(&crate::report::rfc3339_days_from_now(-5))];
+        let expired = [tls_with_cert(&crate::time::rfc3339_days_from_now(-5))];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&expired, &[], &[]), &mut out);
         let d = out
@@ -1817,7 +1806,7 @@ mod tests {
         assert!(d.summary.contains("expired"), "summary names expiry: {}", d.summary);
 
         // A cert expiring within the 30-day window is a Low diagnosis.
-        let near = [tls_with_cert(&crate::report::rfc3339_days_from_now(5))];
+        let near = [tls_with_cert(&crate::time::rfc3339_days_from_now(5))];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&near, &[], &[]), &mut out);
         let d = out
@@ -1829,7 +1818,7 @@ mod tests {
 
         // A cert expiring today is phrased "today" (parity with the human TLS
         // report's `render_cert`), not the awkward "expires in 0 day(s)".
-        let today = [tls_with_cert(&crate::report::rfc3339_days_from_now(0))];
+        let today = [tls_with_cert(&crate::time::rfc3339_days_from_now(0))];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&today, &[], &[]), &mut out);
         let d = out
@@ -1849,7 +1838,7 @@ mod tests {
         assert!(d.evidence.first().is_some_and(|e| e.detail.contains("today")));
 
         // A comfortably-far cert does not raise a verdict.
-        let far = [tls_with_cert(&crate::report::rfc3339_days_from_now(400))];
+        let far = [tls_with_cert(&crate::time::rfc3339_days_from_now(400))];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&far, &[], &[]), &mut out);
         assert!(out.is_empty(), "far expiry must not raise a verdict: {out:?}");
@@ -1862,7 +1851,7 @@ mod tests {
         // A notAfter an hour in the past must read `expired` (Medium/High),
         // never the Low "expires today" — deterministically for any runtime,
         // whether the past hour lands on today or yesterday's calendar day.
-        let obs = [tls_with_cert(&crate::report::rfc3339_relative(-3600))];
+        let obs = [tls_with_cert(&crate::time::rfc3339_relative(-3600))];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&obs, &[], &[]), &mut out);
         let d = out
@@ -1885,8 +1874,8 @@ mod tests {
         // SNI, so a dual-stack host observes the same expiring certificate
         // once per address. One expiring cert yields one verdict, not a
         // stacked row per address.
-        let mut a = tls_with_cert(&crate::report::rfc3339_days_from_now(5));
-        let b = tls_with_cert(&crate::report::rfc3339_days_from_now(5));
+        let mut a = tls_with_cert(&crate::time::rfc3339_days_from_now(5));
+        let b = tls_with_cert(&crate::time::rfc3339_days_from_now(5));
         a.destination = "2.2.2.2:443".parse().unwrap();
         let obs = [a, b];
         let mut out = Vec::new();
@@ -1924,8 +1913,8 @@ mod tests {
 
         // notBefore in the future -> Medium not-yet-valid verdict.
         let not_yet = [tls_with_bounds(
-            &crate::report::rfc3339_days_from_now(10),
-            &crate::report::rfc3339_days_from_now(400),
+            &crate::time::rfc3339_days_from_now(10),
+            &crate::time::rfc3339_days_from_now(400),
         )];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&not_yet, &[], &[]), &mut out);
@@ -1943,8 +1932,8 @@ mod tests {
 
         // A cert already past its notBefore must not raise the verdict.
         let started = [tls_with_bounds(
-            &crate::report::rfc3339_days_from_now(-100),
-            &crate::report::rfc3339_days_from_now(400),
+            &crate::time::rfc3339_days_from_now(-100),
+            &crate::time::rfc3339_days_from_now(400),
         )];
         let mut out = Vec::new();
         certificate_lifetime_rules(&input(&started, &[], &[]), &mut out);
@@ -1970,7 +1959,7 @@ mod tests {
                 subject: "CN=other.invalid".into(),
                 issuer: "CN=CA".into(),
                 not_before_utc: None,
-                not_after_utc: Some(crate::report::rfc3339_days_from_now(400)),
+                not_after_utc: Some(crate::time::rfc3339_days_from_now(400)),
                 sans,
             }),
             latency_ms: Some(7),

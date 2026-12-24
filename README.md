@@ -32,10 +32,15 @@ probing with latency statistics**, and the **evidence-based diagnostic engine**.
   subject/issuer/validity, per address.
 - HTTPS/HTTP1.1: single request per address over TLS (status, redirect,
   protocol, body size and a bounded body-content snippet).
+- HTTP/2 and HTTP/3/QUIC: per-address requests with the same bounded response
+  evidence, plus cleartext HTTP/1.1 with `--plain`.
+- Route diagnostics (Linux): hop-by-hop traceroute with loss and RTT stats.
 - Repeated probes: per-address success rate, min/p50/p90/p95/p99/max latency,
   jitter, and failure distribution.
+- Diagnostics: deterministic, evidence-based verdicts across DNS, TCP, TLS,
+  HTTP and repeated probes, including fleet sweeps and `--fail-on` severity gates.
 - IPv4 and IPv6 are kept separate and never collapsed.
-- Human and `--json` output.
+- Human, `--json`, and `--csv` output.
 
 ## Installation
 

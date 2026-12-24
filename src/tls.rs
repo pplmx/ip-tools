@@ -12,6 +12,8 @@
 use crate::model::tls::{CertificateSummary, TlsObservation};
 use crate::model::{FailureKind, ProbeError};
 use crate::tcp::classify_io_error;
+use crate::text::escape_control_chars;
+use crate::time::format_utc;
 use rustls_pki_types::ServerName;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -449,14 +451,14 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
     // Certificate names and SANs are peer-controlled: escape C0 control bytes
     // (including ESC and newlines) before they enter the public model, so no
     // human report, CSV cell or JSON consumer can receive a terminal escape.
-    let subject = crate::report::escape_control_chars(&cert.subject().to_string());
-    let issuer = crate::report::escape_control_chars(&cert.issuer().to_string());
+    let subject = escape_control_chars(&cert.subject().to_string());
+    let issuer = escape_control_chars(&cert.issuer().to_string());
     let sans = cert.subject_alternative_name().ok().flatten().map_or_default(|san| {
         san.value
             .general_names
             .iter()
             .filter_map(|gn| general_name_string(gn))
-            .map(|s| crate::report::escape_control_chars(&s))
+            .map(|s| escape_control_chars(&s))
             .collect()
     });
     Some(CertificateSummary {
@@ -487,29 +489,6 @@ fn general_name_string(name: &x509_parser::extensions::GeneralName) -> Option<St
         GeneralName::DirectoryName(dn) => dn.to_string(),
         _ => return None,
     })
-}
-
-/// Format a Unix timestamp as an RFC 3339 UTC string, using the classic
-/// civil-from-days algorithm (no external date library).
-fn format_utc(ts: i64) -> Option<String> {
-    if ts < 0 {
-        return None;
-    }
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = if mo <= 2 { y + 1 } else { y };
-    Some(format!("{yr:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
 
 #[cfg(test)]

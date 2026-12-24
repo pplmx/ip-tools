@@ -397,13 +397,13 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
             for r in &o.results {
                 out.push_str(&csv_field(&o.host));
                 out.push(',');
-                out.push_str(&csv_field(&resolver_label(&r.resolver)));
+                out.push_str(&csv_field(&r.resolver.label()));
                 out.push(',');
                 out.push_str(&csv_field(&r.record_type.to_string()));
                 out.push(',');
                 out.push_str(&r.attempts.to_string());
                 out.push(',');
-                let _ = write!(out, "{:.4}", r.success_rate());
+                let _ = write!(out, "{:.4}", r.success_rate);
                 out.push(',');
                 out.push_str(&opt64(r.latency.p50));
                 out.push(',');
@@ -421,7 +421,7 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
             for obs in &o.observations {
                 out.push_str(&csv_field(&o.host));
                 out.push(',');
-                out.push_str(&csv_field(&resolver_label(&obs.resolver)));
+                out.push_str(&csv_field(&obs.resolver.label()));
                 out.push(',');
                 out.push_str(&csv_field(&obs.record_type.to_string()));
                 out.push(',');
@@ -451,12 +451,6 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
 /// Format an optional millisecond value as an empty field or its value.
 fn opt64(v: Option<u64>) -> String {
     v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// Human label for a resolver, matching the report renderer and the `--json`
-/// `resolver` field (one spelling across human/CSV/JSON; see `ResolverKind`).
-fn resolver_label(r: &ResolverKind) -> String {
-    r.label()
 }
 
 /// Quote a CSV field when it contains a comma, quote, or newline (RFC 4180).

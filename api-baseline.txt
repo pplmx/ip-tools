@@ -501,6 +501,8 @@ impl ip_tools::target::Target
 pub fn ip_tools::target::Target::parse(&str, u16) -> core::result::Result<Self, ip_tools::error::DiagError>
 pub mod ip_tools::tcp
 pub async fn ip_tools::tcp::probe(core::net::socket_addr::SocketAddr, core::time::Duration) -> ip_tools::model::tcp::TcpObservation
+pub mod ip_tools::text
+pub fn ip_tools::text::escape_control_chars(&str) -> alloc::string::String
 pub mod ip_tools::tls
 pub enum ip_tools::tls::TlsProtocol
 pub ip_tools::tls::TlsProtocol::Auto

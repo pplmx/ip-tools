@@ -22,7 +22,10 @@
 //! * [`probe`] — repeated probing and latency statistics.
 //! * [`diagnostics`] — the deterministic, evidence-based diagnostic engine.
 //! * [`target`] — target (host/port) parsing.
+//! * [`route`] — hop-by-hop path probing.
 //! * [`report`] — human and JSON rendering.
+//! * [`style`] — terminal styling and color policy.
+//! * [`text`] — terminal-safe text escaping.
 //! * [`error`] — context-preserving error types.
 //!
 //! # Local IP helpers
@@ -30,6 +33,7 @@
 //! The historical local-IP surface is preserved: [`get_local_ip`] and
 //! [`list_net_ifs`] with [`IpToolsError`].
 
+mod cert;
 pub mod diagnostics;
 pub mod dns;
 pub mod error;
@@ -46,6 +50,8 @@ pub mod target;
 pub mod tcp;
 #[cfg(feature = "test-server")]
 pub mod test_support;
+pub mod text;
+mod time;
 pub mod tls;
 
 pub use diagnostics::{DiagnosticInput, diagnose};

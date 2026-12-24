@@ -23,6 +23,7 @@ use crate::model::{
 
 /// Inputs to the diagnostic engine: the observations collected by the probe
 /// layer.
+#[derive(Debug)]
 pub struct DiagnosticInput<'a> {
     /// Hostname the user targeted.
     pub hostname: &'a str,
