@@ -15,7 +15,7 @@ mod route;
 mod tcp;
 mod tls;
 
-use clap::{command, crate_authors, Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command, command, crate_authors};
 use ip_tools::dns::DnsClient;
 use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
 use ip_tools::report::to_json;
@@ -31,20 +31,26 @@ use std::time::Duration;
 
 /// Hard upper bound on concurrency to avoid resource exhaustion.
 const MAX_CONCURRENCY: usize = 256;
+/// Upper bound on `--timeout` (24 hours). A larger value is an almost
+/// certainly mistaken unit (e.g. passing nanoseconds) and can overflow
+/// deadline arithmetic on some platforms.
+const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 /// Cap on the response-body snippet the library keeps in each observation
-/// (mirrors `http_common::BODY_SNIPPET_BYTES` — the library module is crate
+/// (mirrors `http::common::BODY_SNIPPET_BYTES` — the library module is crate
 /// private, so the CLI names the same bound for its `--expect-contains`
 /// caveat rather than importing it).
 const SNIPPET_BODY_BYTES: u64 = 1024;
-/// Default port for `tcp` (and later TLS/HTTP) probes when none is given.
+/// Default port for `tcp`/`tls`/HTTPS probes when none is given.
 pub const DEFAULT_PORT: u16 = 443;
+/// Default port for cleartext HTTP (`--plain`) probes when none is given.
+pub const DEFAULT_PLAIN_HTTP_PORT: u16 = 80;
 
-pub fn ip_tools_cli() -> ExitCode {
-    let matches = parser();
-    handler(&matches)
+pub fn run() -> ExitCode {
+    let matches = parse_args();
+    dispatch(&matches)
 }
 
-/// Build the clap [`Command`] tree. Factored out of [`parser`] so the
+/// Build the clap [`Command`] tree. Factored out of [`parse_args`] so the
 /// `completions` subcommand can hand the same live tree to `clap_complete` —
 /// the generated scripts can never drift from the real argument surface.
 #[allow(clippy::too_many_lines)] // clap subcommand declarations
@@ -206,7 +212,7 @@ fn build_command() -> Command {
                         .value_name("N")
                         .value_parser(nonzero_u8)
                         .default_value("3")
-                        .help("probes per hop"),
+                        .help("maximum probes per silent hop (a responding hop stops after one reply)"),
                 )
                 .arg(strict_arg())
                 // Per-probe ICMP wait for traceroute: the generic 5 s default
@@ -223,6 +229,7 @@ fn build_command() -> Command {
             &[
                 insecure_arg(),
                 strict_arg(),
+                fail_on_arg(),
                 sni_arg(),
                 method_arg(),
                 path_arg(),
@@ -241,10 +248,10 @@ fn build_command() -> Command {
         .subcommand(completions_subcommand())
 }
 
-/// Parse the CLI arguments (dispatch is in [`handler`]; the argument tree is
+/// Parse the CLI arguments (dispatch is in [`dispatch`]; the argument tree is
 /// built by [`build_command`] so the `completions` generator and the real
 /// parser can never drift).
-fn parser() -> ArgMatches {
+fn parse_args() -> ArgMatches {
     build_command().get_matches()
 }
 
@@ -312,6 +319,10 @@ pub fn print_stdout(s: &str) -> bool {
 /// Render the `completions` output to stdout from the live [`build_command`]
 /// tree (the same one the parser uses).
 fn handle_completions(sub_m: &ArgMatches) -> ExitCode {
+    if sub_m.get_flag("json") {
+        eprintln!("Error: --json is not supported for completions (the output is a shell script)");
+        return ExitCode::from(2);
+    }
     let Some(&shell) = sub_m.get_one::<clap_complete::Shell>("shell") else {
         eprintln!("Error: completions requires a shell (bash, zsh, fish, elvish or powershell)");
         return ExitCode::FAILURE;
@@ -339,6 +350,7 @@ fn server_arg() -> Arg {
         .long("server")
         .value_name("IP[:PORT]")
         .action(ArgAction::Append)
+        .value_parser(server_arg_value)
         .help("additional DNS server to query (repeatable); port defaults to 53")
 }
 
@@ -348,7 +360,7 @@ fn doh_arg() -> Arg {
         .long("doh")
         .value_name("URL")
         .action(ArgAction::Append)
-        .value_parser(endpoint_arg)
+        .value_parser(doh_arg_value)
         .help("DNS-over-HTTPS endpoint to query (repeatable), e.g. https://1.1.1.1/dns-query (use --insecure for IP-literal endpoints)")
 }
 
@@ -358,7 +370,7 @@ fn dot_arg() -> Arg {
         .long("dot")
         .value_name("HOST[:PORT]")
         .action(ArgAction::Append)
-        .value_parser(endpoint_arg)
+        .value_parser(dot_arg_value)
         .help("DNS-over-TLS endpoint to query (repeatable), e.g. 1.1.1.1 (port defaults to 853; use --insecure for IP-literal endpoints)")
 }
 
@@ -398,6 +410,8 @@ fn nonzero_u64(s: &str) -> Result<u64, String> {
     let n: u64 = s.parse().map_err(|_| format!("'{s}' is not a valid number"))?;
     if n == 0 {
         Err("must be at least 1".to_string())
+    } else if n > MAX_TIMEOUT_MS {
+        Err(format!("must be at most {MAX_TIMEOUT_MS} milliseconds (24 hours)"))
     } else {
         Ok(n)
     }
@@ -608,6 +622,107 @@ fn endpoint_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+/// Validate the `host[:port]` / `[v6][:port]` syntax used by both encrypted
+/// resolver flags (without resolving or opening a socket).
+fn endpoint_authority_arg(authority: &str, flag: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err(format!("{flag} endpoint has an empty host"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return Err(format!("{flag} endpoint has an unterminated '['"));
+        };
+        if addr.is_empty() {
+            return Err(format!("{flag} endpoint has an empty host"));
+        }
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("{flag} endpoint bracketed host must be an IPv6 literal"));
+        }
+        if !tail.is_empty() {
+            let port = tail
+                .strip_prefix(':')
+                .ok_or_else(|| format!("{flag} endpoint has a malformed bracket authority"))?;
+            endpoint_port_arg(port, flag)?;
+        }
+    } else if authority.matches(':').count() > 1 {
+        return Err(format!(
+            "{flag} endpoint has an unbracketed IPv6 authority (use [addr]:port)"
+        ));
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        endpoint_host_arg(host, flag)?;
+        endpoint_port_arg(port, flag)?;
+    } else {
+        endpoint_host_arg(authority, flag)?;
+    }
+    Ok(())
+}
+
+fn endpoint_host_arg(host: &str, flag: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err(format!("{flag} endpoint has an empty host"));
+    }
+    if rustls_pki_types::ServerName::try_from(host.to_string()).is_err() {
+        return Err(format!(
+            "{flag} endpoint host {host:?} is not a valid DNS name or IP literal"
+        ));
+    }
+    Ok(())
+}
+
+fn endpoint_port_arg(port: &str, flag: &str) -> Result<u16, String> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{flag} endpoint has a non-numeric port"));
+    }
+    let value = port
+        .parse::<u16>()
+        .map_err(|_| format!("{flag} endpoint has a port outside 1..=65535"))?;
+    if value == 0 {
+        return Err(format!("{flag} endpoint port must be in 1..=65535"));
+    }
+    Ok(value)
+}
+
+fn doh_arg_value(s: &str) -> Result<String, String> {
+    let s = endpoint_arg(s)?;
+    let rest = s
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("DoH endpoint {s:?} must be an https:// URL"))?;
+    let rest = rest.split_once(['?', '#']).map_or(rest, |(before, _)| before);
+    let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+    endpoint_authority_arg(authority, "DoH")?;
+    Ok(s)
+}
+
+fn dot_arg_value(s: &str) -> Result<String, String> {
+    let s = endpoint_arg(s)?;
+    endpoint_authority_arg(&s, "DoT")?;
+    Ok(s)
+}
+
+fn server_arg_value(s: &str) -> Result<String, String> {
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!("invalid DNS server {s:?}; port must be in 1..=65535"));
+        }
+        return Ok(s.to_string());
+    }
+    if s.parse::<IpAddr>().is_ok() {
+        Ok(s.to_string())
+    } else {
+        Err(format!("invalid DNS server {s:?}; expected IP or IP:port"))
+    }
+}
+
+fn status_spec_arg(s: &str) -> Result<String, String> {
+    parse_status_spec(s)?;
+    Ok(s.to_string())
+}
+
+fn rate_spec_arg(s: &str) -> Result<String, String> {
+    probe::parse_expect_rate(s)?;
+    Ok(s.to_string())
+}
+
 /// Validate a `--sni` value as a DNS name or IP literal. A typo (empty,
 /// whitespace, URL scheme, userinfo) previously reached the TLS layer and
 /// surfaced as a per-address `Protocol` failure with exit 0, looking like a
@@ -795,14 +910,28 @@ fn insecure_arg() -> Arg {
 }
 
 /// `--plain`: probe cleartext HTTP (no TLS handshake). Mutually exclusive
-/// with `--insecure` and `--tls-version`, which only make sense over TLS.
+/// with `--tls-version`; `--insecure` is accepted with `--plain` only when an
+/// encrypted `--doh`/`--dot` resolver is configured (the handler rejects the
+/// no-op combination).
 fn plain_arg() -> Arg {
     Arg::new("plain")
         .long("plain")
         .action(ArgAction::SetTrue)
-        .conflicts_with("insecure")
         .conflicts_with("tls-version")
-        .help("probe cleartext HTTP (no TLS handshake)")
+        .help("probe cleartext HTTP (no TLS handshake; default port 80 when no port is given)")
+}
+
+/// `--fail-on <SEVERITY>` for `diagnose`: exit non-zero only when a diagnosis
+/// at or above the requested severity is present. Complements `--strict`,
+/// which fails on every non-`Healthy` diagnosis (including Low findings such
+/// as a host that simply does not serve QUIC).
+fn fail_on_arg() -> Arg {
+    Arg::new("fail-on")
+        .long("fail-on")
+        .value_name("SEVERITY")
+        .value_parser(["low", "medium", "high"])
+        .conflicts_with("strict")
+        .help("exit non-zero when any non-Healthy diagnosis is at least this severity (low, medium or high); cannot be combined with --strict")
 }
 
 /// `--strict` argument (exit non-zero when the run found failures).
@@ -823,6 +952,7 @@ fn expect_status_arg() -> Arg {
     Arg::new("expect-status")
         .long("expect-status")
         .value_name("SPEC")
+        .value_parser(status_spec_arg)
         .help("assert that every probed response has this status (e.g. 200) or status class (e.g. 2xx); the run exits non-zero when any response violates it")
 }
 
@@ -845,6 +975,7 @@ fn expect_status_repeat_arg() -> Arg {
     Arg::new("expect-status")
         .long("expect-status")
         .value_name("SPEC")
+        .value_parser(status_spec_arg)
         .help("assert that every observed HTTP status across the repeated attempts is in this set (e.g. 200) or class (e.g. 2xx); the run exits non-zero when any address violates it (--protocol http/http2/http3)")
 }
 
@@ -856,6 +987,7 @@ fn expect_rate_arg() -> Arg {
     Arg::new("expect-rate")
         .long("expect-rate")
         .value_name("RATE")
+        .value_parser(rate_spec_arg)
         .help("assert that the aggregate success rate over the repeated attempts meets this threshold (e.g. 0.97, 1, or 97%); the run exits non-zero when any address falls below it")
 }
 
@@ -883,9 +1015,20 @@ fn dns_record_type_arg() -> Arg {
     Arg::new("record-type")
         .long("record-type")
         .value_name("TYPE")
+        .value_parser(record_type_arg)
         .conflicts_with("ipv4")
         .conflicts_with("ipv6")
         .help("query a single record type (A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV, PTR); default both A and AAAA")
+}
+
+fn record_type_arg(s: &str) -> Result<String, String> {
+    if dns::parse_record_type(s).is_some() {
+        Ok(s.to_string())
+    } else {
+        Err(format!(
+            "unsupported record type {s:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)"
+        ))
+    }
 }
 
 fn positional_target(help: &'static str) -> Arg {
@@ -962,7 +1105,8 @@ impl Expectation {
         if let Some(needle) = &self.contains {
             let found = body.is_some_and(|b| b.contains(needle.as_str()));
             if !found {
-                let mut reason = format!("body missing {needle:?} (snippet {})", body.unwrap_or("none"));
+                let shown = body.map_or_else(|| "none".to_string(), escape_control_text);
+                let mut reason = format!("body missing {needle:?} (snippet {shown})");
                 // The needle is matched against the bounded first-1-KiB snippet,
                 // so a "missing" needle on a larger body only means "not in the
                 // prefix". Say so, or a needle past the cap would be
@@ -1008,8 +1152,14 @@ fn parse_expectation(sub_m: &ArgMatches) -> Result<Option<Expectation>, String> 
 /// Parse a single `--expect-status` spec: `200` (exact) or `2xx` (class).
 fn parse_status_spec(spec: &str) -> Result<StatusSpec, String> {
     let s = spec.trim();
+    let decimal = |part: &str| -> Option<u16> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u16>().ok()
+    };
     if let Some(class) = s.strip_suffix("xx") {
-        let hundred: u16 = class.parse().map_err(|_| {
+        let hundred = decimal(class).ok_or_else(|| {
             format!("invalid --expect-status '{spec}': expected an exact code like 200 or a class like 2xx")
         })?;
         if !(1..=5).contains(&hundred) {
@@ -1017,7 +1167,7 @@ fn parse_status_spec(spec: &str) -> Result<StatusSpec, String> {
         }
         return Ok(StatusSpec::Class(hundred));
     }
-    let code: u16 = s.parse().map_err(|_| {
+    let code = decimal(s).ok_or_else(|| {
         format!("invalid --expect-status '{spec}': expected an exact code like 200 or a class like 2xx")
     })?;
     if !(100..=599).contains(&code) {
@@ -1026,7 +1176,7 @@ fn parse_status_spec(spec: &str) -> Result<StatusSpec, String> {
     Ok(StatusSpec::Exact(code))
 }
 
-fn handler(app_m: &ArgMatches) -> ExitCode {
+fn dispatch(app_m: &ArgMatches) -> ExitCode {
     // Decide once whether the human output is colored: only when stdout is a
     // terminal, with `NO_COLOR` unset and without the `--no-color` flag (see
     // [`Style::auto`]). `get`/`list` print bare values and stay uncolored.
@@ -1047,6 +1197,13 @@ fn handler(app_m: &ArgMatches) -> ExitCode {
 
 /// Build a Tokio runtime and run the given async subcommand handler.
 fn run_tokio(name: &str, sub_m: &ArgMatches, style: Style) -> ExitCode {
+    // Reject --json/--csv before any handler reads stdin or validates
+    // subcommand-specific input, so the conflict always takes the same exit-2
+    // path regardless of which flags are malformed.
+    if let Err(e) = ensure_json_csv_not_both(sub_m) {
+        let _ = e.print();
+        return ExitCode::from(2);
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -1135,24 +1292,34 @@ where
     // that have `--insecure` pass it through so IP-literal endpoints validate.
     let doh_endpoints: Vec<String> = sub_m
         .get_many::<String>("doh")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
     let insecure = sub_m
         .try_get_one::<bool>("insecure")
         .ok()
         .flatten()
         .copied()
         .unwrap_or_default();
-
+    let plain = sub_m
+        .try_get_one::<bool>("plain")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or_default();
+    if plain && insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
+        eprintln!(
+            "Error: --plain cannot be combined with --insecure unless --doh or --dot is configured (--insecure then only skips the encrypted resolver's certificate check)"
+        );
+        return ExitCode::from(2);
+    }
     // A `--sni` override presents a chosen hostname as SNI (and HTTP `Host`)
     // instead of each target's host, applied to every target in a sweep.
     let sni = sub_m.try_get_one::<String>("sni").ok().flatten().cloned();
 
-    let targets = match parse_targets(sub_m) {
+    let default_port = if plain { DEFAULT_PLAIN_HTTP_PORT } else { DEFAULT_PORT };
+    let targets = match parse_targets_with_port(sub_m, default_port) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1174,7 +1341,9 @@ where
                 .is_ok()
         })
     {
-        eprintln!("Note: --server/--doh/--dot are ignored for an IP-literal target (the address is probed directly, nothing is resolved)");
+        eprintln!(
+            "Note: --server/--doh/--dot are ignored for an IP-literal target (the address is probed directly, nothing is resolved)"
+        );
     }
     // A target list that parsed to zero entries (`@empty-file`, empty stdin,
     // a file of blank/comment lines) is a caller mistake, not a valid sweep:
@@ -1189,14 +1358,14 @@ where
     // race every host's body onto the same path (last finisher wins, silently).
     // That is a caller mistake, not a meaningful request — reject it up front
     // like the other contradictory flag combinations.
-    if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten() {
-        if targets.len() > 1 {
-            eprintln!(
-                "Error: --output-body with {} targets would race all bodies into one file ({path}); use a single target or drop the flag",
-                targets.len()
-            );
-            return ExitCode::FAILURE;
-        }
+    if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten()
+        && targets.len() > 1
+    {
+        eprintln!(
+            "Error: --output-body with {} targets would race all bodies into one file ({path}); use a single target or drop the flag",
+            targets.len()
+        );
+        return ExitCode::FAILURE;
     }
 
     // Probe targets concurrently (bounded by `--concurrency`; 1 keeps the
@@ -1211,6 +1380,11 @@ where
     // targets cannot fan out to concurrency × (addresses per target)
     // simultaneous sockets (a nested-map design would, and could deadlock when
     // the outer task holds a permit waiting on an inner map's fresh one).
+    // Build the system/custom resolver set once per sweep: every target can
+    // share the same hickory resolver pools instead of re-reading system
+    // resolver configuration and rebuilding pools per hostname. Constructed
+    // only after all argument/target validation succeeds.
+    let dns_client = std::sync::Arc::new(DnsClient::new(&servers, timeout, 1));
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.clamp(1, MAX_CONCURRENCY)));
     let target_count = targets.len();
     let progress = std::sync::Arc::new(Progress::new(target_count, sub_m.get_flag("no-color")));
@@ -1219,14 +1393,20 @@ where
     // Phase 1: resolve each target to its (family-filtered) destinations.
     let mut resolved: Vec<ResolvedTarget> =
         parallel_map_with_limit(targets_with_index, limit.clone(), move |(idx, target)| {
-            let servers = servers.clone();
+            let dns_client = dns_client.clone();
             let doh_endpoints = doh_endpoints.clone();
             let dot_eps = dot_eps.clone();
             let progress = progress_for_tasks.clone();
             async move {
-                let result =
-                    resolve_for_tcp_servers_detailed(&target.host, &servers, &doh_endpoints, &dot_eps, insecure, timeout)
-                        .await;
+                let result = resolve_for_tcp_servers_detailed_with_client(
+                    &target.host,
+                    &dns_client,
+                    &doh_endpoints,
+                    &dot_eps,
+                    insecure,
+                    timeout,
+                )
+                .await;
                 let (output, warnings) = match result {
                     Ok(resolution) => {
                         let warnings = resolution.warnings;
@@ -1305,11 +1485,11 @@ where
         // emptied its pool) and the run below already fails loudly with "no
         // address to probe" — touching the artifact now would destroy a
         // previous valid capture for a run that never produces a body.
-        if dest_count == 1 {
-            if let Err(e) = preflight_output_body(path) {
-                eprintln!("Error: --output-body cannot write {path}: {e}");
-                return ExitCode::FAILURE;
-            }
+        if dest_count == 1
+            && let Err(e) = preflight_output_body(path)
+        {
+            eprintln!("Error: --output-body cannot write {path}: {e}");
+            return ExitCode::FAILURE;
         }
     }
     // Phase 2: probe every (host, destination) pair, bounded by the same limit.
@@ -1418,7 +1598,9 @@ where
     }
 
     if unresolved > 0 {
-        eprintln!("Error: {unresolved} target(s) produced no address to probe (unresolvable, or emptied by the --ipv4/--ipv6 scope)");
+        eprintln!(
+            "Error: {unresolved} target(s) produced no address to probe (unresolvable, or emptied by the --ipv4/--ipv6 scope)"
+        );
         return ExitCode::FAILURE;
     }
     // `--expect-status`/`--expect-contains`: an asserted response shape is a
@@ -1475,11 +1657,7 @@ fn handle_get(sub_m: &ArgMatches) -> ExitCode {
             } else {
                 print_stdout(&format!("{ip}\n"))
             };
-            if out_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            if out_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1509,11 +1687,7 @@ fn handle_list(sub_m: &ArgMatches) -> ExitCode {
                 }
                 print_stdout(&text)
             };
-            if out_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            if out_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         Err(e) => {
             eprintln!("Error: {e}");
@@ -1528,12 +1702,12 @@ fn handle_list(sub_m: &ArgMatches) -> ExitCode {
 /// sweep. Reads the value from `sub_m`; silent when the flag is absent or
 /// within the cap.
 pub fn note_concurrency_cap(sub_m: &ArgMatches) {
-    if let Some(concurrency) = sub_m.get_one::<usize>("concurrency") {
-        if *concurrency > MAX_CONCURRENCY {
-            eprintln!(
-                "Note: --concurrency {concurrency} is capped at {MAX_CONCURRENCY} (a hard bound against socket exhaustion)"
-            );
-        }
+    if let Some(concurrency) = sub_m.get_one::<usize>("concurrency")
+        && *concurrency > MAX_CONCURRENCY
+    {
+        eprintln!(
+            "Note: --concurrency {concurrency} is capped at {MAX_CONCURRENCY} (a hard bound against socket exhaustion)"
+        );
     }
 }
 
@@ -1637,15 +1811,76 @@ fn record_resolution_observation(
     }
 }
 
-/// Resolve a hostname to its addresses via the system resolver plus any
-/// explicit `--server` and `--doh`/`--dot` resolvers (A + AAAA,
-/// de-duplicated, order-preserving), retaining warnings for configured
-/// resolvers that failed while another source answered. `insecure` is passed
-/// through to the encrypted (`--doh`/`--dot`) resolvers so IP-literal
-/// endpoints validate.
-async fn resolve_for_tcp_servers_detailed(
+/// Resolve `host` for every requested record type against the system/custom
+/// resolver client plus all `--doh`/`--dot` endpoints. Independent lookups run
+/// concurrently, but observations are returned in the historical deterministic
+/// order: per record type, then system/custom, `DoH` endpoint order, `DoT`
+/// endpoint order.
+pub async fn resolve_dns_sources(
+    client: &std::sync::Arc<DnsClient>,
     host: &str,
-    servers: &[SocketAddr],
+    record_types: &[DnsRecordType],
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    timeout: Duration,
+    insecure: bool,
+) -> Vec<DnsObservation> {
+    let slots = record_types.len() * (1 + doh_endpoints.len() + dot_eps.len());
+    if slots == 0 {
+        return Vec::new();
+    }
+    let host_owned = host.to_owned();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut slot = 0usize;
+    for &record_type in record_types {
+        let current = slot;
+        slot += 1;
+        let client = std::sync::Arc::clone(client);
+        let task_host = host_owned.clone();
+        tasks.spawn(async move { (current, client.resolve(&task_host, record_type).await) });
+
+        for endpoint in doh_endpoints {
+            let current = slot;
+            slot += 1;
+            let endpoint = endpoint.clone();
+            let task_host = host_owned.clone();
+            tasks.spawn(async move {
+                (
+                    current,
+                    vec![ip_tools::dns::doh_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                )
+            });
+        }
+        for endpoint in dot_eps {
+            let current = slot;
+            slot += 1;
+            let endpoint = endpoint.clone();
+            let task_host = host_owned.clone();
+            tasks.spawn(async move {
+                (
+                    current,
+                    vec![ip_tools::dns::dot_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                )
+            });
+        }
+    }
+    let mut ordered: Vec<Vec<DnsObservation>> = vec![Vec::new(); slots];
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((current, observations)) => ordered[current] = observations,
+            Err(error) => eprintln!("Error: DNS resolution task failed and its result was dropped: {error}"),
+        }
+    }
+    ordered.into_iter().flatten().collect()
+}
+
+/// Resolve a hostname using a prebuilt [`DnsClient`] plus any explicit
+/// `--doh`/`--dot` endpoints, retaining warnings for configured resolvers that
+/// failed while another source answered. Bracket-form IPv6 literals are
+/// recognized before any resolver call.
+async fn resolve_for_tcp_servers_detailed_with_client(
+    host: &str,
+    client: &std::sync::Arc<DnsClient>,
     doh_endpoints: &[String],
     dot_eps: &[String],
     insecure: bool,
@@ -1660,21 +1895,20 @@ async fn resolve_for_tcp_servers_detailed(
             warnings: Vec::new(),
         });
     }
-    let client = DnsClient::new(servers, timeout, 1);
+    let observations = resolve_dns_sources(
+        client,
+        host,
+        &[DnsRecordType::A, DnsRecordType::Aaaa],
+        doh_endpoints,
+        dot_eps,
+        timeout,
+        insecure,
+    )
+    .await;
     let mut addrs = Vec::new();
     let mut explicit: std::collections::BTreeMap<String, (bool, Option<String>)> = std::collections::BTreeMap::new();
-    for rt in [DnsRecordType::A, DnsRecordType::Aaaa] {
-        for obs in client.resolve(host, rt).await {
-            record_resolution_observation(&obs, &mut addrs, &mut explicit);
-        }
-        for endpoint in doh_endpoints {
-            let obs = ip_tools::dns::doh_query(endpoint, host, rt, timeout, insecure).await;
-            record_resolution_observation(&obs, &mut addrs, &mut explicit);
-        }
-        for endpoint in dot_eps {
-            let obs = ip_tools::dns::dot_query(endpoint, host, rt, timeout, insecure).await;
-            record_resolution_observation(&obs, &mut addrs, &mut explicit);
-        }
+    for obs in &observations {
+        record_resolution_observation(obs, &mut addrs, &mut explicit);
     }
     let warnings: Vec<String> = explicit
         .into_iter()
@@ -1704,6 +1938,24 @@ async fn resolve_for_tcp_servers_detailed(
         addresses: addrs,
         warnings,
     })
+}
+
+/// Resolve a hostname to its addresses via the system resolver plus any
+/// explicit `--server` and `--doh`/`--dot` resolvers (A + AAAA,
+/// de-duplicated, order-preserving), retaining warnings for configured
+/// resolvers that failed while another source answered. `insecure` is passed
+/// through to the encrypted (`--doh`/`--dot`) resolvers so IP-literal
+/// endpoints validate.
+async fn resolve_for_tcp_servers_detailed(
+    host: &str,
+    servers: &[SocketAddr],
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    insecure: bool,
+    timeout: Duration,
+) -> Result<TargetResolution, String> {
+    let client = std::sync::Arc::new(DnsClient::new(servers, timeout, 1));
+    resolve_for_tcp_servers_detailed_with_client(host, &client, doh_endpoints, dot_eps, insecure, timeout).await
 }
 
 /// Resolve a hostname to its addresses via the system resolver plus any
@@ -1757,10 +2009,35 @@ pub fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, Strin
             } else {
                 return Err(format!("invalid DNS server {raw:?}; expected IP or IP:port"));
             };
+            if parsed.port() == 0 {
+                return Err(format!("invalid DNS server {raw:?}; port must be in 1..=65535"));
+            }
             servers.push(parsed);
         }
     }
     Ok(servers)
+}
+
+/// Escape control characters in server- or caller-controlled text before it is
+/// printed to stderr (the human report has the same guard via
+/// `report::escape_control_chars`; the CLI cannot import that private
+/// helper).
+fn escape_control_text(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\x1b' => out.push_str("\\x1b"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\x{:02x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Quote a value for a CSV field per RFC 4180: quote when it contains a
@@ -1769,11 +2046,39 @@ pub fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, Strin
 /// `\r` as a record terminator even when the field is not quoted — a
 /// server-controlled body snippet carrying a bare CR would otherwise split the
 /// row into two records.
+///
+/// Other control characters (ESC, TAB, NUL, C1, ...) are escaped to visible
+/// escapes so a hostile response body or header cannot inject ANSI sequences
+/// or corrupt a terminal when the CSV is viewed directly. CR/LF remain quoted
+/// verbatim because RFC 4180 allows multi-line cells. A text cell beginning
+/// with a spreadsheet formula sigil (`=`, `+`, `-`, `@`) is neutralized with
+/// a leading apostrophe so server-controlled bodies/headers cannot execute as
+/// formulas when the CSV is opened in Excel/Calc/Sheets.
 pub fn csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\r') || value.contains('\n') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    use std::fmt::Write as _;
+    let mut cleaned = String::with_capacity(value.len() + 1);
+    if value.chars().next().is_some_and(|c| matches!(c, '=' | '+' | '-' | '@')) {
+        cleaned.push('\'');
+    }
+    let mut needs_quote = false;
+    for ch in value.chars() {
+        match ch {
+            ',' | '"' | '\r' | '\n' => {
+                needs_quote = true;
+                cleaned.push(ch);
+            }
+            '\x1b' => cleaned.push_str("\\x1b"),
+            '\t' => cleaned.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(cleaned, "\\x{:02x}", u32::from(c));
+            }
+            c => cleaned.push(c),
+        }
+    }
+    if needs_quote {
+        format!("\"{}\"", cleaned.replace('"', "\"\""))
     } else {
-        value.to_string()
+        cleaned
     }
 }
 
@@ -1878,6 +2183,34 @@ pub fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>,
     Ok(headers)
 }
 
+/// Reject request headers forbidden in HTTP/2 and HTTP/3 (RFC 9113 §8.2.2,
+/// RFC 9114 §4.2), matching the library-side guard in the probes. Validating
+/// here turns a protocol-invalid flag combination into a fail-fast CLI error
+/// instead of a per-destination `Protocol` observation that exits 0 unless
+/// `--strict` is also passed.
+fn validate_h2_h3_headers(headers: &[(String, String)]) -> Result<(), String> {
+    const FORBIDDEN: [&str; 5] = [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    for (name, value) in headers {
+        if FORBIDDEN.iter().any(|forbidden| name.eq_ignore_ascii_case(forbidden)) {
+            return Err(format!(
+                "connection-specific request header {name:?} is not allowed in HTTP/2 or HTTP/3"
+            ));
+        }
+        if name.eq_ignore_ascii_case("te") && !value.trim().eq_ignore_ascii_case("trailers") {
+            return Err(format!(
+                "HTTP/2 and HTTP/3 only allow TE: trailers, got {name:?}: {value:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate an explicit `host` header override as a URI authority before any
 /// probe runs. The HTTP/2 and HTTP/3 paths build `https://<host>/...` from
 /// this value; a bad override (space, invalid port, empty value, userinfo)
@@ -1907,7 +2240,7 @@ fn validate_host_header_override(headers: &[(String, String)]) -> Result<(), Str
         let Some((addr, after)) = rest.split_once(']') else {
             return Err(bad());
         };
-        if addr.is_empty() {
+        if addr.is_empty() || addr.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(bad());
         }
         let port = match after {
@@ -1923,7 +2256,9 @@ fn validate_host_header_override(headers: &[(String, String)]) -> Result<(), Str
     } else {
         (value.as_str(), None)
     };
-    if host.is_empty() || port.is_some_and(|p| p.is_empty() || p.parse::<u16>().is_err()) {
+    let valid_port =
+        |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok();
+    if host.is_empty() || port.is_some_and(|p| !valid_port(p)) {
         return Err(bad());
     }
     let candidate = format!("https://{value}/");
@@ -1985,7 +2320,13 @@ pub fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
 }
 
 pub fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
-    fn parse_line(raw: &str) -> Result<Option<Target>, String> {
+    parse_targets_with_port(sub_m, DEFAULT_PORT)
+}
+
+/// Parse targets using an explicit default port for inputs that omit `:port`.
+/// Cleartext `--plain` HTTP probes use port 80 instead of the TLS default.
+pub fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
+    fn parse_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             return Ok(None);
@@ -1993,7 +2334,7 @@ pub fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
         if let Some(hint) = ipv6_port_hint(line) {
             eprintln!("{hint}");
         }
-        Target::parse(line, DEFAULT_PORT).map(Some).map_err(|e| e.to_string())
+        Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
     }
 
     let mut targets = Vec::new();
@@ -2004,7 +2345,7 @@ pub fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
                     .map_err(|e| format!("could not read targets from stdin: {e}"))?;
                 for line in text.lines() {
-                    if let Some(t) = parse_line(line)? {
+                    if let Some(t) = parse_line(line, default_port)? {
                         targets.push(t);
                     }
                 }
@@ -2015,11 +2356,11 @@ pub fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
                 let text =
                     std::fs::read_to_string(path).map_err(|e| format!("could not read target file {path:?}: {e}"))?;
                 for line in text.lines() {
-                    if let Some(t) = parse_line(line)? {
+                    if let Some(t) = parse_line(line, default_port)? {
                         targets.push(t);
                     }
                 }
-            } else if let Some(t) = parse_line(raw)? {
+            } else if let Some(t) = parse_line(raw, default_port)? {
                 targets.push(t);
             }
         }
@@ -2264,8 +2605,11 @@ mod tests {
             "bad host",
             "example.com/path",
             "example.com:notaport",
-            "user@example.com",
+            "example.com:+443",
             "example.com?x",
+            "user@example.com",
+            "[example.com]",
+            "[::1]:+443",
         ] {
             let headers = vec![("host".to_string(), bad.to_string())];
             assert!(
@@ -2287,6 +2631,50 @@ mod tests {
     }
 
     #[test]
+    fn resolver_option_parsers_reject_malformed_syntax() {
+        assert!(doh_arg_value("https://1.1.1.1:+443/dns-query").is_err());
+        assert!(dot_arg_value("1.1.1.1:+853").is_err());
+        assert!(status_spec_arg("+200").is_err());
+        assert!(nonzero_u64(&(MAX_TIMEOUT_MS + 1).to_string()).is_err());
+        assert!(nonzero_u64(&MAX_TIMEOUT_MS.to_string()).is_ok());
+        assert!(doh_arg_value("https://1.1.1.1/dns-query").is_ok());
+        assert!(doh_arg_value("https://[::1]:8443/dns-query?x=1").is_ok());
+        assert!(doh_arg_value("https://doh.example").is_ok());
+        assert!(doh_arg_value("https://[doh.example]/dns-query").is_err());
+        assert!(doh_arg_value("https://user@doh.example/dns-query").is_err());
+        assert!(dot_arg_value("dns.example/path:853").is_err());
+        assert!(dot_arg_value("user@dns.example").is_err());
+        assert!(doh_arg_value("https://dns.example/dns-query").is_ok());
+        assert!(server_arg_value("1.1.1.1:0").is_err());
+        assert!(server_arg_value("[::1]:0").is_err());
+        assert!(server_arg_value("1.1.1.1:53").is_ok());
+        assert!(server_arg_value("1.1.1.1").is_ok());
+        for bad in [
+            "not-a-url",
+            "http://doh.example/dns-query",
+            "https://::1/dns-query",
+            "https://host:bad/",
+        ] {
+            assert!(doh_arg_value(bad).is_err(), "DoH endpoint {bad:?} must be rejected");
+        }
+        assert!(dot_arg_value("1.1.1.1").is_ok());
+        assert!(dot_arg_value("[::1]:853").is_ok());
+        assert!(dot_arg_value("dns.example:853").is_ok());
+        for bad in ["1.1.1.1:notaport", "::1", "[::1", "host:70000"] {
+            assert!(dot_arg_value(bad).is_err(), "DoT endpoint {bad:?} must be rejected");
+        }
+        assert!(server_arg_value("1.1.1.1").is_ok());
+        assert!(server_arg_value("[::1]:53").is_ok());
+        assert!(server_arg_value("not-a-server").is_err());
+        assert!(status_spec_arg("2xx").is_ok());
+        assert!(status_spec_arg("999").is_err());
+        assert!(rate_spec_arg("97%").is_ok());
+        assert!(rate_spec_arg("0").is_err());
+        assert!(record_type_arg("ptr").is_ok());
+        assert!(record_type_arg("BOGUS").is_err());
+    }
+
+    #[test]
     fn header_line_validation_rejects_malformed_names_and_values() {
         // Well-formed headers parse, including punctuation-heavy tokens and
         // values with spaces/tabs.
@@ -2304,9 +2692,11 @@ mod tests {
         assert!(parse_header_line(": v").unwrap_err().contains("HTTP token"));
         // A control character in the value (CR/LF/NUL, DEL) is rejected.
         assert!(parse_header_line("x: a\nb").unwrap_err().contains("control character"));
-        assert!(parse_header_line("x: a\x7fb")
-            .unwrap_err()
-            .contains("control character"));
+        assert!(
+            parse_header_line("x: a\x7fb")
+                .unwrap_err()
+                .contains("control character")
+        );
         // Non-ASCII Unicode cannot be put on the wire as a `HeaderValue`;
         // reject it at parse instead of producing a per-address Protocol
         // failure observation with exit 0.
@@ -2359,6 +2749,41 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_field("plain"), "plain");
+    }
+
+    #[test]
+    fn expectation_violation_escapes_hostile_body_snippet() {
+        let expectation = Expectation {
+            status: None,
+            contains: Some("needle".into()),
+        };
+        let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let reason = expectation
+            .violation(&dest, Some(200), Some("\x1b[31mred\nline"), Some(16), false)
+            .expect("violation");
+        assert!(reason.contains("\\x1b"), "ESC must be escaped: {reason:?}");
+        assert!(reason.contains("\\n"), "newline must be escaped: {reason:?}");
+        assert!(
+            !reason.contains('\x1b') && !reason.contains('\n'),
+            "raw controls leaked: {reason:?}"
+        );
+    }
+
+    #[test]
+    fn csv_field_neutralizes_spreadsheet_formula_cells() {
+        assert_eq!(csv_field("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(csv_field("+1+1"), "'+1+1");
+        assert_eq!(csv_field("-2+3"), "'-2+3");
+        assert_eq!(csv_field("@cmd"), "'@cmd");
+        assert_eq!(csv_field("a-b"), "a-b");
+    }
+
+    #[test]
+    fn csv_field_escapes_non_line_control_characters() {
+        assert_eq!(csv_field("before\x1b[31mred"), "before\\x1b[31mred");
+        assert_eq!(csv_field("a\tb"), "a\\tb");
+        assert_eq!(csv_field("nul\0byte"), "nul\\x00byte");
+        assert_eq!(csv_field("c1\u{85}"), "c1\\x85");
     }
 
     #[test]

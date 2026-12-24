@@ -1,23 +1,26 @@
 [package]
 name = "ip-tools"
 version = "0.2.0"
-edition = "2021"
-rust-version = "1.88"
+edition = "2024"
+rust-version = "1.100"
 description = "Network observability and diagnostics: DNS, TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, route and repeated-probe probes with evidence-based diagnosis"
 authors = ["Mystic"]
 repository = "https://github.com/pplmx/ip-tools"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["network", "diagnostics", "dns", "tcp", "tls", "http", "quic", "cli"]
+keywords = ["network", "diagnostics", "dns", "http", "quic"]
 categories = ["command-line-utilities", "network-programming"]
-
-[lib]
-name = "ip_tools"
-path = "src/lib.rs"
-
-[[bin]]
-name = "ip-tools"
-path = "src/main.rs"
+exclude = [
+    ".agents/**",
+    ".claude/**",
+    ".planning/**",
+    ".github/**",
+    ".husky/**",
+    "api-baseline.txt",
+    "deny.toml",
+    "justfile",
+    ".rumdl.toml",
+]
 
 [features]
 default = []
@@ -26,34 +29,53 @@ default = []
 test-server = ["dep:rcgen", "hyper/server"]
 
 [dependencies]
-bytes = "1"
-clap = { version = "~4.6.6", features = ["cargo"] }
-clap_complete = "4.5"
-h2 = "0.4.18"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["cargo"] }
+clap_complete = "4.6.12"
+h2 = "0.4.21"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-hickory-resolver = { version = "0.26.1", features = ["serde"] }
+hickory-resolver = { version = "0.26.4", features = ["serde"] }
 http-body-util = "0.1.5"
-hyper = { version = "1.11.0", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1.20", features = ["tokio"] }
-libc = "0.2"
-local-ip-address = "~0.6.13"
-quinn = { version = "0.11.11", features = ["rustls-ring", "log"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+libc = "0.2.192"
+local-ip-address = "0.6.15"
+quinn = { version = "0.11.12", features = ["rustls-ring", "log"] }
 rcgen = { version = "0.14", optional = true }
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-native-certs = "0.8.4"
-rustls-pki-types = "1.15.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 x509-parser = "0.18.1"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+# Timing and statistics math intentionally casts between high-precision
+# timestamps/floats and whole milliseconds. These conversions are lossy in
+# the general case but inherently safe for network latencies.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+# `DiagError::Dns` embeds hickory's NetError, whose size grew in hickory
+# 0.26.4; boxing it would change the public error enum. Keep the context
+# intact and silence the size-only pedantic lint.
+result_large_err = "allow"
 
 [dev-dependencies]
 assert_cmd = "2"
 criterion = "0.8"
-husky-rs = "0.4"
 predicates = "3.1"
 
 [profile.test]

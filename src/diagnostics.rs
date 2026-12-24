@@ -478,6 +478,48 @@ mod tests {
     }
 
     #[test]
+    fn partial_local_unreachability_with_same_family_failure_is_not_healthy() {
+        // One IPv4 address answers, another IPv4 address is locally
+        // unreachable. The family counts as reachable for `family_rules`, so
+        // neither the total/partial path rule nor the family rule names the
+        // failed address unless connectivity_rules emits the local partial
+        // condition itself.
+        let tcp = [
+            tp("1.1.1.1:443", true),
+            TcpObservation {
+                destination: "1.1.1.2:443".parse().unwrap(),
+                success: false,
+                latency_ms: None,
+                failure: Some(ProbeError {
+                    kind: FailureKind::HostUnreachable,
+                    message: "host unreachable".into(),
+                }),
+            },
+        ];
+        let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
+        assert!(
+            !categories(&out).contains(&DiagnosticCategory::Healthy),
+            "a locally-unreachable address must not fall through to Healthy: {out:?}"
+        );
+        let p = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::PartialConnectivity)
+            .expect("same-family local unreachability must be reported");
+        assert!(p.summary.contains("locally unreachable"), "summary: {p:?}");
+        assert_eq!(p.severity, Severity::Low);
+        assert!(
+            p.evidence.iter().any(|e| e.detail.contains("reachable: 1.1.1.1:443")),
+            "evidence should name the reachable address: {p:?}"
+        );
+        assert!(
+            p.evidence
+                .iter()
+                .any(|e| e.detail.contains("locally unreachable: 1.1.1.2:443")),
+            "evidence should name the failed address: {p:?}"
+        );
+    }
+
+    #[test]
     fn partial_connectivity_fires_when_any_failure_is_path_evidence() {
         // As soon as one failing address shows a genuine path failure (a
         // timeout — a packet was sent and no answer came back), partial
@@ -697,6 +739,194 @@ mod tests {
         };
         let out = diagnose(&input(&[], &[], &[], &[], &[probe]));
         assert!(categories(&out).contains(&DiagnosticCategory::Intermittent));
+    }
+
+    fn dns_ok_for(resolver: ResolverKind, kind: DnsRecordType, ip: &str) -> DnsObservation {
+        DnsObservation {
+            hostname: "example.com".into(),
+            resolver,
+            record_type: kind,
+            records: vec![addr_rec(ip)],
+            ttl: Some(60),
+            latency_ms: Some(5),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn partial_aaaa_failure_is_not_disagreement_or_filtering_signal() {
+        // System resolves A but fails AAAA; a configured resolver resolves
+        // both. Comparing combined address sets used to call this resolver
+        // disagreement and feed the filtering analysis. It is a partial
+        // lookup failure, not contradictory answers.
+        let custom = ResolverKind::Custom("10.0.0.53:53".parse().unwrap());
+        let dns = [
+            dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
+            DnsObservation {
+                hostname: "example.com".into(),
+                resolver: ResolverKind::System,
+                record_type: DnsRecordType::Aaaa,
+                records: Vec::new(),
+                ttl: None,
+                latency_ms: None,
+                error: Some(ProbeError {
+                    kind: FailureKind::Dns,
+                    message: "no AAAA records found for example.com".into(),
+                }),
+            },
+            dns_ok_for(custom.clone(), DnsRecordType::A, "1.1.1.1"),
+            dns_ok_for(custom, DnsRecordType::Aaaa, "2001:db8::1"),
+        ];
+        let tcp = [TcpObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            success: false,
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind: FailureKind::ConnectionReset,
+                message: "reset".into(),
+            }),
+        }];
+        let out = diagnose(&input(&dns, &tcp, &[], &[], &[]));
+        assert!(
+            !categories(&out).contains(&DiagnosticCategory::Dns),
+            "a partial A/AAAA failure must not be called resolver disagreement: {out:?}"
+        );
+        assert!(
+            !categories(&out).contains(&DiagnosticCategory::PossibleNetworkFiltering),
+            "the partial failure must not supply a false filtering signal: {out:?}"
+        );
+    }
+
+    #[test]
+    fn partial_configured_aaaa_failure_is_flagged_without_inventing_disagreement() {
+        let custom = ResolverKind::Custom("10.0.0.53:53".parse().unwrap());
+        let dns = [
+            dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
+            dns_ok("example.com", DnsRecordType::Aaaa, "2001:db8::1"),
+            dns_ok_for(custom.clone(), DnsRecordType::A, "1.1.1.1"),
+            DnsObservation {
+                hostname: "example.com".into(),
+                resolver: custom,
+                record_type: DnsRecordType::Aaaa,
+                records: Vec::new(),
+                ttl: None,
+                latency_ms: None,
+                error: Some(ProbeError {
+                    kind: FailureKind::Dns,
+                    message: "no AAAA records found for example.com".into(),
+                }),
+            },
+        ];
+        let out = diagnose(&input(&dns, &[], &[], &[], &[]));
+        let d = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::Dns)
+            .expect("configured resolver partial failure must raise a Dns diagnosis");
+        assert!(d.summary.contains("configured DNS resolvers failed"), "{d:?}");
+        assert!(
+            d.evidence.iter().any(|e| e.detail.contains("10.0.0.53:53 (AAAA)")),
+            "evidence must name the failed resolver and type: {d:?}"
+        );
+        assert!(
+            !out.iter().any(|d| d.summary.contains("Resolvers disagree")),
+            "partial failure must not be reported as disagreement: {out:?}"
+        );
+    }
+
+    #[test]
+    fn configured_resolver_aaaa_timeout_is_flagged_even_without_any_aaaa_records() {
+        // An A-only host naturally has no AAAA records anywhere, but a
+        // configured resolver timing out on AAAA is still a real resolver
+        // failure and must not be suppressed as "host-wide NODATA".
+        let custom = ResolverKind::Custom("10.0.0.53:53".parse().unwrap());
+        let dns = [
+            dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
+            DnsObservation {
+                hostname: "example.com".into(),
+                resolver: ResolverKind::System,
+                record_type: DnsRecordType::Aaaa,
+                records: vec![],
+                ttl: None,
+                latency_ms: None,
+                error: Some(ProbeError {
+                    kind: FailureKind::Dns,
+                    message: "no AAAA records found for example.com".into(),
+                }),
+            },
+            dns_ok_for(custom.clone(), DnsRecordType::A, "1.1.1.1"),
+            DnsObservation {
+                hostname: "example.com".into(),
+                resolver: custom,
+                record_type: DnsRecordType::Aaaa,
+                records: vec![],
+                ttl: None,
+                latency_ms: None,
+                error: Some(ProbeError {
+                    kind: FailureKind::Timeout,
+                    message: "dns lookup of example.com (AAAA) timed out".into(),
+                }),
+            },
+        ];
+        let out = diagnose(&input(&dns, &[], &[], &[], &[]));
+        let d = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::Dns)
+            .expect("configured AAAA timeout must raise a Dns diagnosis");
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.detail.contains("10.0.0.53:53 (AAAA)") && e.detail.contains("timed out")),
+            "evidence must name the configured resolver and AAAA timeout: {d:?}"
+        );
+
+        // A configured resolver's normal NODATA answer (no other resolver
+        // returned records of that type) remains suppressed.
+        let nodata_custom = [DnsObservation {
+            hostname: "example.com".into(),
+            resolver: ResolverKind::Custom("10.0.0.53:53".parse().unwrap()),
+            record_type: DnsRecordType::Aaaa,
+            records: vec![],
+            ttl: None,
+            latency_ms: None,
+            error: Some(ProbeError {
+                kind: FailureKind::Dns,
+                message: "no AAAA records found for example.com".into(),
+            }),
+        }];
+        let out = diagnose(&input(&nodata_custom, &[], &[], &[], &[]));
+        assert!(
+            !out.iter().any(|d| d.category == DiagnosticCategory::Dns),
+            "normal NODATA must not be flagged as a configured-resolver failure: {out:?}"
+        );
+    }
+
+    #[test]
+    fn all_repeated_probes_failing_after_single_shot_success_is_not_healthy() {
+        let tcp = [tp("1.1.1.1:443", true)];
+        let failed = ProbeResult {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            attempts: 3,
+            successes: 0,
+            failures: 3,
+            success_rate: 0.0,
+            latency: LatencyStats::default().summarize(),
+            ttfb: LatencyStats::default().summarize(),
+            failure_counts: vec![FailureCount {
+                kind: FailureKind::Timeout,
+                count: 3,
+            }],
+            status_counts: Vec::new(),
+        };
+        let out = diagnose(&input(&[], &tcp, &[], &[], &[failed]));
+        assert!(
+            !out.iter().any(|d| d.category == DiagnosticCategory::Healthy),
+            "0/3 repeat failures after a healthy single-shot must not be Healthy: {out:?}"
+        );
+        let d = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::Intermittent)
+            .expect("all-failed repeat must raise an Intermittent diagnosis");
+        assert!(d.summary.contains("All repeated probes"), "{d:?}");
     }
 
     #[test]

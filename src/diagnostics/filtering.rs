@@ -48,14 +48,17 @@ pub(super) fn filtering_rules(input: &DiagnosticInput, dns_disagreement: bool, o
             detail: "TCP resets observed".into(),
         });
     }
-    // A TLS failure only counts when TCP actually connected on that address:
-    // where TCP could not connect at all, the TLS observation merely inherits
-    // the TCP failure (no handshake was attempted), so it is not an
-    // independent signal. This mirrors `tls_layer_rules`.
-    let has_tls_fail = input
-        .tls
-        .iter()
-        .any(|o| !o.success && input.tcp.iter().any(|t| t.destination == o.destination && t.success));
+    // A TLS failure counts only when the TLS observation's own classification
+    // proves the handshake was attempted (`TlsHandshake`/`Certificate`). A
+    // connection-layer failure kind is an inherited TCP failure (no handshake
+    // was attempted), so it is not an independent signal. This mirrors
+    // `tls_layer_rules` and avoids relying on a separate TCP probe phase.
+    let has_tls_fail = input.tls.iter().any(|o| {
+        !o.success
+            && o.failure
+                .as_ref()
+                .is_some_and(|e| matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate))
+    });
     if has_tls_fail {
         signals += 1;
         evidence.push(Evidence {
@@ -66,14 +69,16 @@ pub(super) fn filtering_rules(input: &DiagnosticInput, dns_disagreement: bool, o
     // and no HTTP/3 row succeeded. The last clause matters: a multi-address
     // host where HTTP/3 fails on one address but returns 200 on another (both
     // 200 on TCP) has QUIC working, so it must not be claimed "QUIC only".
-    let has_quic_only = input
+    let has_quic_only = input.http.iter().any(|h| {
+        h.protocol.as_deref() == Some("HTTP/3")
+            && h.tls.is_none()
+            && h.failure
+                .as_ref()
+                .is_some_and(|e| !matches!(e.kind, FailureKind::Protocol | FailureKind::Other))
+    }) && !input
         .http
         .iter()
-        .any(|h| h.protocol.as_deref() == Some("HTTP/3") && h.failure.is_some())
-        && !input
-            .http
-            .iter()
-            .any(|h| h.protocol.as_deref() == Some("HTTP/3") && h.failure.is_none())
+        .any(|h| h.protocol.as_deref() == Some("HTTP/3") && h.failure.is_none())
         && input
             .http
             .iter()

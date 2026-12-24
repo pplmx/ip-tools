@@ -41,7 +41,11 @@ impl Target {
         // reject it with "expected '<host>:<port>'" and leave the operator
         // wondering why. Name the scheme directly instead.
         for scheme in ["http://", "https://"] {
-            if let Some(rest) = input.strip_prefix(scheme) {
+            if input
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            {
+                let rest = &input[scheme.len()..];
                 let reason =
                     format!("looks like a URL (did you mean '{rest}'? this tool takes 'host[:port]', not a scheme)");
                 return Err(invalid(input, &reason));
@@ -54,6 +58,10 @@ impl Target {
         if let Some(rest) = input.strip_prefix('[') {
             return match rest.split_once(']') {
                 Some(("", _port_part)) => Err(invalid(input, "empty address in brackets")),
+                Some((addr, _)) if addr.parse::<std::net::Ipv6Addr>().is_err() => Err(invalid(
+                    input,
+                    "address in brackets must be an IPv6 literal (brackets do not wrap hostnames)",
+                )),
                 Some((addr, "")) => Ok(Self {
                     host: format!("[{addr}]"),
                     port: default_port,
@@ -73,31 +81,39 @@ impl Target {
         // URL). It would otherwise be accepted as part of the hostname and
         // fail later with a baffling "hostname user@example.com did not
         // resolve". Point at the '@' up front instead.
-        if let Some((userinfo, _)) = input.rsplit_once('@') {
-            if !userinfo.is_empty() {
-                let reason = format!(
-                    "looks like a user@host string (this tool takes 'host[:port]', drop the '{userinfo}@' prefix)"
-                );
-                return Err(invalid(input, &reason));
-            }
+        if let Some((userinfo, _)) = input.rsplit_once('@')
+            && !userinfo.is_empty()
+        {
+            let reason =
+                format!("looks like a user@host string (this tool takes 'host[:port]', drop the '{userinfo}@' prefix)");
+            return Err(invalid(input, &reason));
         }
 
         // Exactly one colon => host:port, unless it looks like a bare IPv6
         // literal (which has multiple colons).
         if input.matches(':').count() == 1 {
-            if let Some((host, port)) = input.rsplit_once(':') {
-                if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                    let port = port.parse::<u16>().map_err(|_| invalid(input, "port out of range"))?;
-                    return Ok(Self {
-                        host: host.to_string(),
-                        port,
-                    });
-                }
+            if let Some((host, port)) = input.rsplit_once(':')
+                && !host.is_empty()
+            {
+                let port = parse_port(port, input)?;
+                return Ok(Self {
+                    host: host.to_string(),
+                    port,
+                });
             }
             return Err(invalid(input, "expected '<host>:<port>'"));
         }
 
-        // Hostname or bare IP literal (no port).
+        // Hostname or bare IP literal (no port). More than one colon is only
+        // valid for a bare IPv6 literal; anything else is a malformed
+        // host:port (e.g. a pasted `host:443:extra`) and must fail here rather
+        // than becoming an unresolvable hostname with a default port.
+        if input.contains(':') && input.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid(
+                input,
+                "expected '<host>:<port>' or a bare IPv6 literal (use [addr]:port for IPv6 with a port)",
+            ));
+        }
         if input.trim().is_empty() {
             return Err(invalid(input, "empty target"));
         }
@@ -109,7 +125,23 @@ impl Target {
 }
 
 fn parse_port(s: &str, input: &str) -> Result<u16> {
-    s.parse::<u16>().map_err(|_| invalid(input, "port out of range"))
+    // `u16::from_str` accepts a leading `+`; an authority port must be plain
+    // decimal digits (`port = *DIGIT`, RFC 3986 §3.2.3), and 0 is not a valid
+    // destination port. Enforce both so bracketed IPv6 and host:port forms
+    // accept exactly the same syntax.
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(input, "port must be a decimal number in 1..=65535"));
+    }
+    let port = s
+        .parse::<u16>()
+        .map_err(|_| invalid(input, "port must be a decimal number in 1..=65535"))?;
+    if port == 0 {
+        return Err(invalid(
+            input,
+            "port must be in 1..=65535 (port 0 is not a destination)",
+        ));
+    }
+    Ok(port)
 }
 
 fn invalid(input: &str, reason: &str) -> DiagError {
@@ -182,6 +214,12 @@ mod tests {
     fn rejects_bad_port() {
         assert!(Target::parse("example.com:notaport", 443).is_err());
         assert!(Target::parse("example.com:99999", 443).is_err());
+        assert!(Target::parse("example.com:0", 443).is_err());
+        assert!(Target::parse("example.com:+443", 443).is_err());
+        assert!(Target::parse("[::1]:+443", 443).is_err());
+        assert!(Target::parse("[::1]:0", 443).is_err());
+        assert!(Target::parse("[example.com]", 443).is_err());
+        assert!(Target::parse("[example.com]:443", 443).is_err());
         assert!(Target::parse("", 443).is_err());
     }
 
@@ -245,13 +283,31 @@ mod tests {
         // A pasted `https://example.com` is the classic caller mistake: name
         // the scheme and suggest the bare host instead of a generic
         // "expected '<host>:<port>'".
-        for input in ["https://example.com", "http://example.com:8080", "https://[::1]:443"] {
+        for input in ["https://example.com", "HTTP://example.com:8080", "HTTPS://[::1]:443"] {
             let err = Target::parse(input, 443).unwrap_err().to_string();
             assert!(
                 err.contains("looks like a URL"),
                 "scheme hint missing for {input}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_malformed_multi_colon_input() {
+        for input in ["example.com:443:extra", "https://", "host:1:"] {
+            assert!(
+                Target::parse(input, 443).is_err(),
+                "malformed input must be rejected: {input}"
+            );
+        }
+        // A bare IPv6 literal keeps working.
+        assert_eq!(
+            Target::parse("2001:db8::1", 443).unwrap(),
+            Target {
+                host: "2001:db8::1".into(),
+                port: 443
+            }
+        );
     }
 
     #[test]

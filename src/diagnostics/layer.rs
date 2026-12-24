@@ -5,13 +5,18 @@ use crate::model::{
     Confidence, Diagnosis, DiagnosticCategory, Evidence, FailureKind, HttpObservation, ProbeResult, Severity,
 };
 
-/// TLS handshake failures on addresses where TCP connected.
+/// TLS handshake failures whose own classification proves the handshake stage
+/// was reached (a TCP connect failure carries its connection-layer kind, not
+/// `TlsHandshake`/`Certificate`). Deriving the stage from the TLS observation
+/// itself avoids letting a transient disagreement with a separate TCP probe
+/// phase hide a real handshake failure.
 pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
-    // Where TCP connected but TLS failed on the same address.
     let mut failing: Vec<String> = Vec::new();
     for t in input.tls.iter().filter(|o| !o.success) {
-        let tcp_ok = input.tcp.iter().any(|o| o.destination == t.destination && o.success);
-        if tcp_ok {
+        if t.failure
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate))
+        {
             failing.push(t.destination.to_string());
         }
     }
@@ -42,27 +47,52 @@ pub(super) fn http_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>
         // inherits the TCP failure (no request was attempted): that is a
         // reachability issue reported at the TCP layer, not an HTTP-layer
         // error. Only count it here when TCP actually connected.
-        let inherited_tcp =
-            h.failure.is_some() && input.tcp.iter().any(|t| t.destination == h.destination && !t.success);
+        // A failure that occurred after this observation's own TCP connection
+        // (recorded `tls: Some`, or an HTTP-stage message) is not inherited
+        // from the separate TCP probe phase; only fall back to that phase's
+        // verdict when the observation has no own stage proof. A failure
+        // message beginning with `tcp connect` is the probe's own connect
+        // step, not an HTTP error.
+        let post_connect_evidence = h.tls.is_some()
+            || h.failure
+                .as_ref()
+                .is_some_and(|e| e.message.starts_with("http") || e.message.starts_with("HTTP/1.1"));
+        let inherited_tcp = h.failure.is_some()
+            && !post_connect_evidence
+            && input.tcp.iter().any(|t| t.destination == h.destination && !t.success);
         // Failures owned by another layer's rule must not be re-reported
         // here: a QUIC transport failure is the `quic_rules` verdict and a
         // TLS handshake / certificate failure is `tls_layer_rules`' — the
-        // same cause must not be double-counted as an HTTP-layer error. This
-        // reaches beyond the failure *kind*: an HTTP/3 probe runs over QUIC,
-        // so a wall-clock QUIC handshake timeout surfaces as `Timeout` (not
-        // `Quic`) yet is still the QUIC path failing — only a genuine
-        // HTTP/3-protocol error (`Http`/`Protocol`; or a non-2xx status
-        // below) is an HTTP-layer error for the h3 row. HTTP/1.1+/2-over-TLS
-        // keep the kind-based exclusion (a request timeout there is the
-        // server not answering HTTP, which belongs here).
+        // same cause must not be double-counted as an HTTP-layer error.
+        // Stage is derived from this observation: for HTTP/3, a failure after
+        // `tls: Some` (QUIC handshake complete) is an HTTP/3-layer failure,
+        // while a pre-handshake timeout/QUIC/TLS error belongs to the QUIC or
+        // TLS rule. For HTTP/1.1+/2-over-TLS, `tls: Some` proves TCP+TLS
+        // completed; with `tls: None`, a TLS/certificate failure belongs to
+        // the TLS rule and a TCP-connect failure (kind or message) to the
+        // reachability rule, while an HTTP-stage failure belongs here (plain
+        // HTTP has `tls: None` by design).
         let own_failure = h.failure.as_ref().is_some_and(|e| {
             if h.protocol.as_deref() == Some("HTTP/3") {
-                matches!(e.kind, FailureKind::Http | FailureKind::Protocol)
-            } else {
+                if h.tls.is_some() {
+                    !matches!(
+                        e.kind,
+                        FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate
+                    )
+                } else {
+                    matches!(e.kind, FailureKind::Http | FailureKind::Protocol)
+                }
+            } else if h.tls.is_some() {
                 !matches!(
                     e.kind,
                     FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate
                 )
+            } else {
+                match e.kind {
+                    FailureKind::Http | FailureKind::Protocol => true,
+                    FailureKind::Timeout => !e.message.starts_with("tcp connect to "),
+                    _ => false,
+                }
             }
         });
         let layer_failed = (own_failure && !inherited_tcp) || h.status.is_some_and(|s| s >= 400);
@@ -135,7 +165,16 @@ pub(super) fn quic_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     let quic_http = input.http.iter().filter(|h| h.protocol.as_deref() == Some("HTTP/3"));
     let quic_ok = quic_http.clone().any(|h| h.failure.is_none());
     let has_quic = quic_http.clone().count() > 0;
-    if has_quic && tcp_http_ok && !quic_ok {
+    // Only a pre-handshake QUIC failure (`tls: None`) is a transport-path
+    // verdict. A failure after the QUIC handshake completed (`tls: Some`,
+    // e.g. an h3 response timeout) is owned by the HTTP-layer rule instead.
+    let quic_transport_failed = quic_http.clone().any(|h| {
+        h.tls.is_none()
+            && h.failure
+                .as_ref()
+                .is_some_and(|e| !matches!(e.kind, FailureKind::Protocol | FailureKind::Other))
+    });
+    if has_quic && tcp_http_ok && !quic_ok && quic_transport_failed {
         out.push(Diagnosis {
             severity: Severity::Low,
             category: DiagnosticCategory::Quic,
@@ -161,9 +200,20 @@ pub(super) fn intermittent_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosi
     // every one of them can independently trip this rule. One flaky address
     // yields one verdict, not a stacked pair of identical rows — the extra
     // probe types are separate *evidence* for the same Intermittent category.
+    let single_shot_ok = |dest: std::net::SocketAddr| {
+        input.tcp.iter().any(|o| o.destination == dest && o.success)
+            || input.tls.iter().any(|o| o.destination == dest && o.success)
+            || input
+                .http
+                .iter()
+                .any(|o| o.destination == dest && o.failure.is_none() && o.status.is_some() && o.body_bytes.is_some())
+    };
     let mut reported: Vec<std::net::SocketAddr> = Vec::new();
     for p in input.probes {
-        if p.attempts > 1 && p.failures > 0 && p.successes > 0 && !reported.contains(&p.destination) {
+        if p.attempts <= 1 || p.failures == 0 || reported.contains(&p.destination) {
+            continue;
+        }
+        if p.successes > 0 {
             reported.push(p.destination);
             let rate = p.success_rate * 100.0;
             out.push(Diagnosis {
@@ -186,17 +236,59 @@ pub(super) fn intermittent_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosi
                     "intermittent filtering".into(),
                 ],
             });
+        } else if single_shot_ok(p.destination) {
+            // Every stability attempt failed even though at least one
+            // single-shot observation of the same address succeeded. Without
+            // this branch the other repeat rules require either a success or
+            // zero failures, so a 0/N repeat could fall through to Healthy.
+            reported.push(p.destination);
+            out.push(Diagnosis {
+                severity: Severity::Medium,
+                category: DiagnosticCategory::Intermittent,
+                confidence: Confidence::High,
+                summary: format!(
+                    "All repeated probes to {} failed (0/{} success despite an earlier successful probe)",
+                    p.destination, p.attempts
+                ),
+                evidence: vec![
+                    Evidence {
+                        detail: "every stability attempt failed after a single-shot probe to this address succeeded"
+                            .to_string(),
+                    },
+                    Evidence {
+                        detail: failure_summary_opt(p),
+                    },
+                ],
+                possible_causes: vec![
+                    "transient outage after the initial probe".into(),
+                    "rate limiting / connection throttling".into(),
+                    "flapping firewall or load balancer".into(),
+                    "intermittent packet loss".into(),
+                ],
+            });
         }
     }
 }
 
+/// Number of distinct HTTP status classes (1xx..5xx) present in a repeat's
+/// status distribution. A count above one means the status class changed
+/// between attempts (e.g. 200/503 or 403/503); a single class is stable even
+/// when detail codes differ within it (e.g. 200 vs 201).
+fn status_class_count(p: &ProbeResult) -> usize {
+    let mut classes = std::collections::BTreeSet::new();
+    for sc in &p.status_counts {
+        classes.insert(sc.status / 100);
+    }
+    classes.len()
+}
+
 /// HTTP status flapping on a repeat probe: the transport layer succeeded on
-/// every attempt yet the observed HTTP statuses span both success (2xx) and
-/// non-2xx classes. Transport pass/fail hides this — `intermittent_rules`
-/// only fires when attempts actually fail — so an endpoint that returns 200
-/// half the time and 503 the other half (flapping backend, A/B deployment,
-/// capacity / rate-limit cycling) is otherwise silent even though it is
-/// genuinely unhealthy for users.
+/// every attempt yet the observed HTTP statuses span more than one status
+/// class (e.g. 2xx vs 5xx, or 4xx vs 5xx). Transport pass/fail hides this —
+/// `intermittent_rules` only fires when attempts actually fail — so an
+/// endpoint that returns 200 half the time and 503 the other half (flapping
+/// backend, A/B deployment, capacity / rate-limit cycling) is otherwise
+/// silent even though it is genuinely unhealthy for users.
 pub(super) fn http_status_flapping_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     // `diagnose` feeds one repeat per transport AND per HTTP protocol into
     // `input.probes` on the same destination; both can observe the same
@@ -217,9 +309,7 @@ pub(super) fn http_status_flapping_rules(input: &DiagnosticInput, out: &mut Vec<
         if p.failures > 0 || reported.contains(&p.destination) {
             continue;
         }
-        let content = p.status_counts.iter().any(|s| (200..300).contains(&s.status));
-        let non_content = p.status_counts.iter().any(|s| !(200..300).contains(&s.status));
-        if content && non_content {
+        if status_class_count(p) > 1 {
             reported.push(p.destination);
             let distribution = p
                 .status_counts
@@ -241,8 +331,7 @@ pub(super) fn http_status_flapping_rules(input: &DiagnosticInput, out: &mut Vec<
                         detail: format!("status distribution across {} attempts: {distribution}", p.attempts),
                     },
                     Evidence {
-                        detail: "transport succeeded on every classified attempt; the HTTP response class changed"
-                            .into(),
+                        detail: "transport succeeded on every classified attempt; the HTTP status class changed".into(),
                     },
                 ],
                 possible_causes: vec![
@@ -256,13 +345,14 @@ pub(super) fn http_status_flapping_rules(input: &DiagnosticInput, out: &mut Vec<
 }
 
 /// Latency instability on a repeat probe: the transport succeeded and the
-/// HTTP status was stable on every attempt, yet the per-attempt latency has a
-/// long right tail (p95 far above p50). Transport pass/fail and status classes
-/// both hide this — the endpoint never fails and always returns the same
-/// status, so only the latency distribution reveals that it is flapping (a
-/// degraded backend under load, capacity / rate-limit throttling, a congested
-/// or flapping path). Uses the jitter/p95 data the repeat probes already
-/// populate, so it is a pure signal on existing observations.
+/// HTTP status class did not flip (or the transport-only probe has no status
+/// data), yet the per-attempt latency has a long right tail (p95 far above
+/// p50). Transport pass/fail and status classes both hide this — the endpoint
+/// never fails and always returns the same status class, so only the latency
+/// distribution reveals that it is flapping (a degraded backend under load,
+/// capacity / rate-limit throttling, a congested or flapping path). Uses the
+/// jitter/p95 data the repeat probes already populate, so it is a pure signal
+/// on existing observations.
 pub(super) fn latency_instability_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     // `diagnose` feeds one repeat per transport AND per HTTP protocol into
     // `input.probes` on the same destination; a congested/flapping path slows
@@ -272,6 +362,12 @@ pub(super) fn latency_instability_rules(input: &DiagnosticInput, out: &mut Vec<D
     let mut reported: Vec<std::net::SocketAddr> = Vec::new();
     for p in input.probes {
         if p.attempts < 3 || p.failures > 0 || p.latency.count < 3 {
+            continue;
+        }
+        // Status-class flapping belongs to `http_status_flapping_rules`; both
+        // rules would otherwise fire on the same probe and this rule's
+        // evidence would falsely claim the HTTP status class was stable.
+        if status_class_count(p) > 1 {
             continue;
         }
         // Ratio of the 95th percentile to the median is a scale-free tail
@@ -305,7 +401,11 @@ pub(super) fn latency_instability_rules(input: &DiagnosticInput, out: &mut Vec<D
                     ),
                 },
                 Evidence {
-                    detail: "transport and HTTP status were stable; only the latency tail is long".into(),
+                    detail: if p.status_counts.is_empty() {
+                        "transport was stable; only the latency tail is long".into()
+                    } else {
+                        "transport and HTTP status class were stable; only the latency tail is long".into()
+                    },
                 },
             ],
             possible_causes: vec![
@@ -349,34 +449,33 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
         // misissuance vs. clock skew on either side — hence Medium confidence.
         // Integer-day granularity means only strictly-future dates are flagged
         // (a same-day notBefore avoids short-period clock jitter).
-        if let Some(not_before) = cert.not_before_utc.as_deref() {
-            if let Some(days) = crate::report::days_until_from_rfc3339(not_before) {
-                if days > 0 {
-                    push(
-                        format!(
-                            "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
-                            t.sni, cert.subject
-                        ),
-                        Diagnosis {
-                            severity: Severity::Medium,
-                            category: DiagnosticCategory::Certificate,
-                            confidence: Confidence::Medium,
-                            summary: format!(
-                                "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
-                                t.sni, cert.subject
-                            ),
-                            evidence: vec![Evidence {
-                                detail: format!("peer certificate notBefore is in the future: {not_before}"),
-                            }],
-                            possible_causes: vec![
-                                "certificate issued with a future notBefore (misissuance)".into(),
-                                "server or client clock skew".into(),
-                                "certificate deployed before its validity window began".into(),
-                            ],
-                        },
-                    );
-                }
-            }
+        if let Some(not_before) = cert.not_before_utc.as_deref()
+            && let Some(days) = crate::report::days_until_from_rfc3339(not_before)
+            && days > 0
+        {
+            push(
+                format!(
+                    "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
+                    t.sni, cert.subject
+                ),
+                Diagnosis {
+                    severity: Severity::Medium,
+                    category: DiagnosticCategory::Certificate,
+                    confidence: Confidence::Medium,
+                    summary: format!(
+                        "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
+                        t.sni, cert.subject
+                    ),
+                    evidence: vec![Evidence {
+                        detail: format!("peer certificate notBefore is in the future: {not_before}"),
+                    }],
+                    possible_causes: vec![
+                        "certificate issued with a future notBefore (misissuance)".into(),
+                        "server or client clock skew".into(),
+                        "certificate deployed before its validity window began".into(),
+                    ],
+                },
+            );
         }
         let Some(not_after) = cert.not_after_utc.as_deref() else {
             continue;
@@ -569,7 +668,7 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
     let mut per_dest: std::collections::BTreeMap<std::net::SocketAddr, Vec<&HttpObservation>> =
         std::collections::BTreeMap::new();
     for h in input.http {
-        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() {
+        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() && h.body_bytes.is_some() {
             per_dest.entry(h.destination).or_default().push(h);
         }
     }
@@ -610,7 +709,7 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
         input
             .http
             .iter()
-            .filter(|h| h.failure.is_none() && h.destination.is_ipv4() == ipv4)
+            .filter(|h| h.failure.is_none() && h.body_bytes.is_some() && h.destination.is_ipv4() == ipv4)
             .filter_map(|h| h.status)
             .collect()
     };
@@ -679,7 +778,7 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
         std::collections::BTreeMap<std::net::SocketAddr, u16>,
     > = std::collections::BTreeMap::new();
     for h in input.http {
-        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() {
+        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() && h.body_bytes.is_some() {
             per_proto_family
                 .entry((h.protocol.clone().unwrap(), h.destination.is_ipv4()))
                 .or_default()
@@ -855,6 +954,67 @@ mod tests {
             http,
             probes,
         }
+    }
+
+    #[test]
+    fn http3_post_handshake_timeout_is_http_not_quic() {
+        let tls_ok = TlsObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            sni: "example.com".into(),
+            success: true,
+            version: Some("TLSv1.3".into()),
+            cipher: None,
+            alpn: Some("h3".into()),
+            certificate: None,
+            latency_ms: Some(5),
+            failure: None,
+        };
+        let h3_timeout = HttpObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            host: "example.com".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            tls: Some(tls_ok),
+            protocol: Some("HTTP/3".into()),
+            status: None,
+            location: None,
+            headers: Vec::new(),
+            body_bytes: None,
+            body_capped: false,
+            body_snippet: None,
+            ttfb_ms: None,
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: "http/3 response from 1.1.1.1:443 timed out".into(),
+            }),
+        };
+        let obs = [http("1.1.1.1:443", "HTTP/1.1", Some(200), None), h3_timeout.clone()];
+        let mut http_out = Vec::new();
+        http_layer_rules(&input(&[], &obs, &[]), &mut http_out);
+        assert!(
+            http_out.iter().any(|d| d.category == DiagnosticCategory::Http),
+            "post-handshake HTTP/3 timeout must be an HTTP-layer error: {http_out:?}"
+        );
+        let mut quic_out = Vec::new();
+        quic_rules(&input(&[], &obs, &[]), &mut quic_out);
+        assert!(
+            quic_out.is_empty(),
+            "a QUIC handshake that succeeded must not yield a QUIC-path verdict: {quic_out:?}"
+        );
+        // The same timeout with no completed handshake is still the QUIC path.
+        let mut pre_handshake = h3_timeout;
+        pre_handshake.tls = None;
+        let obs = [http("1.1.1.1:443", "HTTP/1.1", Some(200), None), pre_handshake];
+        let mut http_out = Vec::new();
+        http_layer_rules(&input(&[], &obs, &[]), &mut http_out);
+        assert!(http_out.is_empty(), "pre-handshake timeout is not HTTP: {http_out:?}");
+        let mut quic_out = Vec::new();
+        quic_rules(&input(&[], &obs, &[]), &mut quic_out);
+        assert!(
+            quic_out.iter().any(|d| d.category == DiagnosticCategory::Quic),
+            "pre-handshake timeout must be a QUIC verdict: {quic_out:?}"
+        );
     }
 
     #[test]
@@ -1140,6 +1300,19 @@ mod tests {
             "negotiation failure must not be a cross-protocol divergence: {out:?}"
         );
 
+        // Headers received but a stalled/incomplete body is owned by
+        // `truncated_body_rules`; it must not be compared as a completed
+        // response even though it has a status and no failure.
+        let mut stalled = http("1.1.1.1:443", "HTTP/1.1", Some(200), None);
+        stalled.body_bytes = None;
+        let completed = http("1.1.1.1:443", "HTTP/2", Some(503), None);
+        let mut out = Vec::new();
+        http_consistency_rules(&input(&[], &[stalled, completed], &[]), &mut out);
+        assert!(
+            out.is_empty(),
+            "a stalled body must not create a status divergence: {out:?}"
+        );
+
         // A single protocol with divergent statuses (e.g. 200 + 500 on HTTP/1.1)
         // is an HTTP-layer error (>=400), not a cross-protocol signal.
         let same_proto = [
@@ -1352,7 +1525,8 @@ mod tests {
         );
         assert!(out.iter().any(|d| d.category == DiagnosticCategory::Tls));
 
-        // Where TCP also failed on that address, no TLS diagnosis is made.
+        // A TLS observation that inherited a connection-layer failure is not
+        // a TLS-stage verdict, even if the separate TCP probe phase failed.
         let tcp_fail = [TcpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             success: false,
@@ -1362,6 +1536,30 @@ mod tests {
                 message: "timeout".into(),
             }),
         }];
+        let inherited_tls = TlsObservation {
+            failure: Some(ProbeError {
+                kind: FailureKind::NetworkUnreachable,
+                message: "network unreachable".into(),
+            }),
+            ..fail.clone()
+        };
+        let mut out = Vec::new();
+        tls_layer_rules(
+            &DiagnosticInput {
+                hostname: "example.com",
+                dns: &[],
+                tcp: &tcp_fail,
+                tls: &[inherited_tls],
+                http: &[],
+                probes: &[],
+            },
+            &mut out,
+        );
+        assert_eq!(out, Vec::<Diagnosis>::new());
+
+        // `TlsHandshake` proves the TLS probe's own TCP connect succeeded and
+        // the handshake was attempted; a transient failure in the separate
+        // TCP phase must not hide that real TLS-layer failure.
         let mut out = Vec::new();
         tls_layer_rules(
             &DiagnosticInput {
@@ -1374,7 +1572,7 @@ mod tests {
             },
             &mut out,
         );
-        assert_eq!(out, Vec::<Diagnosis>::new());
+        assert!(out.iter().any(|d| d.category == DiagnosticCategory::Tls));
     }
 
     #[test]
@@ -1412,6 +1610,36 @@ mod tests {
         assert!(
             out[0].evidence.iter().any(|e| e.detail.contains("200x8, 503x2")),
             "evidence should carry the distribution: {out:?}"
+        );
+    }
+
+    #[test]
+    fn http_status_flapping_fires_across_non_2xx_classes() {
+        // 403 vs 503 are different HTTP status classes even though neither is
+        // a 2xx success; a transport-healthy endpoint flipping between them is
+        // still status-class instability (and must not be mislabelled as a
+        // stable-class latency tail by the sibling rule).
+        let flap = [probe_flapping(&[(403, 2), (503, 1)])];
+        let mut out = Vec::new();
+        http_status_flapping_rules(&input(&[], &[], &flap), &mut out);
+        let d = out.iter().find(|d| d.category == DiagnosticCategory::Intermittent);
+        assert!(d.is_some(), "403/503 class flapping should fire: {out:?}");
+        assert!(
+            d.unwrap().evidence.iter().any(|e| e.detail.contains("403x2, 503x1")),
+            "evidence should carry the distribution: {out:?}"
+        );
+
+        let mut latency = probe_flapping(&[(403, 2), (503, 1)]);
+        let mut stats = LatencyStats::default();
+        for v in [10, 12, 120] {
+            stats.push(v);
+        }
+        latency.latency = stats.summarize();
+        let mut out = Vec::new();
+        latency_instability_rules(&input(&[], &[], &[latency]), &mut out);
+        assert!(
+            out.is_empty(),
+            "non-2xx class flapping must be owned by the status rule, not claimed as a stable-class latency tail: {out:?}"
         );
     }
 
@@ -1478,6 +1706,26 @@ mod tests {
             .filter(|d| d.category == DiagnosticCategory::Intermittent && d.summary.contains("flapping"))
             .count();
         assert_eq!(n, 1, "one flapping destination must yield one verdict: {out:?}");
+    }
+
+    #[test]
+    fn latency_instability_defers_to_status_flapping_on_the_same_probe() {
+        // A flapping HTTP status often also has a long latency tail (the 503
+        // backend is slow); that probe belongs to `http_status_flapping_rules`
+        // and must not produce a second Intermittent row with false stable-
+        // status evidence.
+        let mut flap = probe_flapping(&[(200, 2), (503, 1)]);
+        let mut stats = LatencyStats::default();
+        for v in [10, 12, 120] {
+            stats.push(v);
+        }
+        flap.latency = stats.summarize();
+        let mut out = Vec::new();
+        latency_instability_rules(&input(&[], &[], &[flap]), &mut out);
+        assert!(
+            out.is_empty(),
+            "a status-flapping probe must not also be reported as latency instability: {out:?}"
+        );
     }
 
     #[test]

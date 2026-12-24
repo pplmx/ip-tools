@@ -43,14 +43,17 @@ probing with latency statistics**, and the **evidence-based diagnostic engine**.
 cargo install ip-tools
 ```
 
-MSRV: see `rust-version` in `Cargo.toml`.
+Rust edition: 2024. MSRV: 1.100.
 
 ## Testing
 
-The default test suite is fully deterministic (no external network): TCP,
-TLS, HTTP/1.1, HTTP/2 and HTTP/3 probes are exercised against an **in-process
-fixture** — a self-signed certificate with local hyper (HTTP/1.1 + HTTP/2)
-and quinn/h3 (HTTP/3) servers, enabled by the `test-server` feature:
+The default test suite requires no external network: TCP, TLS, HTTP/1.1,
+HTTP/2 and HTTP/3 probes are exercised against local listeners and an
+**in-process fixture** — a self-signed certificate plus local hyper (HTTP/1.1
+and HTTP/2) and quinn/h3 (HTTP/3) servers, enabled by the `test-server`
+feature. A few resolver-path tests also query the host's configured system
+resolver alongside local `--server` fixtures, so they assume the usual
+NXDOMAIN answer for reserved `.invalid`/`.example` names:
 
 ```shell
 cargo test                        # unit + CLI + localhost TCP/probe tests
@@ -60,6 +63,17 @@ cargo test --all-features         # adds the local HTTP/2 + HTTP/3 fixture tests
 Running the whole suite is what CI does (`cargo test --all-features`).
 
 ## Usage
+
+### Choosing a command
+
+- **Start with `diagnose`** when you want one evidence-based verdict across
+  DNS, TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3 and repeat probes. It is the
+  fleet/CI health-check entry point.
+- Use the layer commands (`dns`, `tcp`, `tls`, `http`, `http2`, `http3`) when
+  you need to inspect one protocol or one response in detail.
+- Use `probe --count N` (or `dns --count N`, `route --count N`) when the
+  question is stability or latency distribution over time.
+- Use `route` for hop-by-hop path evidence (Linux, raw ICMP).
 
 ### Human output and color
 
@@ -203,9 +217,10 @@ resolvers.
 
 ### Custom DNS resolvers
 
-Every subcommand that resolves a hostname — `dns`, `tcp`, `tls`, `http`,
-`http2`, `http3`, `probe` and `diagnose` — accepts repeatable `--server`
-arguments to query explicit DNS servers in addition to the system resolver:
+Every subcommand that resolves a hostname through the shared resolver path —
+`dns`, `tcp`, `tls`, `http`, `http2`, `http3`, `probe` and `diagnose` — accepts
+repeatable `--server` arguments to query explicit DNS servers in addition to
+the system resolver (`route` resolves through the system resolver only):
 
 ```shell
 ip-tools tcp host.example --server 1.1.1.1 --server 8.8.8.8
@@ -412,9 +427,14 @@ ip-tools http 10.0.0.5:8080 --plain   # cleartext HTTP (no TLS handshake)
 handshake — for internal services, captive portals, HTTP-only health checks or
 plaintext proxies where a TLS probe would fail with a handshake error instead
 of observing the real HTTP behaviour. It is mutually exclusive with
-`--insecure` and `--tls-version`, which only apply over TLS; the response is
+`--tls-version`; `--insecure` only applies to the target TLS handshake (none in
+plain mode) or to configured `--doh`/`--dot` endpoints, so combining `--plain`
+with `--insecure` requires one of those encrypted resolvers. The response is
 the same HTTP observation (status, headers, body, TTFB), just without the
 embedded TLS row.
+
+When no port is given, `--plain` probes default to port 80; an explicit
+`host:port` (including `:443`) is still honored.
 
 `--path` requests a specific resource instead of the default `/` (also on
 `http2`, `http3` and `probe --protocol http|http2|http3`), so path-dependent
@@ -586,11 +606,23 @@ address that drive the intermittent / status-flapping / latency-instability
 rules (default `3`, matching the sample those rules were validated against). A
 larger count gives a longer observation window for subtler instability.
 
+`--strict` fails on every non-`Healthy` diagnosis, including Low findings such
+as a host that simply does not advertise QUIC. For production gates that
+should only fail on serious problems, use `--fail-on low|medium|high`: the run
+exits non-zero only when at least one non-`Healthy` diagnosis reaches that
+severity. The two flags are mutually exclusive:
+
+```shell
+ip-tools diagnose example.com --fail-on medium
+```
+
 `--plain` runs the whole pipeline against a **cleartext HTTP/1.1** endpoint
 (the same probe `http --plain` uses): the TLS observation phase is skipped
 (so the endpoint is not falsely diagnosed as "TLS handshake fails where TCP
 connects") and the HTTP phase + stability repeat probe the endpoint over plain
 HTTP/1.1 — for internal services, captive portals and HTTP-only health checks.
+A target without an explicit port defaults to port 80 under `--plain` (443
+otherwise).
 
 `--ipv4`/`--ipv6` scope the whole diagnosis to one address family (the same
 family selection the probe commands have): the probed address pool — TCP, TLS,
@@ -603,8 +635,11 @@ IP-literal of the wrong family fails cleanly as "no address".
 
 `diagnose` accepts **multiple targets** — a fleet/health sweep. Hosts are
 probed concurrently (bounded by `--concurrency`, which also bounds the
-per-host address probes); a `--concurrency 1` keeps the sweep strictly
-per-host sequential. Output is always re-sorted to the given target order:
+per-host address and protocol probes). TCP, TLS and the HTTP/1.1, HTTP/2 and
+HTTP/3 single-shot phases fan out concurrently; the repeated stability phase
+runs after them so latency samples are not mixed with the single-shot probes.
+A `--concurrency 1` serializes individual probes. Output is always re-sorted
+to the given target order:
 
 ```shell
 ip-tools diagnose a.example b.example c.example
@@ -618,7 +653,8 @@ existing single-report object for one host and a JSON array for more than one;
 possible_causes` row per diagnosis (a single host still gets one row per
 verdict; evidence and possible causes are semicolon-joined so the reason
 behind each verdict stays in the spreadsheet); `--strict` exits non-zero if
-**any** host raised an anomaly.
+**any** host raised an anomaly, and `--fail-on` applies its severity threshold
+across the whole sweep.
 
 When an anomaly was found, the human report ends with a one-line colored
 verdict — `Anomalies: 2 (HIGH: 1, MEDIUM: 1)` — red when a High-severity
@@ -714,7 +750,9 @@ TCP is the default; `--protocol tls|http|http2|http3` repeats a TLS handshake
 or an HTTP/1.1, HTTP/2 or HTTP/3 request instead (with `--method` on the HTTP
 protocols and, for self-signed endpoints, `--insecure`). `--protocol http
 --plain` repeats a **cleartext** HTTP/1.1 request (no TLS handshake) — the
-repeat form of `http --plain`, for plaintext HTTP health/stability sweeps:
+repeat form of `http --plain`, for plaintext HTTP health/stability sweeps (a
+target without an explicit port defaults to port 80 under `--plain`; otherwise
+443):
 
 ```shell
 ip-tools probe example.com --count 100
@@ -804,6 +842,11 @@ lookup that failed while another resolver answered (the probe family prints a
 diagnosis for the same condition), any failed DNS lookup (`dns`), any
 non-`Healthy` diagnosis (`diagnose`) or any lost hop (`route`). Output is still
 rendered in full; only the exit code changes.
+
+`diagnose` also accepts `--fail-on low|medium|high` to gate on a minimum
+diagnosis severity instead of every non-`Healthy` verdict — useful when Low
+notices such as a host that does not serve QUIC should not fail CI. It
+conflicts with `--strict`.
 
 Two cases exit `1` **even without `--strict`**, because the run could not
 complete at all: a target that produced no address to probe — the hostname

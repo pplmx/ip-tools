@@ -65,9 +65,13 @@ pub async fn probe(destination: SocketAddr, timeout: Duration) -> TcpObservation
 
 /// Classify an OS I/O error into a [`FailureKind`].
 ///
-/// Standard `ErrorKind` covers refused/reset/timeout. Unreachable conditions
-/// have no stable `ErrorKind`, so they are recovered from the raw OS error
-/// code (Linux and macOS values).
+/// Standard `ErrorKind`s cover refused/reset/aborted/timeout/down/unreachable.
+/// The raw OS error fallback recovers the local-stack denial codes that std
+/// maps to a different variant (for example `AddrNotAvailable`,
+/// `PermissionDenied` or `Uncategorized`), using each platform's own constants
+/// rather than a single cross-platform number table: errno values differ
+/// between Linux and macOS (e.g. `ENETUNREACH` is 101 vs 51 and `ETIMEDOUT` is
+/// 110 vs 60), and Windows socket errors use WSA codes.
 ///
 /// The neighbouring local-stack denial codes — "no local source address for
 /// this family/scope" (EADDRNOTAVAIL), "address family not supported"
@@ -81,39 +85,75 @@ pub async fn probe(destination: SocketAddr, timeout: Duration) -> TcpObservation
 /// kinds) avoid raising a false HIGH total-loss verdict or a false `--strict`
 /// failure that would blame the destination.
 pub(crate) fn classify_io_error(e: &std::io::Error) -> FailureKind {
-    use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Other, Timeout};
+    use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Timeout};
     match e.kind() {
         std::io::ErrorKind::ConnectionRefused => ConnectionRefused,
-        std::io::ErrorKind::ConnectionReset => ConnectionReset,
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => ConnectionReset,
         std::io::ErrorKind::TimedOut => Timeout,
-        // Portable kinds (notably Windows, whose raw WSA codes are not the
-        // Unix errno values mapped below).
-        std::io::ErrorKind::NetworkUnreachable => NetworkUnreachable,
+        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::NetworkDown => NetworkUnreachable,
         std::io::ErrorKind::HostUnreachable => HostUnreachable,
-        _ => match e.raw_os_error() {
-            // ENETUNREACH: 101 = Linux, 64 = macOS. EADDRNOTAVAIL: 99 = Linux,
-            // 49 = macOS ("cannot assign requested address" — no usable local
-            // source address, e.g. a global-scope IPv6 connect from a host with
-            // only link-local/loopback). EAFNOSUPPORT: 97 = Linux, 47 = macOS
-            // (address family not supported on this host). All are local-stack
-            // conditions emitted before any packet is sent.
-            Some(101 | 64 | 99 | 49 | 97 | 47) => NetworkUnreachable,
-            // EHOSTUNREACH: 113 = Linux, 65 = macOS. EHOSTDOWN: 112 = Linux
-            // (kernel ARP/ND says the host is down; macOS's EHOSTDOWN (64)
-            // collides with its ENETUNREACH (64) above — both local, so the
-            // collision is harmless). EACCES / EPERM (13 / 1, both platforms):
-            // local egress policy denied the connect (SELinux/seccomp/container
-            // firewall) — the local stack refused before any packet was sent.
-            Some(113 | 65 | 112 | 13 | 1) => HostUnreachable,
-            // ETIMEDOUT
-            Some(110) => Timeout,
-            // ECONNRESET
-            Some(104) => ConnectionReset,
-            // ECONNREFUSED
-            Some(111) => ConnectionRefused,
-            _ => Other,
-        },
+        _ => classify_raw_os_error(e.raw_os_error()),
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const fn classify_raw_os_error(code: Option<i32>) -> FailureKind {
+    use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Other, Timeout};
+    let Some(code) = code else {
+        return Other;
+    };
+    if code == libc::ENETUNREACH || code == libc::ENETDOWN || code == libc::EADDRNOTAVAIL || code == libc::EAFNOSUPPORT
+    {
+        NetworkUnreachable
+    } else if code == libc::EHOSTUNREACH || code == libc::EHOSTDOWN || code == libc::EACCES || code == libc::EPERM {
+        HostUnreachable
+    } else if code == libc::ETIMEDOUT {
+        Timeout
+    } else if code == libc::ECONNRESET || code == libc::ECONNABORTED {
+        ConnectionReset
+    } else if code == libc::ECONNREFUSED {
+        ConnectionRefused
+    } else {
+        Other
+    }
+}
+
+#[cfg(windows)]
+const fn classify_raw_os_error(code: Option<i32>) -> FailureKind {
+    use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Other, Timeout};
+    // Winsock error codes (not present in libc's Windows bindings).
+    const WSAEACCES: i32 = 10_013;
+    const WSAEADDRNOTAVAIL: i32 = 10_049;
+    const WSAEAFNOSUPPORT: i32 = 10_047;
+    const WSAENETDOWN: i32 = 10_050;
+    const WSAENETUNREACH: i32 = 10_051;
+    const WSAECONNABORTED: i32 = 10_053;
+    const WSAECONNRESET: i32 = 10_054;
+    const WSAETIMEDOUT: i32 = 10_060;
+    const WSAECONNREFUSED: i32 = 10_061;
+    const WSAEHOSTDOWN: i32 = 10_064;
+    const WSAEHOSTUNREACH: i32 = 10_065;
+    let Some(code) = code else {
+        return Other;
+    };
+    if code == WSAENETUNREACH || code == WSAENETDOWN || code == WSAEADDRNOTAVAIL || code == WSAEAFNOSUPPORT {
+        NetworkUnreachable
+    } else if code == WSAEHOSTUNREACH || code == WSAEHOSTDOWN || code == WSAEACCES {
+        HostUnreachable
+    } else if code == WSAETIMEDOUT {
+        Timeout
+    } else if code == WSAECONNRESET || code == WSAECONNABORTED {
+        ConnectionReset
+    } else if code == WSAECONNREFUSED {
+        ConnectionRefused
+    } else {
+        Other
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn classify_raw_os_error(_code: Option<i32>) -> FailureKind {
+    FailureKind::Other
 }
 
 #[cfg(test)]
@@ -151,22 +191,38 @@ mod tests {
     }
 
     #[test]
-    fn classifies_unreachable_by_os_code() {
-        assert_eq!(classify_io_error(&err(101)), FailureKind::NetworkUnreachable);
-        // macOS variant of ENETUNREACH (the 134 arm previously masked its gap).
-        assert_eq!(classify_io_error(&err(64)), FailureKind::NetworkUnreachable);
-        assert_eq!(classify_io_error(&err(113)), FailureKind::HostUnreachable);
-        assert_eq!(classify_io_error(&err(65)), FailureKind::HostUnreachable);
-        assert_eq!(classify_io_error(&err(110)), FailureKind::Timeout);
-        assert_eq!(classify_io_error(&err(104)), FailureKind::ConnectionReset);
-        assert_eq!(classify_io_error(&err(111)), FailureKind::ConnectionRefused);
+    fn classifies_aborted_and_network_down_by_portable_kind() {
+        let aborted = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "aborted");
+        let down = std::io::Error::new(std::io::ErrorKind::NetworkDown, "down");
+        assert_eq!(classify_io_error(&aborted), FailureKind::ConnectionReset);
+        assert_eq!(classify_io_error(&down), FailureKind::NetworkUnreachable);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn unknown_os_error_is_other() {
-        assert_eq!(classify_io_error(&err(9999)), FailureKind::Other);
+    fn classifies_unreachable_by_os_code() {
+        // Platform constants, not hard-coded numbers: Linux and macOS disagree
+        // on ENETUNREACH (101 vs 51) and ETIMEDOUT (110 vs 60), and macOS's
+        // 64 is EHOSTDOWN, not ENETUNREACH.
+        assert_eq!(
+            classify_io_error(&err(libc::ENETUNREACH)),
+            FailureKind::NetworkUnreachable
+        );
+        assert_eq!(classify_io_error(&err(libc::ENETDOWN)), FailureKind::NetworkUnreachable);
+        assert_eq!(
+            classify_io_error(&err(libc::EHOSTUNREACH)),
+            FailureKind::HostUnreachable
+        );
+        assert_eq!(classify_io_error(&err(libc::EHOSTDOWN)), FailureKind::HostUnreachable);
+        assert_eq!(classify_io_error(&err(libc::ETIMEDOUT)), FailureKind::Timeout);
+        assert_eq!(classify_io_error(&err(libc::ECONNRESET)), FailureKind::ConnectionReset);
+        assert_eq!(
+            classify_io_error(&err(libc::ECONNREFUSED)),
+            FailureKind::ConnectionRefused
+        );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn classifies_local_stack_denials_as_local_unreachability() {
         // EADDRNOTAVAIL (no local source address for this family/scope),
@@ -175,12 +231,34 @@ mod tests {
         // packet is sent — they must classify as local-unreachable (not
         // `Other`), or the diagnostic engine would read them as destination
         // path failures and raise a false HIGH total-loss verdict.
-        assert_eq!(classify_io_error(&err(99)), FailureKind::NetworkUnreachable); // EADDRNOTAVAIL
-        assert_eq!(classify_io_error(&err(49)), FailureKind::NetworkUnreachable); // EADDRNOTAVAIL (macOS)
-        assert_eq!(classify_io_error(&err(97)), FailureKind::NetworkUnreachable); // EAFNOSUPPORT
-        assert_eq!(classify_io_error(&err(47)), FailureKind::NetworkUnreachable); // EAFNOSUPPORT (macOS)
-        assert_eq!(classify_io_error(&err(112)), FailureKind::HostUnreachable); // EHOSTDOWN
-        assert_eq!(classify_io_error(&err(13)), FailureKind::HostUnreachable); // EACCES (egress policy)
-        assert_eq!(classify_io_error(&err(1)), FailureKind::HostUnreachable); // EPERM (egress policy)
+        assert_eq!(
+            classify_io_error(&err(libc::EADDRNOTAVAIL)),
+            FailureKind::NetworkUnreachable
+        );
+        assert_eq!(
+            classify_io_error(&err(libc::EAFNOSUPPORT)),
+            FailureKind::NetworkUnreachable
+        );
+        assert_eq!(classify_io_error(&err(libc::EHOSTDOWN)), FailureKind::HostUnreachable);
+        assert_eq!(classify_io_error(&err(libc::EACCES)), FailureKind::HostUnreachable);
+        assert_eq!(classify_io_error(&err(libc::EPERM)), FailureKind::HostUnreachable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn classifies_windows_wsa_codes_as_local_unreachability() {
+        assert_eq!(classify_io_error(&err(10_051)), FailureKind::NetworkUnreachable); // WSAENETUNREACH
+        assert_eq!(classify_io_error(&err(10_049)), FailureKind::NetworkUnreachable); // WSAEADDRNOTAVAIL
+        assert_eq!(classify_io_error(&err(10_047)), FailureKind::NetworkUnreachable); // WSAEAFNOSUPPORT
+        assert_eq!(classify_io_error(&err(10_065)), FailureKind::HostUnreachable); // WSAEHOSTUNREACH
+        assert_eq!(classify_io_error(&err(10_064)), FailureKind::HostUnreachable); // WSAEHOSTDOWN
+        assert_eq!(classify_io_error(&err(10_013)), FailureKind::HostUnreachable);
+        // WSAEACCES
+    }
+
+    #[test]
+    fn unknown_os_error_is_other() {
+        // 9999 is outside the Unix errno, WSA, and NTSTATUS error namespaces.
+        assert_eq!(classify_io_error(&err(9999)), FailureKind::Other);
     }
 }

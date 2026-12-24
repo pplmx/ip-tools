@@ -3,7 +3,7 @@
 all-features = true
 
 [advisories]
-yanked = "warn"
+yanked = "deny"
 ignore = []
 
 [licenses]

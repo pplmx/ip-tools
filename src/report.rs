@@ -36,7 +36,7 @@ fn presented_name_differs(presented: &str, destination: std::net::SocketAddr) ->
 #[must_use]
 pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) -> String {
     let mut out = String::new();
-    out.push_str(&format!("DNS {host}\n"));
+    out.push_str(&format!("DNS {}\n", escape_control_chars(host)));
 
     // Group by resolver, then list each record type's observations. Order is
     // stable: system first, then custom resolvers. Every observation is
@@ -53,7 +53,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
         }
     }
     for resolver in seen_resolvers {
-        out.push_str(&format!("  {}\n", resolver_label(&resolver)));
+        out.push_str(&format!("  {}\n", escape_control_chars(&resolver_label(&resolver))));
         for rt in ALL_DNS_RECORD_TYPES {
             let matched: Vec<&DnsObservation> = observations
                 .iter()
@@ -68,12 +68,13 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
                 // target is labelled, so which address's answer it is stays
                 // visible instead of collapsing into ambiguity.
                 // An IPv6-literal section header keeps its brackets (`[::1]`)
-                // while a reverse observation is labelled with the bare IP
-                // (`::1`) — the same address, so the comparison strips
-                // brackets to avoid a spurious `PTR : ::1 :: …` double-name.
-                let same_address = trim_brackets(&obs.hostname) == trim_brackets(host);
+                // while a reverse observation is labelled with the bare,
+                // canonical IP (`2001:db8::1` for a `[2001:0db8::1]` target) —
+                // the same address, so compare parsed IPs to avoid a spurious
+                // `PTR : ::1 :: …` double-name for any spelling.
+                let same_address = same_address_name(&obs.hostname, host);
                 let label = if !same_address && !obs.hostname.is_empty() {
-                    format!("{} :: ", obs.hostname)
+                    format!("{} :: ", escape_control_chars(&obs.hostname))
                 } else {
                     String::new()
                 };
@@ -91,6 +92,20 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
 /// name is returned unchanged.
 fn trim_brackets(s: &str) -> &str {
     s.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Whether two labels denote the same address or name; IP literals compare by
+/// parsed value so zero-padded/case variants and brackets are equivalent.
+fn same_address_name(left: &str, right: &str) -> bool {
+    let left = trim_brackets(left);
+    let right = trim_brackets(right);
+    if left == right || left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    match (left.parse::<std::net::IpAddr>(), right.parse::<std::net::IpAddr>()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
@@ -118,7 +133,15 @@ fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
                 format!("{}{} ({} ms)", addrs.join(", "), ttl, ms)
             }
         }
-        (None, None) => "no records".to_string(),
+        (None, None) => {
+            if obs.records.is_empty() {
+                "no records".to_string()
+            } else {
+                let addrs: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
+                let ttl = obs.ttl.map_or_else(String::new, |t| format!(", ttl {t}s"));
+                format!("{}{ttl}", addrs.join(", "))
+            }
+        }
     }
 }
 
@@ -205,7 +228,7 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
         // `tls 1.2.3.4 --sni example.com` still connects to 1.2.3.4 but
         // handshakes as example.com).
         if presented_name_differs(&obs.sni, obs.destination) {
-            out.push_str(&format!("    SNI: {}\n", obs.sni));
+            out.push_str(&format!("    SNI: {}\n", escape_control_chars(&obs.sni)));
         }
         if !obs.success {
             let err = obs.failure.as_ref().map_or_else(
@@ -215,12 +238,15 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
             out.push_str(&format!("    {}\n", style.fail(err)));
             continue;
         }
-        out.push_str(&format!("    TLS: {}\n", obs.version.as_deref().unwrap_or("unknown")));
+        out.push_str(&format!(
+            "    TLS: {}\n",
+            escape_control_chars(obs.version.as_deref().unwrap_or("unknown"))
+        ));
         if let Some(cipher) = &obs.cipher {
-            out.push_str(&format!("    cipher: {cipher}\n"));
+            out.push_str(&format!("    cipher: {}\n", escape_control_chars(cipher)));
         }
         if let Some(alpn) = &obs.alpn {
-            out.push_str(&format!("    ALPN: {alpn}\n"));
+            out.push_str(&format!("    ALPN: {}\n", escape_control_chars(alpn)));
         }
         if let Some(cert) = &obs.certificate {
             out.push_str(&format!("    cert : {}\n", render_cert(*style, cert)));
@@ -229,7 +255,7 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
             } else {
                 style.fail("no")
             };
-            out.push_str(&format!("    covers {}: {covers}\n", obs.sni));
+            out.push_str(&format!("    covers {}: {covers}\n", escape_control_chars(&obs.sni)));
         }
         out.push_str(&format!("    latency: {}\n", ms_or_dash(obs.latency_ms)));
     }
@@ -265,7 +291,11 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
         // A `*.` SAN covers exactly one left-most label below the suffix.
         san_lower.strip_prefix("*.").map_or_else(
             || san_lower == sni_lower,
-            |wildcard| sni_lower.split_once('.').is_some_and(|(_, rest)| rest == wildcard),
+            |wildcard| {
+                sni_lower
+                    .split_once('.')
+                    .is_some_and(|(label, rest)| !label.is_empty() && rest == wildcard)
+            },
         )
     })
 }
@@ -280,7 +310,11 @@ fn render_cert(style: Style, cert: &CertificateSummary) -> String {
     let subject = escape_control_chars(&cert.subject);
     let issuer = escape_control_chars(&cert.issuer);
     let valid = match (&cert.not_after_utc, &cert.not_before_utc) {
-        (Some(a), Some(b)) => format!("valid {}..{}", b.trim_end_matches('Z'), a.trim_end_matches('Z')),
+        (Some(a), Some(b)) => {
+            let a = escape_control_chars(a);
+            let b = escape_control_chars(b);
+            format!("valid {}..{}", b.trim_end_matches('Z'), a.trim_end_matches('Z'))
+        }
         _ => String::new(),
     };
     let valid = if valid.is_empty() {
@@ -329,22 +363,51 @@ pub(crate) const RENDER_CERT_EXPIRY_WINDOW_DAYS: i64 = 30;
 /// `YYYY-MM-DDTHH:MM:SSZ` shape the tool's own cert summaries are always in
 /// ([`crate::tls`] `format_utc`); anything unparseable is never "in the past"
 /// (the day-level helper already guards the date shape).
+fn rfc3339_fields(rfc3339: &str) -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let bytes = rfc3339.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| -> Option<i64> {
+        let part = rfc3339.get(range)?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let year = field(0..4)?;
+    let month = field(5..7)?;
+    let day = field(8..10)?;
+    let hour = field(11..13)?;
+    let minute = field(14..16)?;
+    let second = field(17..19)?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
 pub(crate) fn rfc3339_is_in_past(rfc3339: &str) -> bool {
-    let Some(timestamp) = rfc3339.strip_suffix('Z') else {
-        return false;
-    };
-    let Some((date, time)) = timestamp.split_once('T') else {
-        return false;
-    };
-    let fields: Vec<i64> = date
-        .split('-')
-        .chain(time.split(':'))
-        // An unparseable field (e.g. a fractional second) silently drops it,
-        // leaving fewer than six fields and making the match below reject the
-        // timestamp — conservative: never claim past on ambiguous input.
-        .filter_map(|p| p.parse::<i64>().ok())
-        .collect();
-    let Ok([y, mo, d, h, mi, s]) = <[i64; 6]>::try_from(fields) else {
+    let Some((y, mo, d, h, mi, s)) = rfc3339_fields(rfc3339) else {
         return false;
     };
     let now_secs = i64::try_from(
@@ -360,9 +423,7 @@ pub(crate) fn rfc3339_is_in_past(rfc3339: &str) -> bool {
 /// (`YYYY-MM-DDTHH:MM:SSZ`); negative when that date is already past.
 /// `None` when the string is not recognizably that shape.
 pub(crate) fn days_until_from_rfc3339(rfc3339: &str) -> Option<i64> {
-    let date = rfc3339.get(0..10)?;
-    let (y, mo, d) = (date.get(0..4)?, date.get(5..7)?, date.get(8..10)?);
-    let (year, month, day): (i64, i64, i64) = (y.parse().ok()?, mo.parse().ok()?, d.parse().ok()?);
+    let (year, month, day, _, _, _) = rfc3339_fields(rfc3339)?;
     let now_days = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -500,6 +561,7 @@ pub fn render_http_plain(style: &Style, observations: &[HttpObservation]) -> Str
 
 /// Shared body for the HTTPS/HTTP human renderers; `plain` selects the header
 /// label only — the rows are identical.
+#[allow(clippy::too_many_lines)] // one sequential evidence block per observation
 fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation]) -> String {
     let mut out = String::from(if plain { "HTTP\n" } else { "HTTPS\n" });
     for obs in observations {
@@ -507,11 +569,11 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
         // Show the hostname presented as SNI/Host when it is not the literal
         // destination address (see `--sni`).
         if presented_name_differs(&obs.host, obs.destination) {
-            out.push_str(&format!("    host: {}\n", obs.host));
+            out.push_str(&format!("    host: {}\n", escape_control_chars(&obs.host)));
         }
         // Show the requested path when it is not the default `/` (`--path`).
         if obs.path != "/" {
-            out.push_str(&format!("    path: {}\n", obs.path));
+            out.push_str(&format!("    path: {}\n", escape_control_chars(&obs.path)));
         }
         if let Some(failure) = &obs.failure {
             // Name the protocol so the HTTP/1.1, HTTP/2 and HTTP/3 rows of a
@@ -521,28 +583,34 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                 "    {}\n",
                 style.fail(format!(
                     "{} {} ({})",
-                    obs.protocol.as_deref().unwrap_or("HTTP/1.1"),
+                    escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
                     failure.kind,
                     escape_control_chars(&failure.message)
                 ))
             ));
-            continue;
         }
-        out.push_str(&format!(
-            "    {} {}\n",
-            obs.protocol.as_deref().unwrap_or("HTTP/1.1"),
-            obs.status
-                .map_or_else(|| "no status".to_string(), |s| render_status(style, s))
-        ));
+        // Failed observations deliberately retain the evidence collected
+        // before the failure (response status, headers, completed TLS/cert,
+        // body snippet, TTFB); render it just like a success row instead of
+        // discarding it. Skip the status line only when there is neither a
+        // status nor a success observation to show.
+        if obs.failure.is_none() || obs.status.is_some() {
+            out.push_str(&format!(
+                "    {} {}\n",
+                escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
+                obs.status
+                    .map_or_else(|| "no status".to_string(), |s| render_status(style, s))
+            ));
+        }
         if let Some(location) = &obs.location {
-            out.push_str(&format!("    redirect: {location}\n"));
+            out.push_str(&format!("    redirect: {}\n", escape_control_chars(location)));
         }
         if let Some(tls) = &obs.tls {
             if let Some(version) = &tls.version {
-                out.push_str(&format!("    TLS: {version}\n"));
+                out.push_str(&format!("    TLS: {}\n", escape_control_chars(version)));
             }
             if let Some(alpn) = &tls.alpn {
-                out.push_str(&format!("    ALPN: {alpn}\n"));
+                out.push_str(&format!("    ALPN: {}\n", escape_control_chars(alpn)));
             }
             // Parity with the `tls` command: surface the serving certificate
             // and the SAN-coverage verdict for the presented SNI. This is
@@ -556,7 +624,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                 } else {
                     style.fail("no")
                 };
-                out.push_str(&format!("    covers {}: {covers}\n", tls.sni));
+                out.push_str(&format!("    covers {}: {covers}\n", escape_control_chars(&tls.sni)));
             }
         }
         // Show the diagnostic-relevant response headers (server identity,
@@ -582,7 +650,11 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                     | "alt-svc"
                     | "set-cookie"
             ) {
-                out.push_str(&format!("    {name}: {value}\n"));
+                out.push_str(&format!(
+                    "    {}: {}\n",
+                    escape_control_chars(name),
+                    escape_control_chars(value)
+                ));
             }
         }
         if let Some(bytes) = obs.body_bytes {
@@ -596,16 +668,24 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                 out.push_str(&format!("    body: {bytes} bytes\n"));
             }
         } else if obs.status.is_some() {
-            // Headers were received but the body never completed within the
-            // probe bound: the response is visibly truncated/stalled.
-            out.push_str(&format!("    {}\n", style.warn("body: incomplete (timed out)")));
+            // Headers were received but the body never completed. A stalled
+            // body is timed out; a failed observation with a status is a
+            // mid-body transport/protocol failure, so don't mislabel it.
+            let label = if obs.failure.is_some() {
+                "body: incomplete"
+            } else {
+                "body: incomplete (timed out)"
+            };
+            out.push_str(&format!("    {}\n", style.warn(label)));
         }
         if let Some(snippet) = &obs.body_snippet {
             out.push_str("    body content: ");
             out.push_str(&sanitize_snippet(snippet));
             out.push('\n');
         }
-        out.push_str(&format!("    latency: {}\n", ms_or_dash(obs.latency_ms)));
+        if obs.failure.is_none() || obs.latency_ms.is_some() {
+            out.push_str(&format!("    latency: {}\n", ms_or_dash(obs.latency_ms)));
+        }
         if let Some(ttfb) = obs.ttfb_ms {
             out.push_str(&format!("    ttfb:    {ttfb} ms\n"));
         }
@@ -617,12 +697,12 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
 #[must_use]
 pub fn render_dns_repeat(style: &Style, host: &str, results: &[DnsRepeatResult]) -> String {
     let mut out = String::from("Repeated DNS ");
-    out.push_str(host);
+    out.push_str(&escape_control_chars(host));
     out.push('\n');
     for r in results {
         // Identify the resolver and record type on the row, like `render_dns`
         // groups by resolver then lists each record type's addresses.
-        let label = r.resolver.label();
+        let label = escape_control_chars(&r.resolver.label());
         out.push_str(&format!("  {label} {}\n", rt_label(r.record_type)));
         out.push_str(&format!("    attempts: {}\n", r.attempts));
         out.push_str(&format!(
@@ -1092,6 +1172,25 @@ mod tests {
     }
 
     #[test]
+    fn render_dns_treats_zero_padded_ipv6_header_and_canonical_observation_as_same() {
+        let ptr = DnsObservation {
+            hostname: "2001:db8::1".into(),
+            resolver: ResolverKind::System,
+            record_type: DnsRecordType::Ptr,
+            records: vec![DnsRecord::Ptr("host.example".into())],
+            ttl: Some(60),
+            latency_ms: Some(2),
+            error: None,
+        };
+        let out = render_dns(&Style::plain(), "[2001:0db8::1]", &[ptr]);
+        assert!(
+            !out.contains("2001:db8::1 :: "),
+            "canonical reverse address must not be repeated as a label: {out}"
+        );
+        assert!(out.contains("PTR : host.example"), "{out}");
+    }
+
+    #[test]
     fn render_dns_does_not_double_name_a_bracketed_ipv6_literal() {
         // `diagnose --reverse [::1]` keeps the brackets in the section header
         // (`DNS [::1]`) while the reverse observation is relabelled with the
@@ -1433,6 +1532,48 @@ mod tests {
         assert!(
             render_http(&Style::plain(), std::slice::from_ref(&failed_tls)).starts_with("HTTPS\n"),
             "a TLS run with a failed handshake must keep the HTTPS label"
+        );
+    }
+
+    #[test]
+    fn render_http_keeps_retained_evidence_on_failed_observation() {
+        let failed = HttpObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            host: "example.com".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            tls: Some(tls(true)),
+            protocol: Some("HTTP/1.1".into()),
+            status: Some(200),
+            location: Some("https://example.com/next".into()),
+            headers: vec![("server".into(), "fixture".into())],
+            body_bytes: None,
+            body_capped: false,
+            body_snippet: Some("abc…".into()),
+            ttfb_ms: Some(12),
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind: FailureKind::Http,
+                message: "body reset".into(),
+            }),
+        };
+        let out = render_http(&Style::plain(), &[failed]);
+        assert!(out.contains("HTTP/1.1 http (body reset)"), "{out}");
+        assert!(out.contains("HTTP/1.1 200"), "retained status missing: {out}");
+        assert!(out.contains("redirect: https://example.com/next"), "{out}");
+        assert!(out.contains("TLS: TLSv1.3"), "retained TLS missing: {out}");
+        assert!(out.contains("cert : CN=example.com"), "retained cert missing: {out}");
+        assert!(
+            out.contains("covers example.com: yes"),
+            "retained coverage missing: {out}"
+        );
+        assert!(out.contains("server: fixture"), "retained headers missing: {out}");
+        assert!(out.contains("body: incomplete"), "incomplete body missing: {out}");
+        assert!(out.contains("body content: abc…"), "retained snippet missing: {out}");
+        assert!(out.contains("ttfb:    12 ms"), "retained TTFB missing: {out}");
+        assert!(
+            !out.contains("latency:"),
+            "absent success latency should not print a dash on a failed row: {out}"
         );
     }
 
@@ -1871,6 +2012,9 @@ mod tests {
         assert!(!rfc3339_is_in_past("2999-01-01T00:00:00Z"));
         // Unparseable input is never "in the past".
         assert!(!rfc3339_is_in_past("garbage"));
+        assert!(!rfc3339_is_in_past("2026-99-99T99:99:99Z"));
+        assert!(!rfc3339_is_in_past("2026-01-01T00:00:00"));
+        assert_eq!(days_until_from_rfc3339("2026-01-01garbage"), None);
     }
 
     #[test]
@@ -1940,6 +2084,7 @@ mod tests {
         // Wildcard does not cover multiple labels, nor the bare apex.
         assert!(!cert_covers_hostname("a.b.example.com", &sans(&["*.example.com"])));
         assert!(!cert_covers_hostname("example.com", &sans(&["*.example.com"])));
+        assert!(!cert_covers_hostname(".example.com", &sans(&["*.example.com"])));
         // IP-literal SNI matches an IP SAN exactly.
         assert!(cert_covers_hostname("127.0.0.1", &sans(&["127.0.0.1"])));
         assert!(!cert_covers_hostname("192.0.2.1", &sans(&["127.0.0.1"])));

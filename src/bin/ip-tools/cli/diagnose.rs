@@ -2,13 +2,13 @@
 
 use super::{parallel_map, parallel_map_with_limit, print_stdout};
 use clap::ArgMatches;
-use ip_tools::diagnostics::{diagnose, DiagnosticInput};
+use ip_tools::diagnostics::{DiagnosticInput, diagnose};
 use ip_tools::dns::DnsClient;
 use ip_tools::http as ip_http;
 use ip_tools::http2 as ip_http2;
 use ip_tools::http3 as ip_http3;
 use ip_tools::model::{
-    Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType, HttpObservation, ProbeResult,
+    Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType, HttpObservation, ProbeResult, Severity,
     TcpObservation, TlsObservation,
 };
 use ip_tools::probe as ip_probe;
@@ -58,9 +58,10 @@ impl FamilyScope {
 /// Full diagnostic run: collect observations across layers for one or more
 /// targets, then run the deterministic engine (which performs no network I/O).
 ///
-/// `diagnose` accepts many targets — a fleet/health sweep — running the full
-/// pipeline per host sequentially. Single-target JSON stays the existing
-/// object; >1 target emits a JSON array; `--strict` aggregates across hosts.
+/// `diagnose` accepts many targets — a fleet/health sweep — running hosts
+/// concurrently (bounded by `--concurrency`) and preserving input order in
+/// rendered output. Single-target JSON stays the existing object; >1 target
+/// emits a JSON array; `--strict` / `--fail-on` aggregate across hosts.
 #[allow(clippy::too_many_lines)] // orchestration: parse, loop hosts, render
 pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // `target -` / `--header -` / `--body -` all read the same stdin; reject
@@ -94,7 +95,12 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let family = FamilyScope::from_flags(sub_m.get_flag("ipv4"), sub_m.get_flag("ipv6"));
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
 
-    let targets = match super::parse_targets(sub_m) {
+    let default_port = if plain {
+        super::DEFAULT_PLAIN_HTTP_PORT
+    } else {
+        super::DEFAULT_PORT
+    };
+    let targets = match super::parse_targets_with_port(sub_m, default_port) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -126,6 +132,10 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !plain && let Err(e) = super::validate_h2_h3_headers(&headers) {
+        eprintln!("Error: {e}");
+        return ExitCode::FAILURE;
+    }
     let body = match super::parse_body(sub_m) {
         Ok(b) => b,
         Err(e) => {
@@ -142,12 +152,16 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     };
     let doh_endpoints: Vec<String> = sub_m
         .get_many::<String>("doh")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
+    if plain && insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
+        eprintln!(
+            "Error: --plain cannot be combined with --insecure unless --doh or --dot is configured (--insecure then only skips the encrypted resolver's certificate check)"
+        );
+        return ExitCode::from(2);
+    }
 
     // Sweep the fleet: probe targets concurrently (bounded by `--concurrency`,
     // 1 keeps the original per-host sequential behavior). `parallel_map`
@@ -166,6 +180,11 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // never holds an inner permit across its own inner phases, so there is no
     // nested-permit deadlock.
     let probe_limit = super::shared_semaphore(concurrency);
+    // Build the resolver pools once for the whole sweep (same rationale as
+    // the probe commands): system config and custom resolvers are shared by
+    // every target instead of being rebuilt per host.
+    let has_custom_resolvers = !custom_servers.is_empty();
+    let dns_client = std::sync::Arc::new(DnsClient::new(&custom_servers, timeout, 1));
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
     let mut indexed: Vec<(usize, Option<DiagnoseReport>)> =
         parallel_map(targets_with_index, concurrency, move |(idx, target)| {
@@ -174,13 +193,27 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
             let path = path.clone();
             let headers = headers.clone();
             let body = body.clone();
-            let custom_servers = custom_servers.clone();
+            let dns_client = dns_client.clone();
             let doh_endpoints = doh_endpoints.clone();
             let dot_eps = dot_eps.clone();
             let reverse = reverse;
             let progress = progress_for_tasks.clone();
             let probe_limit = probe_limit.clone();
             async move {
+                let literal = target
+                    .host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok();
+                if !reverse
+                    && literal
+                    && (has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty())
+                {
+                    eprintln!(
+                        "Note: --server/--doh/--dot are ignored for an IP-literal forward diagnosis unless --reverse is given (the address is probed directly, nothing is resolved)"
+                    );
+                }
                 let report = diagnose_one(
                     &target,
                     &presented,
@@ -188,7 +221,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
                     &path,
                     &headers,
                     body.as_deref(),
-                    &custom_servers,
+                    &dns_client,
                     &doh_endpoints,
                     &dot_eps,
                     timeout,
@@ -217,8 +250,26 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         }
     }
 
+    let strict = sub_m.get_flag("strict");
+    let fail_on = match sub_m.get_one::<String>("fail-on").map(String::as_str) {
+        Some("low") => Some((Severity::Low, "low")),
+        Some("medium") => Some((Severity::Medium, "medium")),
+        Some("high") => Some((Severity::High, "high")),
+        Some(other) => {
+            eprintln!("Error: invalid --fail-on severity {other:?} (expected low, medium or high)");
+            return ExitCode::from(2);
+        }
+        None => None,
+    };
     // `--strict`: any non-Healthy diagnosis across any host exits non-zero.
-    let anomalies = if sub_m.get_flag("strict") {
+    // `--fail-on`: only diagnoses at or above the requested severity fail.
+    let anomalies = if let Some((threshold, _)) = fail_on {
+        reports
+            .iter()
+            .flat_map(|r| &r.diagnoses)
+            .filter(|d| d.category != DiagnosticCategory::Healthy && d.severity >= threshold)
+            .count()
+    } else if strict {
         reports
             .iter()
             .flat_map(|r| &r.diagnoses)
@@ -250,11 +301,23 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
 
     if unresolved > 0 {
-        eprintln!("Error: {unresolved} host(s) produced no address to probe (unresolvable, or emptied by the --ipv4/--ipv6 scope)");
+        eprintln!(
+            "Error: {unresolved} host(s) produced no address to probe (unresolvable, or emptied by the --ipv4/--ipv6 scope)"
+        );
         return ExitCode::FAILURE;
     }
     if anomalies > 0 {
-        eprintln!("Error: {anomalies} anomaly diagnosis(es) raised (--strict)");
+        if let Some((threshold, label)) = fail_on {
+            let threshold = match threshold {
+                Severity::Low => "LOW",
+                Severity::Medium => "MEDIUM",
+                Severity::High => "HIGH",
+                Severity::Info => "INFO",
+            };
+            eprintln!("Error: {anomalies} diagnosis(es) at severity >= {threshold} raised (--fail-on {label})");
+        } else {
+            eprintln!("Error: {anomalies} anomaly diagnosis(es) raised (--strict)");
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -273,7 +336,7 @@ async fn diagnose_one(
     path: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
-    custom_servers: &[SocketAddr],
+    dns_client: &std::sync::Arc<DnsClient>,
     doh_endpoints: &[String],
     dot_eps: &[String],
     timeout: Duration,
@@ -291,36 +354,28 @@ async fn diagnose_one(
     // included so the engine can see resolver disagreement. An IP-literal
     // target short-circuits resolution (used directly), which is what makes
     // `--sni` well-defined.
-    let dns_client = DnsClient::new(custom_servers, timeout, 1);
     let mut dns_obs = Vec::new();
     let mut addresses: Vec<IpAddr> = Vec::new();
     let literal = target.host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = literal.parse::<IpAddr>() {
         addresses.push(ip);
     } else {
-        for rt in [DnsRecordType::A, DnsRecordType::Aaaa] {
-            let obs = dns_client.resolve(&target.host, rt).await;
-            for o in &obs {
-                if o.error.is_none() {
-                    addresses.extend(o.records.iter().filter_map(DnsRecord::address));
-                }
-            }
-            dns_obs.extend(obs);
-            for endpoint in doh_endpoints {
-                let o = ip_tools::dns::doh_query(endpoint, &target.host, rt, timeout, insecure).await;
-                if o.error.is_none() {
-                    addresses.extend(o.records.iter().filter_map(DnsRecord::address));
-                }
-                dns_obs.push(o);
-            }
-            for endpoint in dot_eps {
-                let o = ip_tools::dns::dot_query(endpoint, &target.host, rt, timeout, insecure).await;
-                if o.error.is_none() {
-                    addresses.extend(o.records.iter().filter_map(DnsRecord::address));
-                }
-                dns_obs.push(o);
+        let observations = super::resolve_dns_sources(
+            dns_client,
+            &target.host,
+            &[DnsRecordType::A, DnsRecordType::Aaaa],
+            doh_endpoints,
+            dot_eps,
+            timeout,
+            insecure,
+        )
+        .await;
+        for o in &observations {
+            if o.error.is_none() {
+                addresses.extend(o.records.iter().filter_map(DnsRecord::address));
             }
         }
+        dns_obs.extend(observations);
         let mut seen = std::collections::HashSet::new();
         addresses.retain(|a| seen.insert(*a));
     }
@@ -378,15 +433,16 @@ async fn diagnose_one(
             .map_or_else(|_| addresses.clone(), |ip| vec![ip]);
         for ip in reverse_addresses {
             let query_name = super::dns::reverse_zone(ip);
-            let mut rev_obs = dns_client.resolve(&query_name, DnsRecordType::Ptr).await;
-            for endpoint in doh_endpoints {
-                rev_obs
-                    .push(ip_tools::dns::doh_query(endpoint, &query_name, DnsRecordType::Ptr, timeout, insecure).await);
-            }
-            for endpoint in dot_eps {
-                rev_obs
-                    .push(ip_tools::dns::dot_query(endpoint, &query_name, DnsRecordType::Ptr, timeout, insecure).await);
-            }
+            let mut rev_obs = super::resolve_dns_sources(
+                dns_client,
+                &query_name,
+                &[DnsRecordType::Ptr],
+                doh_endpoints,
+                dot_eps,
+                timeout,
+                insecure,
+            )
+            .await;
             for o in &mut rev_obs {
                 o.hostname.clone_from(&ip.to_string());
             }
@@ -398,37 +454,33 @@ async fn diagnose_one(
         .map(|ip| SocketAddr::new(ip, target.port))
         .collect();
 
-    let mut tcp_obs: Vec<TcpObservation> =
-        parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| async move {
-            ip_tcp::probe(d, timeout).await
-        })
-        .await;
-    tcp_obs.sort_by_key(|o| o.destination);
-
-    let sni = presented.to_string();
+    let tcp_fut = parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| async move {
+        ip_tcp::probe(d, timeout).await
+    });
     // `--plain`: the endpoint is cleartext HTTP, so there is no TLS handshake
     // to observe — running it would only raise a false "handshake fails where
     // TCP connects" verdict. The TLS evidence stack is left empty and the HTTP
     // phase + stability repeat probe the endpoint over cleartext HTTP/1.1.
-    let mut tls_obs: Vec<TlsObservation> = if plain {
-        Vec::new()
-    } else {
-        parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
-            let sni = sni.clone();
-            let tls_protocol = tls_protocol;
-            async move {
-                if insecure {
-                    ip_tls::probe_insecure_with_version(d, &sni, timeout, tls_protocol).await
-                } else {
-                    ip_tls::probe_with_version(d, &sni, timeout, tls_protocol).await
+    let tls_fut = async {
+        if plain {
+            Vec::new()
+        } else {
+            let sni = presented.to_string();
+            parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
+                let sni = sni.clone();
+                let tls_protocol = tls_protocol;
+                async move {
+                    if insecure {
+                        ip_tls::probe_insecure_with_version(d, &sni, timeout, tls_protocol).await
+                    } else {
+                        ip_tls::probe_with_version(d, &sni, timeout, tls_protocol).await
+                    }
                 }
-            }
-        })
-        .await
+            })
+            .await
+        }
     };
-    tls_obs.sort_by_key(|o| o.destination);
-
-    let http_obs = collect_http_probes(
+    let http_fut = collect_http_probes(
         destinations.clone(),
         presented,
         method,
@@ -441,8 +493,15 @@ async fn diagnose_one(
         plain,
         tls_protocol,
         max_body_bytes,
-    )
-    .await;
+    );
+    // TCP, TLS and HTTP probes are independent single-shot observations; run
+    // them concurrently under the shared `--concurrency` semaphore instead of
+    // paying every protocol's timeout sequentially. The stability repeat phase
+    // stays after this join so repeated latency samples are not contaminated by
+    // the other phases in the same target.
+    let (mut tcp_obs, mut tls_obs, http_obs) = tokio::join!(tcp_fut, tls_fut, http_fut);
+    tcp_obs.sort_by_key(|o| o.destination);
+    tls_obs.sort_by_key(|o| o.destination);
 
     // The repeated-probe phase measures per-address stability over `--count`
     // attempts (default 3). Keep the TCP transport repeat (which
@@ -652,9 +711,11 @@ async fn collect_http_probes(
         body.map(<[u8]>::to_vec),
         body.map(<[u8]>::to_vec),
     );
+    let (dest_1, dest_2, dest_3) = (destinations.clone(), destinations.clone(), destinations);
+    let (limit_1, limit_2, limit_3) = (probe_limit.clone(), probe_limit.clone(), probe_limit);
 
-    let mut http1: Vec<HttpObservation> =
-        parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
+    let http1_fut = async move {
+        parallel_map_with_limit(dest_1, limit_1, move |d| {
             let (host, method, path, headers, body) = (
                 host_1.clone(),
                 method_1.clone(),
@@ -711,99 +772,108 @@ async fn collect_http_probes(
                 }
             }
         })
-        .await;
-
-    let mut http2: Vec<HttpObservation> = if plain {
-        Vec::new()
-    } else {
-        parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
-            let (host, method, path, headers, body) = (
-                host_2.clone(),
-                method_2.clone(),
-                path_2.clone(),
-                headers_2.clone(),
-                body_2.clone(),
-            );
-            async move {
-                let header_refs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                if insecure {
-                    ip_http2::probe_insecure_with_version_output(
-                        d,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        tls_protocol,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                } else {
-                    ip_http2::probe_with_version_output(
-                        d,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        tls_protocol,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                }
-            }
-        })
         .await
     };
 
-    let mut http3: Vec<HttpObservation> = if plain {
-        Vec::new()
-    } else {
-        parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
-            let (host, method, path, headers, body) = (
-                host_3.clone(),
-                method_3.clone(),
-                path_3.clone(),
-                headers_3.clone(),
-                body_3.clone(),
-            );
-            async move {
-                let header_refs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                if insecure {
-                    ip_http3::probe_insecure_output(
-                        d,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                } else {
-                    ip_http3::probe_output(
-                        d,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
+    let http2_fut = async move {
+        if plain {
+            Vec::new()
+        } else {
+            parallel_map_with_limit(dest_2, limit_2, move |d| {
+                let (host, method, path, headers, body) = (
+                    host_2.clone(),
+                    method_2.clone(),
+                    path_2.clone(),
+                    headers_2.clone(),
+                    body_2.clone(),
+                );
+                async move {
+                    let header_refs: Vec<(&str, &str)> =
+                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    if insecure {
+                        ip_http2::probe_insecure_with_version_output(
+                            d,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            tls_protocol,
+                            max_body_bytes,
+                            None,
+                        )
+                        .await
+                    } else {
+                        ip_http2::probe_with_version_output(
+                            d,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            tls_protocol,
+                            max_body_bytes,
+                            None,
+                        )
+                        .await
+                    }
                 }
-            }
-        })
-        .await
+            })
+            .await
+        }
     };
+
+    let http3_fut = async move {
+        if plain {
+            Vec::new()
+        } else {
+            parallel_map_with_limit(dest_3, limit_3, move |d| {
+                let (host, method, path, headers, body) = (
+                    host_3.clone(),
+                    method_3.clone(),
+                    path_3.clone(),
+                    headers_3.clone(),
+                    body_3.clone(),
+                );
+                async move {
+                    let header_refs: Vec<(&str, &str)> =
+                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    if insecure {
+                        ip_http3::probe_insecure_output(
+                            d,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            max_body_bytes,
+                            None,
+                        )
+                        .await
+                    } else {
+                        ip_http3::probe_output(
+                            d,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            max_body_bytes,
+                            None,
+                        )
+                        .await
+                    }
+                }
+            })
+            .await
+        }
+    };
+
+    let (mut http1, mut http2, mut http3) = tokio::join!(http1_fut, http2_fut, http3_fut);
 
     // Deterministic per protocol: each vector arrives in JoinSet completion
     // order; within a protocol group the rows are re-sorted to the canonical

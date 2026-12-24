@@ -20,9 +20,9 @@ test:
 fmt-check:
     cargo fmt --all --check
 
-# Run clippy (CI style, matches project pedantic/nursery standards)
+# Run clippy (CI style; pedantic/nursery policy lives in Cargo.toml [lints])
 clippy:
-    cargo clippy --all-targets --all-features --workspace -- -D warnings -W clippy::pedantic -W clippy::nursery
+    cargo clippy --all-targets --all-features --workspace -- -D warnings
 
 # Check Markdown docs (rumdl; installed by `just init`)
 md-check:
@@ -52,22 +52,24 @@ ci: quick coverage msrv audit deny public-api-check
 
 # MSRV check
 msrv:
-    cargo +1.88 check --all-targets --all-features --workspace
+    cargo +1.100 check --all-targets --all-features --workspace
 
 # Check public API hasn't changed (fails if baseline differs)
 # Compared as text against `api-baseline.txt` (-sss = simplified, low-noise
 # output). `cargo public-api diff` with no args compares against the last
-# *published* version instead, which is wrong before a release.
+# *published* version instead, which is wrong before a release. The pinned
+# toolchain matches `.github/workflows/ci.yml` (cargo-public-api 0.52.0); the
+# test-only `test-server` feature module is intentionally outside this baseline.
 public-api-check:
-    cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
+    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
 
 # Regenerate public API baseline (run after intentional API changes)
 public-api-baseline:
-    cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt
+    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt
 
 # Auto-fix clippy + format
 fix:
-    cargo clippy --fix --allow-dirty --allow-staged --all-targets --all-features --workspace -- -D warnings -W clippy::pedantic -W clippy::nursery
+    cargo clippy --fix --allow-dirty --allow-staged --all-targets --all-features --workspace -- -D warnings
     cargo fmt --all
 
 # Security audit

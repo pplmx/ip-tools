@@ -65,7 +65,7 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
             // it is valid for) and the derived `covers <sni>` verdict — the
             // wrong-host / wildcard-mismatch signal the human report and JSON
             // show but the CSV export dropped.
-            out.push_str(&csv_field(&cert.map(|c| c.sans.join(";")).unwrap_or_default()));
+            out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
             out.push(',');
             // The `covers <sni>` verdict: "yes" when the SANs cover the SNI,
             // "no" when a certificate was presented but does not cover it
@@ -137,11 +137,15 @@ mod tests {
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
-            Some("host,destination,sni,success,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,latency_ms,failure")
+            Some(
+                "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,latency_ms,failure"
+            )
         );
         assert_eq!(
             lines.next(),
-            Some("example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,2027-01-01T00:00:00Z,example.com,yes,7,")
+            Some(
+                "example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,2027-01-01T00:00:00Z,example.com,yes,7,"
+            )
         );
         // Failed hop: success=0, empty cert fields, failure kind in last column.
         assert_eq!(

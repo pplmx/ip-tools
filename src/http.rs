@@ -7,9 +7,11 @@
 //! followed by default: a redirect is recorded, not chased, so the raw server
 //! behaviour is visible.
 
-use crate::http_common::{
-    body_snippet_string, build_tls_observation, collect_response_headers, http_error, push_bounded_body,
-    BODY_SNIPPET_BYTES, MAX_BODY_BYTES,
+pub(crate) mod common;
+
+use crate::http::common::{
+    BODY_SNIPPET_BYTES, MAX_BODY_BYTES, body_snippet_string, build_tls_observation, collect_response_headers,
+    http_error, push_bounded_body,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, TlsObservation};
@@ -24,8 +26,9 @@ use tokio::net::TcpStream;
 ///
 /// `method` is `GET`, `HEAD`, etc. `path` is the request target (e.g. `/`,
 /// `/healthz`). Extra `headers` (each `name`, `value`) are sent verbatim;
-/// the `user-agent` and `accept` defaults are always added. Failures are
-/// captured in the observation.
+/// the `user-agent` and `accept` defaults are added unless the caller supplies
+/// those headers, and `content-length` is always computed from the body.
+/// Failures are captured in the observation.
 pub async fn probe(
     destination: SocketAddr,
     host: &str,
@@ -452,26 +455,30 @@ where
             // when it is not the scheme default — parity with the default
             // authority and with the h2/h3 path, so a vhost keyed by host+port
             // routes identically across every protocol (RFC 7230 §5.4).
-            let v = crate::http_common::wire_authority(v, destination.port(), tls_present);
+            let v = crate::http::common::wire_authority(v, destination.port(), tls_present);
             custom_host = Some(v.clone());
             v
         }
-        None => crate::http_common::wire_authority(host, destination.port(), tls_present),
+        None => crate::http::common::wire_authority(host, destination.port(), tls_present),
     };
+    let has_custom = |name: &str| headers.iter().any(|(header, _)| header.eq_ignore_ascii_case(name));
     let mut builder = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", default_host)
-        .header("user-agent", "ip-tools")
-        .header("accept", "*/*");
+        .header("host", default_host);
+    if !has_custom("user-agent") {
+        builder = builder.header("user-agent", "ip-tools");
+    }
+    if !has_custom("accept") {
+        builder = builder.header("accept", "*/*");
+    }
     for (name, value) in headers {
-        // An explicit `content-length` header is skipped when a request body
-        // is present: the probe computes the length from the actual bytes and
-        // must be the single authority on it, otherwise a user-supplied value
-        // stacks a second `content-length` on the wire (RFC 7230 §3.3.2) and a
-        // mismatch with the sent bytes is a protocol violation servers reject.
-        if (custom_host.is_none() || !name.eq_ignore_ascii_case("host"))
-            && !(body.is_some() && name.eq_ignore_ascii_case("content-length"))
+        // An explicit `content-length` header is always skipped: the probe is
+        // the single authority for framing (computed from the actual body, or
+        // omitted when there is no body). Otherwise a user-supplied value either
+        // stacks a second header (RFC 7230 §3.3.2) or announces bytes that are
+        // never sent, hanging the server.
+        if (custom_host.is_none() || !name.eq_ignore_ascii_case("host")) && !name.eq_ignore_ascii_case("content-length")
         {
             builder = builder.header(*name, *value);
         }
@@ -521,7 +528,7 @@ where
     let location = response
         .headers()
         .get(hyper::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
+        .and_then(crate::http::common::header_text)
         .map(str::to_string);
     let headers = collect_response_headers(response.headers());
     let mut body = response.into_body();
@@ -534,14 +541,21 @@ where
     // snippet alone would force a re-run in curl to inspect a WAF page, a JS
     // challenge, a captive-portal prompt or an API error).
     let mut full_body: Vec<u8> = Vec::new();
-    // The whole body read is one operation: deadline from the first byte so a
-    // slow-dripping body (a fresh chunk every <timeout period) cannot stall the
-    // probe past `--timeout` indefinitely — each read bounded by the same wall
-    // clock, not a separately-reset per-frame timer.
-    let deadline = tokio::time::Instant::now() + timeout;
+    // The whole body read is one operation: a deadline from the first byte so
+    // a slow-dripping body (a fresh chunk every <timeout period) cannot stall
+    // the probe past `--timeout` indefinitely — each read bounded by the same
+    // wall clock, not a separately-reset per-frame timer. Computing the
+    // remaining budget from elapsed time (rather than `Instant + timeout`)
+    // also avoids an overflow panic for a library caller passing a huge
+    // `Duration`.
+    let body_start = tokio::time::Instant::now();
     let mut cap_reached = false;
     loop {
-        let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+        let remaining = timeout.saturating_sub(body_start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let frame = match tokio::time::timeout(remaining, body.frame()).await {
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(e))) => {
                 return HttpObservation {
@@ -549,6 +563,7 @@ where
                     protocol: protocol.clone(),
                     location: location.clone(),
                     headers: headers.clone(),
+                    body_snippet: body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len()),
                     ttfb_ms,
                     failure: Some(http_error("HTTP/1.1 body", &e)),
                     ..base
@@ -591,13 +606,18 @@ where
     // Snapshot the probe latency before the optional file write: the capture
     // artifact is an output side effect, not part of the network round trip.
     let latency_ms = Some(start.elapsed().as_millis() as u64);
-    if let Some(path) = body_output {
-        // The path was verified writable up front (run_probe_flow pre-flights
-        // it without truncating an existing capture). A failure *here* is
-        // mid-write only (disk full, I/O error): it is reported on stderr but
-        // does not turn a completed probe into a failure — the observation is
-        // valid.
-        if let Err(e) = crate::http_common::write_body_to_file(path, &full_body) {
+    // Only a body that actually completed (end-of-stream or the configured
+    // cap) may replace the capture. A stalled/incomplete body has `ended ==
+    // false`; writing the accumulated prefix would create an empty file or
+    // truncate a previous capture even though the observation reports
+    // `body_bytes: null`.
+    if ended && let Some(path) = body_output {
+        // The path was verified writable up front (run_probe_flow
+        // pre-flights it without truncating an existing capture). A
+        // failure *here* is mid-write only (disk full, I/O error): it is
+        // reported on stderr but does not turn a completed probe into a
+        // failure — the observation is valid.
+        if let Err(e) = crate::http::common::write_body_to_file(path, &full_body) {
             eprintln!("Warning: could not write response body to {}: {e}", path.display());
         }
     }

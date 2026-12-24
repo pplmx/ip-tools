@@ -101,7 +101,12 @@ pub enum DnsRecord {
     /// Canonical-name target (CNAME).
     Cname(String),
     /// Mail exchange: priority plus the exchange hostname (MX).
-    Mx { preference: u16, exchange: String },
+    Mx {
+        /// Preference value; lower values are preferred.
+        preference: u16,
+        /// Exchange hostname.
+        exchange: String,
+    },
     /// Text blob (TXT); a single TXT record's character-strings are joined.
     Txt(String),
     /// Authoritative name server (NS).
@@ -109,12 +114,23 @@ pub enum DnsRecord {
     /// Start-of-authority fields, space-joined (SOA).
     Soa(String),
     /// Certification Authority Authorization: flags, tag and value (CAA).
-    Caa { flags: u8, tag: String, value: String },
+    Caa {
+        /// CAA flags byte.
+        flags: u8,
+        /// CAA property tag (e.g. `issue`).
+        tag: String,
+        /// CAA property value.
+        value: String,
+    },
     /// Service endpoint: priority, weight, port and target hostname (SRV).
     Srv {
+        /// Priority value; lower values are preferred.
         priority: u16,
+        /// Relative weight among equal-priority targets.
         weight: u16,
+        /// Target port.
         port: u16,
+        /// Target hostname.
         target: String,
     },
     /// Reverse-lookup pointer (PTR): the hostname mapped to the queried
@@ -168,7 +184,9 @@ impl std::fmt::Display for DnsRecord {
             Self::Mx { preference, exchange } => write!(f, "{preference} {}", esc_present(exchange)),
             Self::Txt(text) => write!(f, "{text:?}"),
             Self::Soa(s) => write!(f, "{}", esc_present(s)),
-            Self::Caa { flags, tag, value } => write!(f, "{flags} {tag} {}", esc_present(value)),
+            Self::Caa { flags, tag, value } => {
+                write!(f, "{flags} {} {}", esc_present(tag), esc_present(value))
+            }
             Self::Srv {
                 priority,
                 weight,

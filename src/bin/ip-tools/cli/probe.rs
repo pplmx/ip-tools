@@ -64,14 +64,14 @@ impl ProbeExpectation {
                 }
             }
         }
-        if let Some(min) = self.rate {
-            if r.success_rate < min {
-                reasons.push(format!(
-                    "success rate {:.1}% (expected ≥ {:.1}%)",
-                    r.success_rate * 100.0,
-                    min * 100.0
-                ));
-            }
+        if let Some(min) = self.rate
+            && r.success_rate < min
+        {
+            reasons.push(format!(
+                "success rate {:.1}% (expected ≥ {:.1}%)",
+                r.success_rate * 100.0,
+                min * 100.0
+            ));
         }
         if reasons.is_empty() {
             None
@@ -86,7 +86,7 @@ impl ProbeExpectation {
 /// caller mistake — it would make every run pass vacuously — and is rejected
 /// along with malformed text, so a typo fails at the CLI instead of silently
 /// gating nothing.
-fn parse_expect_rate(spec: &str) -> Result<f64, String> {
+pub(super) fn parse_expect_rate(spec: &str) -> Result<f64, String> {
     let s = spec.trim();
     let rate = if let Some(pct) = s.strip_suffix('%') {
         let pct: f64 = pct.trim().parse().map_err(|_| {
@@ -184,11 +184,15 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             || explicitly_given("header")
             || explicitly_given("body")
         {
-            eprintln!("Error: --method/--path/--header/--body only apply to --protocol http|http2|http3 (the {protocol} repeat sends no HTTP request)");
+            eprintln!(
+                "Error: --method/--path/--header/--body only apply to --protocol http|http2|http3 (the {protocol} repeat sends no HTTP request)"
+            );
             return ExitCode::FAILURE;
         }
         if protocol.as_str() == "tcp" && explicitly_given("tls-version") {
-            eprintln!("Error: --tls-version only applies to --protocol tls|http|http2|http3 (a tcp repeat has no TLS handshake)");
+            eprintln!(
+                "Error: --tls-version only applies to --protocol tls|http|http2|http3 (a tcp repeat has no TLS handshake)"
+            );
             return ExitCode::FAILURE;
         }
         // `--sni` is the same silent-swallow on a tcp repeat: without this,
@@ -211,8 +215,10 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         let no_encrypted_resolver =
             sub_m.get_many::<String>("doh").is_none() && sub_m.get_many::<String>("dot").is_none();
         if protocol.as_str() == "tcp" && explicitly_given("insecure") && no_encrypted_resolver {
-            eprintln!("Error: --insecure does not apply to --protocol tcp (a tcp repeat has no TLS handshake); it only disables --doh/--dot endpoint certificate checks");
-            return ExitCode::FAILURE;
+            eprintln!(
+                "Error: --insecure does not apply to --protocol tcp (a tcp repeat has no TLS handshake); it only disables --doh/--dot endpoint certificate checks"
+            );
+            return ExitCode::from(2);
         }
     }
     // QUIC is always TLS 1.3 (rustls on quinn offers 1.3 only), so a
@@ -235,6 +241,12 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if matches!(protocol.as_str(), "http2" | "http3")
+        && let Err(e) = super::validate_h2_h3_headers(&headers)
+    {
+        eprintln!("Error: {e}");
+        return ExitCode::FAILURE;
+    }
     let body = match super::parse_body(sub_m) {
         Ok(b) => b,
         Err(e) => {
@@ -409,7 +421,7 @@ use super::csv_field;
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_expect_rate, ProbeExpectation};
+    use super::{ProbeExpectation, parse_expect_rate};
     use ip_tools::model::probe::StatusCount;
     use ip_tools::model::{LatencyStats, ProbeResult};
     use std::net::SocketAddr;

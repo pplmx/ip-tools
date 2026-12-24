@@ -59,11 +59,47 @@ pub(super) fn connectivity_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosi
     }
 
     if !ok.is_empty() && !bad.is_empty() {
-        // (Same local-unreachability consideration as the total-loss branch:
-        // if every failing address failed with the host's own no-route
-        // verdict, there is no path evidence of a partially reachable
-        // destination — the address-family rule reports the local condition.)
         if all_local_unreachability(&bad) {
+            // A pure cross-family case (every address of one family failed
+            // locally while the other family answered) is already named by
+            // `family_rules`. When a reachable and a locally-unreachable
+            // address share a family, however, that rule reports nothing
+            // (the family counts as reachable), so returning here would leave
+            // the engine with no diagnosis and fall through to Healthy despite
+            // a failed address. Name the local condition explicitly, without
+            // claiming destination-side path evidence.
+            let mixed_same_family = bad
+                .iter()
+                .any(|b| ok.iter().any(|o| o.destination.is_ipv4() == b.destination.is_ipv4()));
+            if mixed_same_family {
+                let failing: Vec<String> = bad.iter().map(|o| o.destination.to_string()).collect();
+                let passing: Vec<String> = ok.iter().map(|o| o.destination.to_string()).collect();
+                out.push(Diagnosis {
+                    severity: Severity::Low,
+                    category: DiagnosticCategory::PartialConnectivity,
+                    confidence: Confidence::Medium,
+                    summary: format!(
+                        "Some addresses of {} are locally unreachable while others are reachable",
+                        input.hostname
+                    ),
+                    evidence: vec![
+                        Evidence {
+                            detail: format!("reachable: {}", passing.join(", ")),
+                        },
+                        Evidence {
+                            detail: format!("locally unreachable: {}", failing.join(", ")),
+                        },
+                        Evidence {
+                            detail: failure_summary(&bad),
+                        },
+                    ],
+                    possible_causes: vec![
+                        "missing route for one address/family on the probing host".into(),
+                        "local egress policy blocking the failing address/family".into(),
+                        "router-reported host/network unreachable on the path (not provably local)".into(),
+                    ],
+                });
+            }
             return;
         }
         // Partial reachability.
@@ -191,43 +227,44 @@ pub(super) fn family_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
         (None, Some(ok)) => Some((false, ok)),
         _ => None,
     };
-    if let Some((ipv4, ok)) = single {
-        if !ok {
-            let bad: Vec<&TcpObservation> = input
-                .tcp
-                .iter()
-                .filter(|o| o.destination.is_ipv4() == ipv4 && !o.success)
-                .collect();
-            if all_local_unreachability(&bad) {
-                let fam = if ipv4 { "IPv4" } else { "IPv6" };
-                out.push(Diagnosis {
-                    severity: Severity::Low,
-                    category: DiagnosticCategory::AddressFamily,
-                    confidence: Confidence::Medium,
-                    summary: format!(
-                        "{fam} connectivity is locally unreachable (no route) for {}",
-                        input.hostname
-                    ),
-                    evidence: vec![Evidence {
-                        detail: format!("{fam}: every address locally unreachable (network/host unreachable)"),
-                    }],
-                    possible_causes: vec![
-                        format!("no {fam} route / global address on the probing host"),
-                        format!("{fam} disabled on the destination or its network"),
-                        format!("firewall or policy blocking {fam} traffic locally"),
-                    ],
-                });
-            }
+    if let Some((ipv4, ok)) = single
+        && !ok
+    {
+        let bad: Vec<&TcpObservation> = input
+            .tcp
+            .iter()
+            .filter(|o| o.destination.is_ipv4() == ipv4 && !o.success)
+            .collect();
+        if all_local_unreachability(&bad) {
+            let fam = if ipv4 { "IPv4" } else { "IPv6" };
+            out.push(Diagnosis {
+                severity: Severity::Low,
+                category: DiagnosticCategory::AddressFamily,
+                confidence: Confidence::Medium,
+                summary: format!(
+                    "{fam} connectivity is locally unreachable (no route) for {}",
+                    input.hostname
+                ),
+                evidence: vec![Evidence {
+                    detail: format!("{fam}: every address locally unreachable (network/host unreachable)"),
+                }],
+                possible_causes: vec![
+                    format!("no {fam} route / global address on the probing host"),
+                    format!("{fam} disabled on the destination or its network"),
+                    format!("firewall or policy blocking {fam} traffic locally"),
+                ],
+            });
         }
     }
 }
 
 /// Whether every failing observation failed with the host's own
 /// no-route verdict (`network unreachable` / `host unreachable`,
-/// ENETUNREACH / EHOSTUNREACH) — a local routing condition reported by the
-/// stack before any packet is sent, not evidence about the destination. Both
-/// the total-loss and the partial-reachability branches stay quiet then, and
-/// the address-family rule reports the local condition instead.
+/// ENETUNREACH / EHOSTUNREACH) — treated as a local routing condition rather
+/// than destination path evidence. The total-loss branch stays quiet and the
+/// address-family rule reports it; the partial branch also stays quiet for a
+/// pure cross-family failure, but emits its own local-condition diagnosis when
+/// the failed address shares a family with a reachable one.
 fn all_local_unreachability(bad: &[&TcpObservation]) -> bool {
     bad.iter().all(|o| {
         o.failure

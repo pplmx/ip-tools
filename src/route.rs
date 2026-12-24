@@ -36,7 +36,9 @@ pub struct TracerouteConfig {
     pub max_hops: u8,
     /// Per-probe timeout.
     pub timeout: Duration,
-    /// Probes sent per hop (for loss estimation).
+    /// Maximum probes attempted per hop: a silent hop is retried up to this
+    /// many times, while a hop that answers stops immediately after its first
+    /// reply (so this is not a per-hop loss ratio).
     pub probes_per_hop: u8,
 }
 
@@ -99,18 +101,19 @@ pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
                 continue;
             }
             entry.0 = entry.0.saturating_add(1);
-            if let Some(addr) = hop.addr {
-                if !entry.1.contains(&addr) {
-                    entry.1.push(addr);
-                }
+            if let Some(addr) = hop.addr
+                && !entry.1.contains(&addr)
+            {
+                entry.1.push(addr);
             }
             if let Some(ms) = hop.rtt_ms {
                 entry.3.push(ms);
             }
-            if let Some(name) = &hop.hostname {
-                if entry.2.is_none() && !name.is_empty() {
-                    entry.2 = Some(name.clone());
-                }
+            if let Some(name) = &hop.hostname
+                && entry.2.is_none()
+                && !name.is_empty()
+            {
+                entry.2 = Some(name.clone());
             }
         }
     }
@@ -213,9 +216,13 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
                 return Err(format!("failed to send traceroute probe to {probe_dest}: {e}"));
             }
 
-            // Read ICMP replies until we match this probe, or time out.
+            // Read ICMP replies until we match this probe, or time out. A
+            // library caller can pass a huge `Duration`; clamp an unrepresentable
+            // deadline to one year instead of panicking in `Instant::add`.
             let start = std::time::Instant::now();
-            let deadline = start + cfg.timeout;
+            let deadline = start
+                .checked_add(cfg.timeout)
+                .unwrap_or_else(|| start + Duration::from_hours(365 * 24));
             let mut buf = [0u8; 512];
             while std::time::Instant::now() < deadline {
                 match recv_icmp(icmp_fd.0, &mut buf, deadline) {
@@ -261,6 +268,8 @@ struct RawSocket(i32);
 #[cfg(target_os = "linux")]
 impl Drop for RawSocket {
     fn drop(&mut self) {
+        // SAFETY: `RawSocket` uniquely owns this descriptor and no other code
+        // closes it after construction.
         unsafe {
             libc::close(self.0);
         }
@@ -270,9 +279,10 @@ impl Drop for RawSocket {
 /// Open a raw ICMP socket with a short receive timeout per read.
 #[cfg(target_os = "linux")]
 fn open_icmp_socket() -> Result<i32, String> {
-    use libc::{socket, AF_INET, IPPROTO_ICMP, SOCK_RAW};
+    use libc::{AF_INET, IPPROTO_ICMP, SOCK_RAW, socket};
     use std::io;
 
+    // SAFETY: plain FFI call with valid constants; no pointers are involved.
     let fd = unsafe { socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) };
     if fd < 0 {
         return Err(format!(
@@ -281,7 +291,8 @@ fn open_icmp_socket() -> Result<i32, String> {
         ));
     }
     if let Err(e) = set_icmp_recv_timeout(fd, Duration::from_millis(100)) {
-        // Never leak the raw socket when configuring it fails.
+        // Never leak the raw socket when configuring it fails. SAFETY: `fd` was
+        // just returned by `socket` and is still owned by this local binding.
         unsafe {
             libc::close(fd);
         }
@@ -295,7 +306,7 @@ fn open_icmp_socket() -> Result<i32, String> {
 /// (or the tail of a longer one) is honored instead of waiting a fixed 100 ms.
 #[cfg(target_os = "linux")]
 fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
-    use libc::{setsockopt, timeval, SOL_SOCKET, SO_RCVTIMEO};
+    use libc::{SO_RCVTIMEO, SOL_SOCKET, setsockopt, timeval};
 
     // A zero `timeval` means "wait forever" to `SO_RCVTIMEO`; the remaining
     // probe deadline can be sub-microsecond near the end of a 1 ms timeout,
@@ -305,6 +316,8 @@ fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_usec: timeout.subsec_micros() as libc::suseconds_t,
     };
+    // SAFETY: `fd` is a live socket descriptor, `tv` is a valid initialized
+    // `timeval`, and the pointed-to size matches `sizeof(timeval)`.
     let rc = unsafe {
         setsockopt(
             fd,
@@ -324,6 +337,8 @@ fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
 /// `None` on timeout. Returns the source IP directly from the socket address.
 #[cfg(target_os = "linux")]
 fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::Result<Option<(IpAddr, u16)>> {
+    // SAFETY: all-zero is a valid initialized basis for the C `sockaddr_in`
+    // output structure that `recvfrom` fills in below.
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut addr_len: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     loop {
@@ -335,6 +350,9 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
         // at most that long), instead of a fixed 100 ms poll that overshot
         // short timeouts and the deadline tail.
         set_icmp_recv_timeout(fd, deadline.saturating_duration_since(now))?;
+        // SAFETY: `fd` is live, `buf` is a valid writable slice for its full
+        // length, and `addr`/`addr_len` are valid out-pointers with matching
+        // socket-address storage and size.
         let n = unsafe {
             libc::recvfrom(
                 fd,
@@ -417,9 +435,9 @@ const fn parse_icmp_udp_src(buf: &[u8], len: usize) -> Option<(u8, u16)> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::RouteHop;
     use super::aggregate_runs;
     use super::parse_icmp_udp_src;
-    use super::RouteHop;
 
     #[test]
     fn aggregate_runs_saturates_answered_at_u16_max() {

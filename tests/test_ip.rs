@@ -1,3 +1,5 @@
+//! Integration tests for the legacy local-IP helpers.
+
 use ip_tools::{get_local_ip, list_net_ifs};
 
 #[test]

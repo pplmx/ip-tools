@@ -47,12 +47,31 @@ cd ip-tools
 cargo test
 ```
 
-Git hooks (standalone husky-rs scripts in `.husky/`) are activated by
+Git hooks (standalone shell scripts in `.husky/`) are activated by
 pointing `core.hooksPath` at them — run `just init` once after cloning.
 They enforce `cargo fmt --check` on commit (pre-commit), conventional commit
 messages (commit-msg), and the full local gate on push (`just quick`: fmt,
 clippy, Markdown, docs, doctests, tests). To skip hooks for a commit, use
 `HUSKY=0 git commit`.
+
+### Project layout
+
+The package targets Rust 2024 (MSRV 1.100) and separates the reusable library
+from the binary CLI:
+
+- `src/lib.rs` — library root, module declarations and public re-exports.
+- `src/model.rs` + `src/model/` — typed observations and diagnoses, free of I/O.
+- `src/dns.rs`, `src/tcp.rs`, `src/tls.rs`, `src/http.rs` + `src/http/`,
+  `src/http2.rs`, `src/http3.rs` — protocol probes and shared HTTP helpers.
+- `src/diagnostics.rs` + `src/diagnostics/` — deterministic diagnostic engine.
+- `src/report.rs`, `src/style.rs`, `src/target.rs`, `src/local_ip.rs` — shared
+  rendering, terminal styling, target parsing and legacy local-IP helpers.
+- `src/bin/ip-tools/main.rs` + `src/bin/ip-tools/cli.rs` + `src/bin/ip-tools/cli/`
+  — binary-only CLI (argument tree, handlers, progress rendering).
+- `tests/` — CLI and local-fixture integration tests; `benches/` — benchmarks.
+
+Module files use the modern `foo.rs` + `foo/` layout (no `mod.rs`), and
+`Cargo.toml` owns compiler/Clippy lint configuration in `[lints]`.
 
 ### Useful Commands
 
@@ -68,10 +87,11 @@ clippy, Markdown, docs, doctests, tests). To skip hooks for a commit, use
   cargo run --example ip_info
   ```
 
-- Run Clippy:
+- Run Clippy (the pedantic/nursery and documentation policy lives in
+  `Cargo.toml` `[lints]`):
 
   ```shell
-  cargo clippy --all-targets --all-features --workspace -- -D warnings -W clippy::pedantic -W clippy::nursery
+  cargo clippy --all-targets --all-features --workspace -- -D warnings
   ```
 
 - Run all tests (unit, integration, and documentation tests):

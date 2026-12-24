@@ -1,6 +1,8 @@
 //! Integration tests for the probe-family and diagnose CLI subcommands
-//! against fully local listeners. Deterministic: no external network, no
-//! privileges required.
+//! against local listeners and fixtures. No privileges required; a few
+//! resolver-path tests still query the host's configured system resolver (in
+//! addition to local `--server` fixtures), so they assume its normal
+//! `.invalid`/`.example` NXDOMAIN behaviour.
 //!
 //! These cover the thin `cli/*` handler wrappers (`tcp`, `tls`, `http`,
 //! `http2`, `http3`, `probe`, `dns`, `diagnose`, `route`) that the probe
@@ -34,6 +36,31 @@ fn local_dns_server(ipv4: &[&str], ipv6: &[&str]) -> SocketAddr {
         while let Ok((n, peer)) = sock.recv_from(&mut buf) {
             if let Some(resp) = response(&buf[..n], &ipv4, &ipv6) {
                 let _ = sock.send_to(&resp, peer);
+            }
+        }
+    });
+    addr
+}
+
+/// A DNS server that holds the first query until a second query arrives, then
+/// answers both. A sequential A-then-AAAA resolver times out on the first
+/// lookup; a concurrent fan-out delivers both records within one timeout.
+fn barrier_dns_server(ipv4: &[&str], ipv6: &[&str]) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind barrier dns server");
+    let addr = sock.local_addr().expect("barrier dns server address");
+    let ipv4: Vec<IpAddr> = ipv4.iter().map(|a| a.parse().unwrap()).collect();
+    let ipv6: Vec<IpAddr> = ipv6.iter().map(|a| a.parse().unwrap()).collect();
+    thread::spawn(move || {
+        let mut held: Vec<(Vec<u8>, std::net::SocketAddr)> = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            held.push((buf[..n].to_vec(), peer));
+            if held.len() >= 2 {
+                for (query, peer) in std::mem::take(&mut held) {
+                    if let Some(resp) = response(&query, &ipv4, &ipv6) {
+                        let _ = sock.send_to(&resp, peer);
+                    }
+                }
             }
         }
     });
@@ -501,11 +528,13 @@ fn probe_cli_rejects_insecure_for_a_tcp_repeat() {
         ])
         .assert()
         .failure()
+        .code(2)
         .stderr(contains("--insecure does not apply to --protocol tcp"));
     cmd()
         .args(["tcp", &addr.to_string(), "--insecure"])
         .assert()
         .failure()
+        .code(2)
         .stderr(contains("--insecure does not apply to tcp"));
 }
 
@@ -592,17 +621,19 @@ fn probe_cli_rejects_zero_timeout() {
 
 #[test]
 fn http_cli_output_body_does_not_truncate_an_artifact_on_a_doomed_run() {
-    // A run whose target fails to resolve produces no body — so it must not
-    // truncate a previous valid capture at the `--output-body` path. Before
-    // the fix the pre-flight `File::create` ran whenever the flag was present,
-    // destroying the artifact even though `dest_count == 0` and the run below
-    // fails loudly with "did not resolve".
+    // A run whose family-scoped resolution leaves zero destinations produces
+    // no body — so it must not truncate a previous valid capture at the
+    // `--output-body` path. Before the fix the pre-flight `File::create` ran
+    // whenever the flag was present, destroying the artifact even though
+    // `dest_count == 0`. The IPv4 literal plus `--ipv6` obtains that state
+    // deterministically without consulting external DNS.
     let tmp = std::env::temp_dir().join(format!("ip-tools-doomed-output-{}.html", std::process::id()));
     std::fs::write(&tmp, "PREVIOUS CAPTURE").expect("write prior artifact");
     cmd()
         .args([
             "http",
-            "no-such-host-round32.invalid",
+            "127.0.0.1",
+            "--ipv6",
             "--output-body",
             tmp.to_str().unwrap(),
             "--timeout",
@@ -611,7 +642,7 @@ fn http_cli_output_body_does_not_truncate_an_artifact_on_a_doomed_run() {
         .assert()
         .failure()
         .code(1)
-        .stderr(contains("did not resolve"));
+        .stderr(contains("scope leaves no IPv6 addresses"));
     assert_eq!(
         std::fs::read_to_string(&tmp).expect("artifact still readable"),
         "PREVIOUS CAPTURE",
@@ -927,6 +958,29 @@ fn probe_cli_notes_ignored_resolvers_for_ip_literal_targets() {
     assert!(
         !stderr.contains("ignored for an IP-literal target"),
         "no resolver configured -> no note: {stderr}"
+    );
+}
+
+#[test]
+fn dns_cli_runs_a_and_aaaa_lookups_concurrently() {
+    let server = barrier_dns_server(&["192.0.2.53"], &["2001:db8::53"]);
+    let out = stdout(
+        &cmd()
+            .args([
+                "dns",
+                "host.example",
+                "--server",
+                &server.to_string(),
+                "--timeout",
+                "1000",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.contains("192.0.2.53") && out.contains("2001:db8::53"),
+        "A and AAAA lookups must reach the resolver concurrently: {out}"
     );
 }
 
@@ -1395,7 +1449,92 @@ fn dns_cli_rejects_invalid_server() {
             .assert()
             .failure(),
     );
-    assert!(err.contains("Error"), "invalid server must error: {err}");
+    assert!(err.contains("invalid DNS server"), "invalid server must error: {err}");
+}
+
+#[test]
+fn http2_and_http3_cli_reject_connection_specific_headers() {
+    for sub in ["http2", "http3"] {
+        let err = stderr(
+            &cmd()
+                .args([sub, "127.0.0.1:1", "--header", "connection: close", "--timeout", "100"])
+                .assert()
+                .failure()
+                .code(1),
+        );
+        assert!(
+            err.contains("connection-specific request header"),
+            "{sub} must reject the header before probing: {err}"
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_malformed_encrypted_resolver_endpoints() {
+    for (flag, value) in [
+        ("--doh", "not-a-url"),
+        ("--doh", "http://doh.example/dns-query"),
+        ("--doh", "https://user@doh.example/dns-query"),
+        ("--dot", "dns.example:notaport"),
+        ("--dot", "dns.example/path:853"),
+        ("--dot", "user@dns.example"),
+    ] {
+        let err = stderr(
+            &cmd()
+                .args(["tcp", "127.0.0.1:1", flag, value, "--timeout", "100"])
+                .assert()
+                .failure()
+                .code(2),
+        );
+        assert!(!err.is_empty(), "{flag} {value} must fail at parse: {err}");
+    }
+}
+
+#[test]
+fn http_plain_with_insecure_requires_an_encrypted_resolver() {
+    let addr = closed_loopback_port();
+    // Without --doh/--dot, --insecure would be a TLS-only no-op.
+    let err = stderr(
+        &cmd()
+            .args(["http", &addr.to_string(), "--plain", "--insecure", "--timeout", "100"])
+            .assert()
+            .failure()
+            .code(2),
+    );
+    assert!(err.contains("--plain cannot be combined with --insecure"), "{err}");
+    // With an encrypted resolver, --insecure validly governs that endpoint
+    // while the target itself is still probed as cleartext HTTP.
+    let out = cmd()
+        .args([
+            "http",
+            &addr.to_string(),
+            "--plain",
+            "--insecure",
+            "--doh",
+            "https://127.0.0.1/dns-query",
+            "--timeout",
+            "100",
+        ])
+        .output()
+        .expect("run http --plain --insecure --doh");
+    assert!(
+        out.status.success(),
+        "plain+insecure+doh must be accepted: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn dns_cli_rejects_insecure_without_encrypted_resolvers() {
+    let err = stderr(
+        &cmd()
+            .args(["dns", "127.0.0.1", "--insecure"])
+            .assert()
+            .failure()
+            .code(2),
+    );
+    assert!(err.contains("--insecure has no effect without --doh or --dot"), "{err}");
 }
 
 #[test]
@@ -1545,7 +1684,7 @@ fn probe_cli_rejects_invalid_server() {
             .assert()
             .failure(),
     );
-    assert!(err.contains("Error"), "invalid server must error: {err}");
+    assert!(err.contains("invalid DNS server"), "invalid server must error: {err}");
 }
 
 /// A loopback TCP port that nothing is listening on (bound then dropped).
@@ -1706,6 +1845,152 @@ fn diagnose_strict_exits_nonzero_only_when_anomaly_diagnosed() {
             .failure(),
     );
     assert!(err.contains("anomaly diagnosis"), "diagnose --strict: {err}");
+}
+
+#[test]
+fn plain_http_commands_default_to_port_80() {
+    // Cleartext HTTP conventionally lives on port 80; `--plain` without an
+    // explicit :port must use it instead of inheriting the TLS default 443.
+    let out = stdout(
+        &cmd()
+            .args(["http", "127.0.0.1", "--plain", "--timeout", "300"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.contains("127.0.0.1:80") && !out.contains("127.0.0.1:443"),
+        "http --plain must default to port 80: {out}"
+    );
+
+    let out = stdout(
+        &cmd()
+            .args([
+                "probe",
+                "127.0.0.1",
+                "--protocol",
+                "http",
+                "--plain",
+                "--count",
+                "1",
+                "--timeout",
+                "300",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.contains("127.0.0.1:80") && !out.contains("127.0.0.1:443"),
+        "probe --protocol http --plain must default to port 80: {out}"
+    );
+
+    // Target lists read from a file use the same 80 default.
+    let tmp = std::env::temp_dir().join(format!("ip-tools-plain-port-{}.txt", std::process::id()));
+    std::fs::write(&tmp, "127.0.0.1\n").expect("write target file");
+    let out = stdout(
+        &cmd()
+            .args([
+                "probe",
+                &format!("@{}", tmp.display()),
+                "--protocol",
+                "http",
+                "--plain",
+                "--count",
+                "1",
+                "--timeout",
+                "300",
+            ])
+            .assert()
+            .success(),
+    );
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        out.contains("127.0.0.1:80") && !out.contains("127.0.0.1:443"),
+        "plain probe with @file targets must default to port 80: {out}"
+    );
+
+    let out = stdout(
+        &cmd()
+            .args(["diagnose", "127.0.0.1", "--plain", "--count", "1", "--timeout", "300"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.contains("127.0.0.1:80") && !out.contains("127.0.0.1:443"),
+        "diagnose --plain must default to port 80: {out}"
+    );
+}
+
+#[test]
+fn diagnose_fail_on_gates_diagnoses_by_severity() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    // A deterministic Low-only diagnosis: a plaintext HTTP server answering
+    // 404 raises the Low HTTP-layer verdict, with no higher-severity anomaly.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 404 listener");
+    let addr = listener.local_addr().expect("404 listener addr");
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut request = Vec::new();
+                let mut buf = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            });
+        }
+    });
+    let addr_s = addr.to_string();
+    let base = [
+        "diagnose",
+        addr_s.as_str(),
+        "--plain",
+        "--count",
+        "1",
+        "--timeout",
+        "500",
+    ];
+
+    // The Low verdict is rendered, and a Medium severity gate passes over it.
+    let out = stdout(&cmd().args(base).assert().success());
+    assert!(
+        out.contains("HTTP-layer errors"),
+        "expected the Low HTTP-layer diagnosis to be rendered: {out}"
+    );
+    cmd().args(base).args(["--fail-on", "medium"]).assert().success();
+
+    // A Low gate catches it, naming the threshold on stderr.
+    let err = stderr(&cmd().args(base).args(["--fail-on", "low"]).assert().failure());
+    assert!(
+        err.contains("--fail-on low") && err.contains("LOW"),
+        "--fail-on low should report the Low diagnosis: {err}"
+    );
+
+    // A High gate still catches a genuinely High anomaly.
+    let closed = closed_loopback_port();
+    let err = stderr(
+        &cmd()
+            .args(["diagnose", &closed.to_string(), "--timeout", "400", "--fail-on", "high"])
+            .assert()
+            .failure(),
+    );
+    assert!(
+        err.contains("--fail-on high") && err.contains("HIGH"),
+        "--fail-on high should report the High diagnosis: {err}"
+    );
+
+    // Severity gating and the legacy all-anomalies gate are mutually exclusive.
+    cmd()
+        .args(["diagnose", &addr_s, "--strict", "--fail-on", "high"])
+        .assert()
+        .code(2)
+        .stderr(contains("--fail-on"));
 }
 
 #[test]

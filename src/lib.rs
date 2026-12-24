@@ -30,24 +30,13 @@
 //! The historical local-IP surface is preserved: [`get_local_ip`] and
 //! [`list_net_ifs`] with [`IpToolsError`].
 
-#![warn(clippy::pedantic, clippy::nursery)]
-// Timing and statistics math intentionally casts between high-precision
-// timestamps/floats and whole milliseconds. These conversions are lossy in
-// the general case but inherently safe for network latencies.
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::cast_lossless
-)]
-
 pub mod diagnostics;
 pub mod dns;
 pub mod error;
 pub mod http;
 pub mod http2;
 pub mod http3;
-mod http_common;
+mod local_ip;
 pub mod model;
 pub mod probe;
 pub mod report;
@@ -59,65 +48,11 @@ pub mod tcp;
 pub mod test_support;
 pub mod tls;
 
-pub use diagnostics::{diagnose, DiagnosticInput};
+pub use diagnostics::{DiagnosticInput, diagnose};
+pub use local_ip::{IpToolsError, get_local_ip, list_net_ifs};
 pub use model::{
     CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType, Evidence,
     FailureKind, HttpObservation, IpVersion, LatencyStats, ProbeError, ProbeResult, ResolverKind, Severity,
     TcpObservation, TlsObservation,
 };
-pub use route::{aggregate_runs, traceroute_repeat, RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig};
-
-// ---------------------------------------------------------------------------
-// Local IP convenience helpers (legacy surface)
-// ---------------------------------------------------------------------------
-
-use local_ip_address::{list_afinet_netifas, local_ip};
-use std::net::IpAddr;
-
-/// Error type for the legacy local-IP helpers.
-#[derive(Debug, thiserror::Error)]
-pub enum IpToolsError {
-    /// Failed to determine the local IP address.
-    #[error("failed to get local IP address: {0}")]
-    LocalIp(#[from] local_ip_address::Error),
-    /// Failed to list network interfaces.
-    #[error("failed to list network interfaces: {0}")]
-    ListInterfaces(#[source] local_ip_address::Error),
-}
-
-/// Retrieves the local IP address.
-///
-/// # Errors
-///
-/// Returns [`Err`] containing an [`IpToolsError`] if the local IP cannot be
-/// determined, e.g. when no network interface is configured.
-///
-/// # Examples
-///
-/// ```
-/// # use ip_tools::get_local_ip;
-/// let ip = get_local_ip().expect("a network interface should exist");
-/// println!("local IP: {ip}");
-/// ```
-pub fn get_local_ip() -> Result<IpAddr, IpToolsError> {
-    Ok(local_ip()?)
-}
-
-/// Lists all network interfaces and their IP addresses.
-///
-/// # Errors
-///
-/// Returns [`Err`] containing an [`IpToolsError`] if the interface list
-/// cannot be retrieved.
-///
-/// # Examples
-///
-/// ```
-/// # use ip_tools::list_net_ifs;
-/// for (name, ip) in list_net_ifs().expect("interfaces should be listable") {
-///     println!("{name}: {ip}");
-/// }
-/// ```
-pub fn list_net_ifs() -> Result<Vec<(String, IpAddr)>, IpToolsError> {
-    list_afinet_netifas().map_err(IpToolsError::ListInterfaces)
-}
+pub use route::{RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig, aggregate_runs, traceroute_repeat};

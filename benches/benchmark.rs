@@ -1,5 +1,7 @@
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use ip_tools::{get_local_ip, list_net_ifs, LatencyStats};
+//! Micro-benchmarks for local-IP helpers and latency statistics.
+
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use ip_tools::{LatencyStats, get_local_ip, list_net_ifs};
 
 fn bench_get_local_ip(c: &mut Criterion) {
     c.bench_function("get_local_ip", |b| {

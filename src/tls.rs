@@ -17,8 +17,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls;
 
 /// ALPN protocols offered for a general TLS observation probe.
 pub const ALPN_GENERAL: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -27,24 +27,38 @@ pub const ALPN_HTTP1: &[&[u8]] = &[b"http/1.1"];
 /// ALPN protocol offered when requesting HTTP/2.
 pub const ALPN_H2: &[&[u8]] = &[b"h2"];
 
-// Trusted roots, loaded once per process.
-static ROOTS: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+/// ALPN protocol identifier for DNS-over-TLS (RFC 7858 / RFC 8310).
+pub(crate) const ALPN_DOT: &[&[u8]] = &[b"dot"];
 
-/// Load (once) the system trust store.
+/// ring-backed provider used throughout the crate. rustls 0.23.48 deprecates
+/// the helper in favour of a post-quantum-capable provider, but this crate
+/// intentionally selects ring (and quinn's rustls-ring integration), so keep
+/// the deprecated constructor isolated here.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Shared ring-backed [`rustls::crypto::CryptoProvider`].
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(ring_provider())
+}
+
+// Trusted roots, loaded once per process.
+static ROOTS: std::sync::LazyLock<rustls::RootCertStore> = std::sync::LazyLock::new(|| {
+    // rustls 0.23 requires an explicit provider when multiple provider
+    // features are enabled transitively. Install ring once.
+    let _ = ring_provider().install_default();
+    let mut store = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = store.add(cert);
+    }
+    store
+});
+
+/// Load the system trust store once per process.
 pub(crate) fn roots() -> rustls::RootCertStore {
-    ROOTS
-        .get_or_init(|| {
-            // rustls 0.23 requires an explicit provider when multiple provider
-            // features are enabled transitively. Install ring once.
-            let install = rustls::crypto::ring::default_provider().install_default();
-            let _ = install;
-            let mut store = rustls::RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = store.add(cert);
-            }
-            store
-        })
-        .clone()
+    ROOTS.clone()
 }
 
 /// Which trust configuration a TLS connection should use.
@@ -81,7 +95,9 @@ fn protocol_versions(protocol: TlsProtocol) -> &'static [&'static rustls::Suppor
 /// Build a TLS client configuration offering the given ALPN protocols and
 /// trusting `roots`.
 fn client_config(alpn: &[&[u8]], roots: &rustls::RootCertStore, protocol: TlsProtocol) -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_protocol_versions(protocol_versions(protocol))
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(protocol_versions(protocol))
+        .expect("ring supports the selected TLS protocols")
         .with_root_certificates(roots.clone())
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
@@ -94,7 +110,7 @@ fn client_config(alpn: &[&[u8]], roots: &rustls::RootCertStore, protocol: TlsPro
 /// private-PKI endpoints; signatures are still verified, so the wire
 /// cryptography is unchanged.
 pub(crate) fn insecure_client_config(alpn: &[&[u8]], protocol: TlsProtocol) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(protocol_versions(protocol))
         .expect("ring supports the selected TLS protocols")
@@ -106,7 +122,9 @@ pub(crate) fn insecure_client_config(alpn: &[&[u8]], protocol: TlsProtocol) -> A
 }
 
 /// A [`rustls::client::danger::ServerCertVerifier`] that accepts any
-/// certificate (public key and signature chains are still checked).
+/// certificate. The TLS handshake's `CertificateVerify` signature is still
+/// verified with the presented public key, but chain trust, validity dates
+/// and hostname coverage are intentionally skipped (`--insecure`).
 #[derive(Debug)]
 struct NoCertificateVerification(Arc<rustls::crypto::CryptoProvider>);
 
@@ -172,6 +190,15 @@ pub(crate) async fn connect_to(
     protocol: TlsProtocol,
 ) -> Result<TlsConnection, ProbeError> {
     let start = Instant::now();
+    // Validate/encode the SNI before opening a socket: an invalid server name
+    // is a caller error that must not perform network I/O (the CLI validates
+    // it at parse, but library callers reach this directly).
+    let Some(name) = server_name(sni) else {
+        return Err(ProbeError {
+            kind: FailureKind::Protocol,
+            message: format!("cannot use {sni:?} as a server name"),
+        });
+    };
 
     let stream = match tokio::time::timeout(timeout, TcpStream::connect(destination)).await {
         Ok(Ok(s)) => s,
@@ -189,12 +216,6 @@ pub(crate) async fn connect_to(
         }
     };
 
-    let Some(name) = server_name(sni) else {
-        return Err(ProbeError {
-            kind: FailureKind::Protocol,
-            message: format!("cannot use {sni:?} as a server name"),
-        });
-    };
     let connector = TlsConnector::from(match mode {
         TlsMode::Roots(roots) => client_config(alpn, roots, protocol),
         TlsMode::Insecure => insecure_client_config(alpn, protocol),
@@ -313,7 +334,7 @@ async fn probe_impl(
             // its ServerName (server_name strips the brackets), so the
             // recorded sni must match what was named, not the literal bracket
             // form (parity with the bearer HTTP observation and HTTP/3).
-            sni: crate::http_common::wire_host(sni).to_string(),
+            sni: crate::http::common::wire_host(sni).to_string(),
             success: true,
             version: conn.version,
             cipher: conn.cipher,
@@ -324,7 +345,7 @@ async fn probe_impl(
         },
         Err(failure) => TlsObservation {
             destination,
-            sni: crate::http_common::wire_host(sni).to_string(),
+            sni: crate::http::common::wire_host(sni).to_string(),
             success: false,
             version: None,
             cipher: None,
@@ -338,7 +359,7 @@ async fn probe_impl(
 
 /// Build a rustls [`ServerName`] from a host string, supporting IP literals
 /// (bracketed or bare) and DNS hostnames.
-fn server_name(host: &str) -> Option<ServerName<'static>> {
+pub(crate) fn server_name(host: &str) -> Option<ServerName<'static>> {
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         return Some(ServerName::IpAddress(ip.into()));
@@ -387,14 +408,14 @@ const fn version_name(v: rustls::ProtocolVersion) -> &'static str {
 /// hex identifier for suites not in the table).
 const fn cipher_name(cs: rustls::CipherSuite) -> &'static str {
     use rustls::CipherSuite::{
-        TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
         TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
         TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
         TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
         TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA, TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384,
-        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256,
+        TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
     };
     match cs {
         TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256",
@@ -430,19 +451,14 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
     // human report, CSV cell or JSON consumer can receive a terminal escape.
     let subject = crate::report::escape_control_chars(&cert.subject().to_string());
     let issuer = crate::report::escape_control_chars(&cert.issuer().to_string());
-    let sans = cert
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .map(|san| {
-            san.value
-                .general_names
-                .iter()
-                .filter_map(|gn| general_name_string(gn))
-                .map(|s| crate::report::escape_control_chars(&s))
-                .collect()
-        })
-        .unwrap_or_default();
+    let sans = cert.subject_alternative_name().ok().flatten().map_or_default(|san| {
+        san.value
+            .general_names
+            .iter()
+            .filter_map(|gn| general_name_string(gn))
+            .map(|s| crate::report::escape_control_chars(&s))
+            .collect()
+    });
     Some(CertificateSummary {
         subject,
         issuer,
@@ -522,6 +538,24 @@ mod tests {
         // 2026-07-29T22:10:08Z
         assert!(format_utc(1_785_500_000).is_some());
         assert_eq!(format_utc(-1), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_sni_is_rejected_without_opening_a_tcp_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let obs = probe_insecure(addr, "not a host name", Duration::from_secs(2)).await;
+        assert!(!obs.success, "invalid SNI must fail: {obs:?}");
+        assert_eq!(
+            obs.failure.as_ref().map(|e| e.kind),
+            Some(FailureKind::Protocol),
+            "invalid SNI is a protocol/caller error: {obs:?}"
+        );
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("invalid SNI must not open a TCP connection, got {other:?}"),
+        }
     }
 
     #[test]

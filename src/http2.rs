@@ -5,9 +5,9 @@
 //! the HTTP/1.1 probe makes `HTTP/1.1 PASS / HTTP/2 FAIL` (and the reverse) a
 //! first-class, observable distinction.
 
-use crate::http_common::{
-    body_snippet_string, build_tls_observation, collect_response_headers, http_error, push_bounded_body,
-    BODY_SNIPPET_BYTES, MAX_BODY_BYTES,
+use crate::http::common::{
+    BODY_SNIPPET_BYTES, MAX_BODY_BYTES, body_snippet_string, build_tls_observation, collect_response_headers,
+    http_error, push_bounded_body,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError};
@@ -239,6 +239,12 @@ async fn probe_impl(
         protocol: Some("HTTP/2".to_string()),
         ..HttpObservation::base(destination, host, method, path)
     };
+    if let Err(message) = crate::http::common::validate_h2_h3_request_headers(headers) {
+        return base.with_failure(ProbeError {
+            kind: FailureKind::Protocol,
+            message,
+        });
+    }
 
     let conn = match crate::tls::connect_to(destination, host, crate::tls::ALPN_H2, timeout, mode, protocol).await {
         Ok(c) => c,
@@ -279,21 +285,23 @@ async fn probe_impl(
     // port probed (RFC 9113 §8.3.1) and host+port vhosting still routes.
     let uri = format!(
         "https://{}{path}",
-        crate::http_common::uri_authority_at(effective_host, destination.port())
+        crate::http::common::uri_authority_at(effective_host, destination.port())
     );
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("user-agent", "ip-tools")
-        .header("accept", "*/*");
+    let has_custom = |name: &str| headers.iter().any(|(header, _)| header.eq_ignore_ascii_case(name));
+    let mut builder = hyper::Request::builder().method(method).uri(uri);
+    if !has_custom("user-agent") {
+        builder = builder.header("user-agent", "ip-tools");
+    }
+    if !has_custom("accept") {
+        builder = builder.header("accept", "*/*");
+    }
     for (name, value) in headers {
-        // An explicit `content-length` header is skipped when a request body
-        // is present: the probe computes the length from the actual bytes and
-        // must be the single authority on it, otherwise a user-supplied value
-        // stacks a second `content-length` on the wire (RFC 9113 §8.3.1) and a
-        // mismatch with the sent bytes is a protocol violation servers reject.
-        if (custom_host.is_none() || !name.eq_ignore_ascii_case("host"))
-            && !(body.is_some() && name.eq_ignore_ascii_case("content-length"))
+        // An explicit `content-length` header is always skipped: the probe is
+        // the single authority for framing (computed from the actual body, or
+        // omitted when there is no body). Otherwise a user-supplied value either
+        // stacks a second header (RFC 9113 §8.3.1) or announces bytes that are
+        // never sent, hanging the server.
+        if (custom_host.is_none() || !name.eq_ignore_ascii_case("host")) && !name.eq_ignore_ascii_case("content-length")
         {
             builder = builder.header(*name, *value);
         }
@@ -316,28 +324,36 @@ async fn probe_impl(
     // send_request() returns (ResponseFuture, SendStream) synchronously; the
     // ResponseFuture then resolves to the response. With a body we keep the
     // stream open (end_of_stream=false), push the bytes via SendStream, then
-    // finish with trailers (END_STREAM). Without a body we end immediately.
+    // finish with END_STREAM. Without a body we end immediately.
     let ttfb_start = Instant::now();
     let (response_future, mut send_stream) = match send_request.send_request(request, body.is_none()) {
         Ok(pair) => pair,
         Err(e) => return base.with_failure(http_error("http/2 request", &e)),
     };
+    let mut send_error = None;
     if let Some(bytes) = body {
-        if let Err(e) = send_stream.send_data(bytes::Bytes::copy_from_slice(bytes), false) {
-            return base.with_failure(http_error("http/2 body send", &e));
-        }
-        if let Err(e) = send_stream.send_trailers(hyper::HeaderMap::new()) {
-            return base.with_failure(http_error("http/2 body finish", &e));
+        // Set END_STREAM on the final DATA frame instead of following it with
+        // an empty trailers HEADERS frame: trailers are optional, and some
+        // origin servers reject an empty trailers block.
+        if let Err(e) = send_stream.send_data(bytes::Bytes::copy_from_slice(bytes), true) {
+            // An origin may send an early response (e.g. 413) and reset the
+            // request stream with RST_STREAM(NO_ERROR) while the upload is
+            // still open. Do not discard a response that may already be
+            // queued: wait for the response first and only report the send
+            // error if no response arrives.
+            send_error = Some(http_error("http/2 body send", &e));
         }
     }
     let response = match tokio::time::timeout(timeout, response_future).await {
         Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => return base.with_failure(http_error("http/2 response", &e)),
+        Ok(Err(e)) => {
+            return base.with_failure(send_error.unwrap_or_else(|| http_error("http/2 response", &e)));
+        }
         Err(_) => {
-            return base.with_failure(ProbeError {
+            return base.with_failure(send_error.unwrap_or_else(|| ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("http/2 request to {destination} timed out after {timeout:?}"),
-            });
+            }));
         }
     };
     let ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
@@ -346,7 +362,7 @@ async fn probe_impl(
     let location = response
         .headers()
         .get(hyper::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
+        .and_then(crate::http::common::header_text)
         .map(str::to_string);
     let headers = collect_response_headers(response.headers());
 
@@ -361,17 +377,31 @@ async fn probe_impl(
     let mut body_capped = false;
     let mut snippet: Vec<u8> = Vec::with_capacity(BODY_SNIPPET_BYTES);
     let mut full_body: Vec<u8> = Vec::new();
-    // Whole-body-deadline: a slow-dripping body cannot stall past --timeout.
-    let deadline = tokio::time::Instant::now() + timeout;
+    // Whole-body budget: a slow-dripping body cannot stall past --timeout.
+    // Compute the remaining budget from elapsed time so a huge library
+    // `Duration` cannot overflow `Instant + timeout`.
+    let body_start = tokio::time::Instant::now();
     let mut cap_reached = false;
     loop {
-        let chunk = match tokio::time::timeout_at(deadline, body.data()).await {
+        let remaining = timeout.saturating_sub(body_start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let chunk = match tokio::time::timeout(remaining, body.data()).await {
             Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(e))) if e.is_reset() && e.reason() == Some(h2::Reason::NO_ERROR) && body.is_end_stream() => {
+                // A complete response (END_STREAM received) can be followed by
+                // RST_STREAM(NO_ERROR) to stop a request upload early; the
+                // response body is already complete.
+                ended = true;
+                break;
+            }
             Ok(Some(Err(e))) => {
                 return HttpObservation {
                     status: Some(status),
                     location: location.clone(),
                     headers: headers.clone(),
+                    body_snippet: body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len()),
                     ttfb_ms,
                     failure: Some(http_error("http/2 body", &e)),
                     ..base
@@ -415,10 +445,11 @@ async fn probe_impl(
     // Snapshot the probe latency before the optional file write: the capture
     // artifact is an output side effect, not part of the network round trip.
     let latency_ms = Some(start.elapsed().as_millis() as u64);
-    if let Some(path) = body_output {
-        if let Err(e) = crate::http_common::write_body_to_file(path, &full_body) {
-            eprintln!("Warning: could not write response body to {}: {e}", path.display());
-        }
+    if ended
+        && let Some(path) = body_output
+        && let Err(e) = crate::http::common::write_body_to_file(path, &full_body)
+    {
+        eprintln!("Warning: could not write response body to {}: {e}", path.display());
     }
     HttpObservation {
         status: Some(status),

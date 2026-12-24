@@ -46,7 +46,7 @@ impl FixtureServer {
     pub async fn start() -> Self {
         // rustls needs a default crypto provider; ring is the only selected
         // provider, so install it explicitly (idempotent).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls::ring_provider().install_default();
 
         let CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
@@ -60,22 +60,29 @@ impl FixtureServer {
         ));
 
         // TCP/TLS server cert (ALPN h2 + http/1.1).
-        let mut tls_server = rustls::ServerConfig::builder()
+        let mut tls_server = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key_der.clone_key())
             .expect("build TLS server config");
         tls_server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         // DNS-over-TLS server: a TLS listener that speaks raw RFC 7858 framing
-        // (no ALPN, no HTTP) and answers with the canned DNS response.
-        let mut dot_tls_server = rustls::ServerConfig::builder()
+        // with the standard ALPN protocol id `dot` and answers by echoing the
+        // query (id + question) around the canned answer section.
+        let mut dot_tls_server = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key_der.clone_key())
             .expect("build DoT TLS server config");
-        dot_tls_server.alpn_protocols = Vec::new();
+        dot_tls_server.alpn_protocols = vec![b"dot".to_vec()];
 
         // QUIC server cert (ALPN h3).
-        let mut quic_rustls = rustls::ServerConfig::builder()
+        let mut quic_rustls = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports default TLS versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key_der)
             .expect("build QUIC server config");
@@ -110,12 +117,13 @@ impl FixtureServer {
 
         let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_server));
         let dot_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(dot_tls_server));
+        let counters = Arc::new(FixtureCounters::default());
 
         let handles = vec![
-            tokio::spawn(run_tcp_server(tcp_listener, tls_acceptor)),
+            tokio::spawn(run_tcp_server(tcp_listener, tls_acceptor, counters.clone())),
             tokio::spawn(run_plain_http_server(plain_listener)),
             tokio::spawn(run_dot_server(dot_listener, dot_acceptor)),
-            tokio::spawn(run_quic_server(quic_endpoint)),
+            tokio::spawn(run_quic_server(quic_endpoint, counters)),
             tokio::spawn(run_stalled_quic_server(stalled_endpoint)),
         ];
 
@@ -189,6 +197,14 @@ enum FixtureRoute {
     /// Alternate fast / slow responses (stable 200 status) so a repeated HTTP
     /// probe observes a long latency tail on an otherwise healthy path.
     SlowFlap,
+    /// HTTP/3 sends a `103 Early Hints` interim response before the final 200.
+    EarlyHints,
+    /// HTTP/3 declares 10 bytes but ends the stream after 3.
+    TruncatedLength,
+    /// HTTP/3 declares 3 bytes but sends 6.
+    OverlongLength,
+    /// HTTP/3 replies 413 immediately without reading the request body.
+    EarlyResponse,
 }
 
 /// Size of the oversized body served for [`FixtureRoute::LargeBody`] — larger
@@ -196,19 +212,21 @@ enum FixtureRoute {
 /// `bytes::Bytes` needs a runtime buffer, so this is built per request.
 const LARGE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Request counter for the [`FixtureRoute::Flap`] route: alternates the HTTP
-/// status (200/503) so repeated probes observe status flapping.
-static FLAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Separate counter for the QUIC flap arm so the two servers' alternations
-/// do not desynchronize.
-static QUIC_FLAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Request counter for the [`FixtureRoute::SlowFlap`] route: responds fast
-/// twice then slow once (mod 3), so **any** three consecutive requests (the
-/// `diagnose` HTTP repeat) always contain two fast and one slow sample — a
-/// deterministic bimodal latency tail with a stable 200 status.
-static SLOWFLAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Separate counter for the QUIC slow-flap arm.
-static QUIC_SLOWFLAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per-fixture request counters for the flapping routes. Keeping these on the
+/// fixture instance (rather than process-global statics) prevents tests that
+/// run in parallel in the same binary from interleaving each other's
+/// 200/503 or fast/slow sequences.
+#[derive(Default)]
+struct FixtureCounters {
+    /// Alternates TCP HTTP status (200/503).
+    flap: std::sync::atomic::AtomicUsize,
+    /// Separate QUIC flap counter so the two transports do not desynchronize.
+    quic_flap: std::sync::atomic::AtomicUsize,
+    /// Fast-fast-slow (mod 3) TCP latency pattern.
+    slow_flap: std::sync::atomic::AtomicUsize,
+    /// Separate QUIC latency pattern counter.
+    quic_slow_flap: std::sync::atomic::AtomicUsize,
+}
 
 /// Strip the port (and any IPv6 brackets) from a `Host` header value, so the
 /// host-keyed routes match whether or not the probe named its non-default
@@ -224,10 +242,11 @@ fn host_header_bare(value: &str) -> &str {
     }
     // A single trailing `:port` on a hostname/IPv4 is dropped; a bare IPv6
     // literal (multiple colons) passes through untouched.
-    if let Some((host, port)) = value.rsplit_once(':') {
-        if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
-            return host;
-        }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return host;
     }
     value
 }
@@ -261,6 +280,10 @@ fn route_for(req: &hyper::Request<impl Sized>) -> FixtureRoute {
         "quiesce.invalid" => FixtureRoute::Quiesce,
         "flap.invalid" => FixtureRoute::Flap,
         "slowflap.invalid" => FixtureRoute::SlowFlap,
+        "earlyhints.invalid" => FixtureRoute::EarlyHints,
+        "shortbody.invalid" => FixtureRoute::TruncatedLength,
+        "longbody.invalid" => FixtureRoute::OverlongLength,
+        "early.invalid" => FixtureRoute::EarlyResponse,
         _ => FixtureRoute::Normal,
     }
 }
@@ -379,184 +402,214 @@ const DOH_NXDOMAIN_RESPONSE: &[u8] = &[
 /// Accept TLS connections and serve HTTP/1.1 or HTTP/2 chosen by negotiated
 /// ALPN.
 #[allow(clippy::too_many_lines)] // one hand-written arm per fixture route is clearest inline
-async fn run_tcp_server(listener: tokio::net::TcpListener, acceptor: tokio_rustls::TlsAcceptor) {
+async fn run_tcp_server(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    counters: Arc<FixtureCounters>,
+) {
     loop {
         let Ok((tcp, _peer)) = listener.accept().await else {
             continue;
         };
         let acceptor = acceptor.clone();
+        let counters = counters.clone();
         tokio::spawn(async move {
             let Ok(tls) = acceptor.accept(tcp).await else {
                 return;
             };
             let negotiated_h2 = tls.get_ref().1.alpn_protocol().is_some_and(|a| a == b"h2");
             let io = hyper_util::rt::TokioIo::new(tls);
-            let service = hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
-                // Every branch boxes its body so one concrete type serves all
-                // routes (the custom `StalledBody` included).
-                use http_body_util::BodyExt as _;
-                if req.uri().path().starts_with("/dns-query") {
-                    // Serve a canned DNS-over-HTTPS response (RFC 8484): one
-                    // question echoed (host.example IN A) plus two answers
-                    // (A 192.0.2.77, AAAA 2001:db8::77) using a compression
-                    // pointer to the question name.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_RESPONSE)).boxed())
-                        .expect("static doh response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                if req.uri().path().starts_with("/dns-ptr-query") {
-                    // Serve a canned DNS-over-HTTPS reverse-lookup (PTR)
-                    // response addressing `192.0.2.77` with `host.example`.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_PTR_RESPONSE)).boxed())
-                        .expect("static doh ptr response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                if req.uri().path().starts_with("/dns-empty") {
-                    // Serve a canned NODATA answer (NOERROR, zero answers):
-                    // the host exists but has no records of the queried type.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_EMPTY_RESPONSE)).boxed())
-                        .expect("static doh empty response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                if req.uri().path().starts_with("/dns-cname") {
-                    // Serve a canned CNAME-only answer (NOERROR, one CNAME,
-                    // no A/AAAA): the name exists and aliases `target.example`
-                    // but the responder did not chase the chain, so the report
-                    // must say so rather than claim plain NODATA.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_CNAME_RESPONSE)).boxed())
-                        .expect("static doh cname response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                if req.uri().path().starts_with("/dns-escape") {
-                    // Serve a canned CNAME whose target embeds a raw ANSI ESC
-                    // byte: the wire decoder passes it through, and the report
-                    // must escape it (terminal/CSV safety), not emit it live.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_ESCAPE_RESPONSE)).boxed())
-                        .expect("static doh escape response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                if req.uri().path().starts_with("/dns-nxdomain") {
-                    // Serve a canned NXDOMAIN answer (rcode 3, zero answers):
-                    // the name does not exist. The DoH wire path must surface
-                    // this as `answered NXDomain`, never zero-records success.
-                    let resp = hyper::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/dns-message")
-                        .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_NXDOMAIN_RESPONSE)).boxed())
-                        .expect("static doh nxdomain response");
-                    return Ok::<_, std::convert::Infallible>(resp);
-                }
-                match route_for(&req) {
-                    FixtureRoute::Redirect => {
-                        // A 302 must be *recorded* by the probes (status +
-                        // `Location`), never followed.
+            let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let counters = Arc::clone(&counters);
+                async move {
+                    // Every branch boxes its body so one concrete type serves all
+                    // routes (the custom `StalledBody` included).
+                    use http_body_util::BodyExt as _;
+                    if req.uri().path().starts_with("/dns-query") {
+                        // Serve a DNS-over-HTTPS response (RFC 8484): echo the
+                        // query's id + question (so wire-path response matching
+                        // is exercised) around the canned A + AAAA answer section.
+                        let sent = doh_body_for_request(&req, DOH_RESPONSE);
                         let resp = hyper::Response::builder()
-                            .status(302)
-                            .header("location", "https://redirect.invalid/landed")
-                            .body(http_body_util::Full::new(bytes::Bytes::from_static(b"")).boxed())
-                            .expect("static redirect response");
-                        Ok::<_, std::convert::Infallible>(resp)
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh response");
+                        return Ok::<_, std::convert::Infallible>(resp);
                     }
-                    FixtureRoute::LargeBody => Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                        http_body_util::Full::new(bytes::Bytes::from(vec![b'x'; LARGE_BODY_BYTES])).boxed(),
-                    )),
-                    // Over TCP the quiescent route behaves like a stalled body
-                    // (headers, then the response never completes); the
-                    // never-respond case itself is only exercised over h3.
-                    FixtureRoute::StalledBody | FixtureRoute::Quiesce => {
-                        Ok::<_, std::convert::Infallible>(hyper::Response::new(StalledBody { sent: false }.boxed()))
+                    if req.uri().path().starts_with("/dns-created") {
+                        // RFC 8484 accepts any 2xx success status with a valid
+                        // DNS message, not only 200.
+                        let sent = doh_body_for_request(&req, DOH_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(203)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh 203 response");
+                        return Ok::<_, std::convert::Infallible>(resp);
                     }
-                    FixtureRoute::MarkerPresent => Ok::<_, std::convert::Infallible>(
-                        hyper::Response::builder()
-                            .status(202)
-                            .body(http_body_util::Full::new(bytes::Bytes::from_static(b"marker")).boxed())
-                            .expect("static marker response"),
-                    ),
-                    FixtureRoute::Flap => {
-                        // Alternate 200/503 per request so a repeated HTTP
-                        // probe observes status flapping on a transport-healthy
-                        // path. NOT shared with the QUIC server (that path has
-                        // its own handler below and would skew the counter).
-                        let status = if FLAP_COUNT
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            .is_multiple_of(2)
-                        {
-                            200
-                        } else {
-                            503
-                        };
-                        Ok::<_, std::convert::Infallible>(
+                    if req.uri().path().starts_with("/dns-wrong-id") {
+                        // Deliberately return a mismatched transaction id to
+                        // exercise wire response-to-query validation.
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_RESPONSE)).boxed())
+                            .expect("doh wrong id response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    if req.uri().path().starts_with("/dns-ptr-query") {
+                        // Echo the reverse-zone question around the canned PTR answer.
+                        let sent = doh_body_for_request(&req, DOH_PTR_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh ptr response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    if req.uri().path().starts_with("/dns-empty") {
+                        // Echo the question around an empty NODATA answer section.
+                        let sent = doh_body_for_request(&req, DOH_EMPTY_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh empty response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    if req.uri().path().starts_with("/dns-cname") {
+                        // Echo the question around the canned CNAME-only answer.
+                        let sent = doh_body_for_request(&req, DOH_CNAME_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh cname response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    if req.uri().path().starts_with("/dns-escape") {
+                        // Echo the question around the canned ESC-bearing CNAME.
+                        let sent = doh_body_for_request(&req, DOH_ESCAPE_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh escape response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    if req.uri().path().starts_with("/dns-nxdomain") {
+                        // Echo the question around the canned NXDOMAIN header/body.
+                        let sent = doh_body_for_request(&req, DOH_NXDOMAIN_RESPONSE);
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
+                            .expect("doh nxdomain response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    match route_for(&req) {
+                        FixtureRoute::Redirect => {
+                            // A 302 must be *recorded* by the probes (status +
+                            // `Location`), never followed.
+                            let resp = hyper::Response::builder()
+                                .status(302)
+                                .header("location", "https://redirect.invalid/landed")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"")).boxed())
+                                .expect("static redirect response");
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                        FixtureRoute::LargeBody => Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(bytes::Bytes::from(vec![b'x'; LARGE_BODY_BYTES])).boxed(),
+                        )),
+                        // Over TCP the quiescent route behaves like a stalled body
+                        // (headers, then the response never completes); the
+                        // never-respond case itself is only exercised over h3.
+                        FixtureRoute::StalledBody | FixtureRoute::Quiesce => {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(StalledBody { sent: false }.boxed()))
+                        }
+                        FixtureRoute::MarkerPresent => Ok::<_, std::convert::Infallible>(
                             hyper::Response::builder()
-                                .status(status)
-                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"flap")).boxed())
-                                .expect("static flap response"),
-                        )
-                    }
-                    FixtureRoute::SlowFlap => {
-                        // Keep the status 200 with a fast-fast-slow (mod 3)
-                        // pattern so ANY three consecutive requests (the
-                        // `diagnose` HTTP repeat) yield two fast + one slow
-                        // sample — a deterministic bimodal latency tail on an
-                        // otherwise transport/status-healthy path. NOT shared
-                        // with the QUIC server (see its own arm).
-                        if SLOWFLAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 == 2 {
-                            // Every third request waits ~120 ms before
-                            // answering, creating a slow tail sample well
-                            // above the fast median.
-                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                .status(202)
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"marker")).boxed())
+                                .expect("static marker response"),
+                        ),
+                        FixtureRoute::Flap => {
+                            // Alternate 200/503 per request so a repeated HTTP
+                            // probe observes status flapping on a transport-healthy
+                            // path. NOT shared with the QUIC server (that path has
+                            // its own handler below and would skew the counter).
+                            let status = if counters
+                                .flap
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                .is_multiple_of(2)
+                            {
+                                200
+                            } else {
+                                503
+                            };
                             Ok::<_, std::convert::Infallible>(
                                 hyper::Response::builder()
-                                    .status(200)
-                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(b"slow")).boxed())
-                                    .expect("static slow response"),
-                            )
-                        } else {
-                            // Immediately answer with a small body.
-                            Ok::<_, std::convert::Infallible>(
-                                hyper::Response::builder()
-                                    .status(200)
-                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(b"fast")).boxed())
-                                    .expect("static fast response"),
+                                    .status(status)
+                                    .body(http_body_util::Full::new(bytes::Bytes::from_static(b"flap")).boxed())
+                                    .expect("static flap response"),
                             )
                         }
-                    }
-                    FixtureRoute::BodyEcho => {
-                        // Read the request body and echo it back, proving a
-                        // `--body` actually reached the server on the wire.
-                        let body = http_body_util::BodyExt::collect(req.into_body()).await;
-                        let bytes = body.map(http_body_util::Collected::to_bytes).unwrap_or_default();
-                        Ok::<_, std::convert::Infallible>(
-                            hyper::Response::builder()
+                        FixtureRoute::SlowFlap => {
+                            // Keep the status 200 with a fast-fast-slow (mod 3)
+                            // pattern so ANY three consecutive requests (the
+                            // `diagnose` HTTP repeat) yield two fast + one slow
+                            // sample — a deterministic bimodal latency tail on an
+                            // otherwise transport/status-healthy path. NOT shared
+                            // with the QUIC server (see its own arm).
+                            if counters.slow_flap.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 == 2 {
+                                // Every third request waits ~120 ms before
+                                // answering, creating a slow tail sample well
+                                // above the fast median.
+                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(http_body_util::Full::new(bytes::Bytes::from_static(b"slow")).boxed())
+                                        .expect("static slow response"),
+                                )
+                            } else {
+                                // Immediately answer with a small body.
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(http_body_util::Full::new(bytes::Bytes::from_static(b"fast")).boxed())
+                                        .expect("static fast response"),
+                                )
+                            }
+                        }
+                        FixtureRoute::BodyEcho => {
+                            // Read the request body and echo it back, proving a
+                            // `--body` actually reached the server on the wire.
+                            let body = http_body_util::BodyExt::collect(req.into_body()).await;
+                            let bytes = body.map_or_default(http_body_util::Collected::to_bytes);
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/plain")
+                                    .body(http_body_util::Full::new(bytes).boxed())
+                                    .expect("static echo response"),
+                            )
+                        }
+                        FixtureRoute::Normal
+                        | FixtureRoute::EarlyHints
+                        | FixtureRoute::TruncatedLength
+                        | FixtureRoute::OverlongLength
+                        | FixtureRoute::EarlyResponse => {
+                            // A `server` response header lets tests assert that
+                            // response headers are recorded on the wire.
+                            let response = hyper::Response::builder()
                                 .status(200)
-                                .header("content-type", "text/plain")
-                                .body(http_body_util::Full::new(bytes).boxed())
-                                .expect("static echo response"),
-                        )
-                    }
-                    FixtureRoute::Normal => {
-                        // A `server` response header lets tests assert that
-                        // response headers are recorded on the wire.
-                        let response = hyper::Response::builder()
-                            .status(200)
-                            .header("server", "ip-tools-fixture")
-                            .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")).boxed())
-                            .expect("static ok response");
-                        Ok::<_, std::convert::Infallible>(response)
+                                .header("server", "ip-tools-fixture")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")).boxed())
+                                .expect("static ok response");
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
                     }
                 }
             });
@@ -599,7 +652,7 @@ async fn run_plain_http_server(listener: tokio::net::TcpListener) {
                     }
                     FixtureRoute::BodyEcho => {
                         let body = http_body_util::BodyExt::collect(req.into_body()).await;
-                        let bytes = body.map(http_body_util::Collected::to_bytes).unwrap_or_default();
+                        let bytes = body.map_or_default(http_body_util::Collected::to_bytes);
                         Ok::<_, std::convert::Infallible>(
                             hyper::Response::builder()
                                 .status(200)
@@ -630,8 +683,99 @@ async fn run_plain_http_server(listener: tokio::net::TcpListener) {
     }
 }
 
+/// Return the end offset (past QTYPE/QCLASS) of the first question in a DNS
+/// wire message, or `None` if the name/question is truncated or malformed.
+fn dns_question_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let mut pos = 12usize;
+    loop {
+        let b = *bytes.get(pos)?;
+        if b == 0 {
+            pos += 1;
+            break;
+        }
+        if b & 0xC0 == 0xC0 {
+            pos = pos.checked_add(2)?;
+            if pos > bytes.len() {
+                return None;
+            }
+            break;
+        }
+        let len = usize::from(b);
+        if len > 63 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    let end = pos.checked_add(4)?;
+    (end <= bytes.len()).then_some(end)
+}
+
+/// Build a DNS response that echoes `query`'s transaction id and question
+/// around `template`'s answer section (header flags and answer section).
+fn dns_response_for_query(query: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let query_end = dns_question_end(query)?;
+    let template_end = dns_question_end(template)?;
+    let mut out = Vec::with_capacity(12 + (query_end - 12) + (template.len() - template_end));
+    out.extend_from_slice(&query[..2]); // matching transaction id
+    out.extend_from_slice(&template[2..4]); // flags incl. rcode
+    out.extend_from_slice(&[0, 1]); // QDCOUNT = 1
+    out.extend_from_slice(&template[6..8]); // ANCOUNT from template
+    out.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT, ARCOUNT
+    out.extend_from_slice(&query[12..query_end]); // echo question verbatim
+    out.extend_from_slice(&template[template_end..]); // answer section
+    Some(out)
+}
+
+/// Decode a base64url (unpadded, RFC 4648 §5) query parameter value.
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Decode a `DoH` fixture GET's `dns=` query parameter and build the response
+/// around `template`; the generic HTTP fixture test hitting `/dns-query`
+/// without a DNS query gets the static template unchanged.
+fn doh_body_for_request(req: &hyper::Request<hyper::body::Incoming>, template: &'static [u8]) -> Vec<u8> {
+    let query = req
+        .uri()
+        .query()
+        .and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("dns="))
+                .and_then(base64url_decode)
+        })
+        .and_then(|message| dns_response_for_query(&message, template));
+    query.unwrap_or_else(|| template.to_vec())
+}
+
 /// Accept TLS connections and speak raw DNS-over-TLS (RFC 7858): read a
-/// 2-byte length-prefixed query and answer with the canned DNS response.
+/// 2-byte length-prefixed query and answer with a matching DNS response.
 async fn run_dot_server(listener: tokio::net::TcpListener, acceptor: tokio_rustls::TlsAcceptor) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     loop {
@@ -643,28 +787,34 @@ async fn run_dot_server(listener: tokio::net::TcpListener, acceptor: tokio_rustl
             let Ok(mut tls) = acceptor.accept(tcp).await else {
                 return;
             };
-            // Answer every incoming query (regardless of its id/question)
-            // with the canned response, length-prefixed. The client parses
-            // the answer section structurally, so a fixed reply is enough.
-            let mut wire = Vec::with_capacity(2 + DOH_RESPONSE.len());
-            wire.extend_from_slice(&(DOH_RESPONSE.len() as u16).to_be_bytes());
-            wire.extend_from_slice(DOH_RESPONSE);
+            // Require the standard DoT ALPN so a client that omits the `dot`
+            // offer fails here instead of passing by accident.
+            if tls.get_ref().1.alpn_protocol().is_none_or(|p| p != b"dot".as_slice()) {
+                return;
+            }
             let mut buf = [0u8; 2];
-            // Read one query then reply; a client that leaks a query just
-            // causes this task to stall harmlessly until the client times out.
+            // Read one query, echo its id + question around the canned answer
+            // section, and reply; a client that leaks a query just causes this
+            // task to stall harmlessly until the client times out.
             let _ = AsyncReadExt::read_exact(&mut tls, &mut buf).await;
             let len = u16::from_be_bytes(buf) as usize;
             let mut query = vec![0u8; len];
             let _ = AsyncReadExt::read_exact(&mut tls, &mut query).await;
+            let Some(response) = dns_response_for_query(&query, DOH_RESPONSE) else {
+                return;
+            };
+            let mut wire = Vec::with_capacity(2 + response.len());
+            wire.extend_from_slice(&(response.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&response);
             let _ = AsyncWriteExt::write_all(&mut tls, &wire).await;
         });
     }
 }
 
 /// Accept QUIC connections and serve HTTP/3 (`200 ok` per request).
-async fn run_quic_server(endpoint: quinn::Endpoint) {
+async fn run_quic_server(endpoint: quinn::Endpoint, counters: Arc<FixtureCounters>) {
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(serve_quic_connection(incoming));
+        tokio::spawn(serve_quic_connection(incoming, Arc::clone(&counters)));
     }
 }
 
@@ -683,7 +833,7 @@ async fn run_stalled_quic_server(endpoint: quinn::Endpoint) {
 }
 
 #[allow(clippy::too_many_lines)] // one hand-written arm per fixture route is clearest inline
-async fn serve_quic_connection(incoming: quinn::Incoming) {
+async fn serve_quic_connection(incoming: quinn::Incoming, counters: Arc<FixtureCounters>) {
     let Ok(conn) = incoming.await else {
         return;
     };
@@ -788,7 +938,8 @@ async fn serve_quic_connection(incoming: quinn::Incoming) {
                 let _ = stream.finish().await;
             }
             FixtureRoute::Flap => {
-                let status = if QUIC_FLAP_COUNT
+                let status = if counters
+                    .quic_flap
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .is_multiple_of(2)
                 {
@@ -802,9 +953,62 @@ async fn serve_quic_connection(incoming: quinn::Incoming) {
                 }
                 let _ = stream.finish().await;
             }
+            FixtureRoute::EarlyHints => {
+                let interim = hyper::Response::builder().status(103).body(()).expect("status 103");
+                if stream.send_response(interim).await.is_err() {
+                    return;
+                }
+                let response = hyper::Response::builder().status(200).body(()).expect("status 200");
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+                if stream.send_data(bytes::Bytes::from_static(b"final")).await.is_err() {
+                    return;
+                }
+                let _ = stream.finish().await;
+            }
+            FixtureRoute::TruncatedLength => {
+                let response = hyper::Response::builder()
+                    .status(200)
+                    .header("content-length", "10")
+                    .body(())
+                    .expect("status 200");
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+                let _ = stream.send_data(bytes::Bytes::from_static(b"abc")).await;
+                let _ = stream.finish().await;
+            }
+            FixtureRoute::EarlyResponse => {
+                // Reply immediately without consuming the request body. A
+                // client that serializes the whole upload before reading the
+                // response would stall on QUIC flow control and time out.
+                let response = hyper::Response::builder().status(413).body(()).expect("status 413");
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+                let _ = stream.finish().await;
+            }
+            FixtureRoute::OverlongLength => {
+                let response = hyper::Response::builder()
+                    .status(200)
+                    .header("content-length", "3")
+                    .body(())
+                    .expect("status 200");
+                if stream.send_response(response).await.is_err() {
+                    return;
+                }
+                let _ = stream.send_data(bytes::Bytes::from_static(b"abcdef")).await;
+                let _ = stream.finish().await;
+            }
             FixtureRoute::SlowFlap => {
                 // fast-fast-slow (mod 3) for the same deterministic tail.
-                if QUIC_SLOWFLAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 == 2 {
+                if counters
+                    .quic_slow_flap
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % 3
+                    == 2
+                {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 }
                 let response = hyper::Response::builder().status(200).body(()).expect("status 200");

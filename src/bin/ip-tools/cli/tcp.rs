@@ -20,7 +20,7 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
         eprintln!(
             "Error: --insecure does not apply to tcp (no TLS handshake); it only disables --doh/--dot endpoint certificate checks"
         );
-        return ExitCode::FAILURE;
+        return ExitCode::from(2);
     }
     run_probe_flow(
         sub_m,

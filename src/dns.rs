@@ -7,12 +7,12 @@
 //! engine decides and considers GeoDNS/CDN/ECS/etc. as alternatives.
 
 use crate::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, FailureKind, ProbeError, ResolverKind};
+use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
     ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig, ResolverOpts,
 };
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
-use hickory_resolver::TokioResolver;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
@@ -28,10 +28,21 @@ use std::time::{Duration, Instant};
 pub struct DnsClient {
     /// System-configured resolver, when it could be constructed.
     system: Option<TokioResolver>,
-    /// Custom resolvers keyed by their socket address.
-    custom: HashMap<SocketAddr, TokioResolver>,
+    /// Custom resolver pairs keyed by their socket address: UDP is tried
+    /// first, with a TCP fallback for blocked/truncated UDP.
+    custom: HashMap<SocketAddr, CustomResolvers>,
     /// Per-attempt timeout applied as a hard wall-clock bound.
     timeout: Duration,
+}
+
+/// A custom server's UDP and TCP resolver views. Keeping them as separate
+/// single-transport resolvers lets the client explicitly fall back to TCP
+/// when UDP is filtered, times out, or returns a truncated answer; hickory's
+/// `try_tcp_on_error` option is not consulted by its 0.26 pool.
+#[derive(Clone)]
+struct CustomResolvers {
+    udp: TokioResolver,
+    tcp: TokioResolver,
 }
 
 impl DnsClient {
@@ -62,17 +73,23 @@ impl DnsClient {
 
         let mut custom = HashMap::with_capacity(custom_servers.len());
         for &server in custom_servers {
-            let config = ResolverConfig::from_parts(None, Vec::new(), vec![name_server_config(server)]);
-            let mut resolver = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
-            apply_options(resolver.options_mut());
-            // An explicit `--server` must answer from the wire, not from the
-            // local `/etc/hosts` table: otherwise a hosts-file name (`ubuntu`)
-            // would silently return the system entry for every configured
-            // resolver without sending a query. The system resolver keeps its
-            // hosts-file behavior (below).
-            resolver.options_mut().use_hosts_file = ResolveHosts::Never;
-            if let Ok(resolver) = resolver.build() {
-                custom.insert(server, resolver);
+            let config_for = |protocol: ProtocolConfig| {
+                ResolverConfig::from_parts(None, Vec::new(), vec![name_server_config(server, protocol)])
+            };
+            let build = |protocol: ProtocolConfig| -> Option<TokioResolver> {
+                let mut resolver =
+                    TokioResolver::builder_with_config(config_for(protocol), TokioRuntimeProvider::default());
+                apply_options(resolver.options_mut());
+                // An explicit `--server` must answer from the wire, not from
+                // the local `/etc/hosts` table: otherwise a hosts-file name
+                // (`ubuntu`) would silently return the system entry for every
+                // configured resolver without sending a query. The system
+                // resolver keeps its hosts-file behavior (below).
+                resolver.options_mut().use_hosts_file = ResolveHosts::Never;
+                resolver.build().ok()
+            };
+            if let (Some(udp), Some(tcp)) = (build(ProtocolConfig::Udp), build(ProtocolConfig::Tcp)) {
+                custom.insert(server, CustomResolvers { udp, tcp });
             }
         }
 
@@ -98,11 +115,11 @@ impl DnsClient {
                 record_type,
             ));
         }
-        for (&server, resolver) in &self.custom {
-            tasks.spawn(query(
-                resolver.clone(),
+        for (&server, resolvers) in &self.custom {
+            tasks.spawn(query_custom(
+                server,
+                resolvers.clone(),
                 self.timeout,
-                ResolverKind::Custom(server),
                 host.to_string(),
                 record_type,
             ));
@@ -212,17 +229,32 @@ pub fn aggregate_repeat(bucket: &[DnsObservation], record_type: DnsRecordType, a
     let mut latency = crate::model::LatencyStats::default();
     let mut failures: HashMap<FailureKind, usize> = HashMap::new();
     let mut successes = 0usize;
+    let mut failed = 0usize;
     let mut min_ttl: Option<u32> = None;
     for obs in bucket {
-        if let Some(t) = obs.ttl {
-            min_ttl = Some(min_ttl.map_or(t, |m| m.min(t)));
-        }
         if let Some(ms) = obs.latency_ms {
             successes += 1;
             latency.push(ms);
-        } else if let Some(err) = &obs.error {
-            *failures.entry(err.kind).or_default() += 1;
+            if let Some(t) = obs.ttl {
+                min_ttl = Some(min_ttl.map_or(t, |m| m.min(t)));
+            }
+        } else {
+            failed += 1;
+            let kind = obs.error.as_ref().map_or(FailureKind::Unknown, |err| err.kind);
+            *failures.entry(kind).or_default() += 1;
         }
+    }
+    // Keep the documented invariant `successes + failures == attempts` and
+    // `sum(failure_counts) == failures`, even for a library caller whose
+    // explicitly passed `attempts` exceeds the observations supplied (count
+    // the unobserved attempts as Unknown failures) or is smaller than the
+    // bucket (never report success_rate > 1).
+    let accounted = successes + failed;
+    let attempts = attempts.max(accounted);
+    let unobserved = attempts - accounted;
+    if unobserved > 0 {
+        failed += unobserved;
+        *failures.entry(FailureKind::Unknown).or_default() += unobserved;
     }
     let mut failure_counts: Vec<crate::model::FailureCount> = failures
         .into_iter()
@@ -239,7 +271,7 @@ pub fn aggregate_repeat(bucket: &[DnsObservation], record_type: DnsRecordType, a
         record_type,
         attempts,
         successes,
-        failures: attempts.saturating_sub(successes),
+        failures: failed,
         success_rate: if attempts == 0 {
             0.0
         } else {
@@ -251,31 +283,24 @@ pub fn aggregate_repeat(bucket: &[DnsObservation], record_type: DnsRecordType, a
     }
 }
 
-/// Build a [`NameServerConfig`] for `server` speaking UDP and TCP.
+/// Build a single-transport [`NameServerConfig`] for `server`.
 ///
 /// hickory 0.26 keeps `ConnectionConfig::port` public but declares the struct
 /// `#[non_exhaustive]`, so a non-default port cannot be expressed with a struct
 /// literal: the provided constructors all fix the protocol's default port (53).
 /// For other ports the config is therefore round-tripped through the crate's
 /// own serde schema (the port field is patchable there).
-fn name_server_config(server: SocketAddr) -> NameServerConfig {
+fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -> NameServerConfig {
     let ip = server.ip();
     let port = server.port();
-    let connection = |protocol: ProtocolConfig| -> ConnectionConfig {
-        if port == 53 {
-            ConnectionConfig::new(protocol)
-        } else {
-            let mut cfg =
-                serde_json::to_value(ConnectionConfig::new(protocol)).expect("predefined DNS config serializes");
-            cfg["port"] = serde_json::json!(port);
-            serde_json::from_value(cfg).expect("predefined DNS config deserializes")
-        }
+    let connection = if port == 53 {
+        ConnectionConfig::new(protocol)
+    } else {
+        let mut cfg = serde_json::to_value(ConnectionConfig::new(protocol)).expect("predefined DNS config serializes");
+        cfg["port"] = serde_json::json!(port);
+        serde_json::from_value(cfg).expect("predefined DNS config deserializes")
     };
-    NameServerConfig::new(
-        ip,
-        true,
-        vec![connection(ProtocolConfig::Udp), connection(ProtocolConfig::Tcp)],
-    )
+    NameServerConfig::new(ip, true, vec![connection])
 }
 
 /// Perform a single bounded DNS query and build its observation.
@@ -295,10 +320,7 @@ async fn query(
             None,
             Vec::new(),
             None,
-            Some(ProbeError {
-                kind: FailureKind::Dns,
-                message: lookup_error_message(&host, record_type, &e),
-            }),
+            Some(net_error_probe_error(&host, record_type, timeout, &e)),
         ),
         Err(_elapsed) => (
             None,
@@ -319,6 +341,109 @@ async fn query(
         ttl,
         records,
         error,
+    }
+}
+
+/// Whether a UDP query error is a transport/truncation problem that should
+/// trigger a TCP retry, rather than a real DNS response (NXDOMAIN/NODATA/etc.).
+fn should_fallback_to_tcp(err: &hickory_resolver::net::NetError) -> bool {
+    err.is_transport_error()
+        || matches!(
+            err,
+            hickory_resolver::net::NetError::Truncated
+                | hickory_resolver::net::NetError::QueryCaseMismatch
+                | hickory_resolver::net::NetError::Busy
+        )
+}
+
+/// Query one custom server, trying UDP first and falling back to TCP when UDP
+/// is blocked, times out, or returns a truncated/non-answer transport error.
+/// The whole operation remains bounded by `timeout`; the UDP phase gets at
+/// most half of it so TCP has a usable remaining budget.
+async fn query_custom(
+    server: SocketAddr,
+    resolvers: CustomResolvers,
+    timeout: Duration,
+    host: String,
+    record_type: DnsRecordType,
+) -> DnsObservation {
+    let start = Instant::now();
+    let make = |latency_ms, records, ttl, error| DnsObservation {
+        hostname: host.clone(),
+        resolver: ResolverKind::Custom(server),
+        record_type,
+        records,
+        ttl,
+        latency_ms,
+        error,
+    };
+    let udp_budget = timeout / 2;
+    match tokio::time::timeout(udp_budget, resolver_lookup(&resolvers.udp, &host, record_type)).await {
+        Ok(Ok((records, ttl))) => {
+            return make(Some(start.elapsed().as_millis() as u64), records, ttl, None);
+        }
+        Ok(Err(err)) if !should_fallback_to_tcp(&err) => {
+            return make(
+                None,
+                Vec::new(),
+                None,
+                Some(net_error_probe_error(&host, record_type, timeout, &err)),
+            );
+        }
+        // UDP transport/truncation failure or timeout: try TCP below.
+        Ok(Err(_)) | Err(_) => {}
+    }
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return make(
+            None,
+            Vec::new(),
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+            }),
+        );
+    }
+    match tokio::time::timeout(remaining, resolver_lookup(&resolvers.tcp, &host, record_type)).await {
+        Ok(Ok((records, ttl))) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        Ok(Err(err)) => make(
+            None,
+            Vec::new(),
+            None,
+            Some(net_error_probe_error(&host, record_type, timeout, &err)),
+        ),
+        Err(_) => make(
+            None,
+            Vec::new(),
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+            }),
+        ),
+    }
+}
+
+/// Convert a hickory resolver failure into our classified [`ProbeError`];
+/// hickory's own timeout is reported as `Timeout` rather than a DNS response
+/// failure, matching the wire DoH/DoT paths.
+fn net_error_probe_error(
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    err: &hickory_resolver::net::NetError,
+) -> ProbeError {
+    if matches!(err, hickory_resolver::net::NetError::Timeout) {
+        ProbeError {
+            kind: FailureKind::Timeout,
+            message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+        }
+    } else {
+        ProbeError {
+            kind: FailureKind::Dns,
+            message: lookup_error_message(host, record_type, err),
+        }
     }
 }
 
@@ -477,23 +602,29 @@ pub async fn doh_query(
         Ok(p) => p,
         Err(msg) => return fail(FailureKind::Other, msg),
     };
-    let ip = match resolve_endpoint_host(&ehost, timeout).await {
-        Ok(ip) => ip,
-        Err(msg) => return fail(FailureKind::Dns, msg),
-    };
+    // Build and validate the DNS question before touching the network: a
+    // malformed hostname is a local protocol error, not an endpoint failure
+    // that should depend on whether endpoint resolution succeeds first.
     let query = match build_query(host, record_type) {
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
+    let ip = match resolve_endpoint_host(&ehost, timeout).await {
+        Ok(ip) => ip,
+        Err(err) => {
+            return DnsObservation {
+                error: Some(err),
+                ..base
+            };
+        }
+    };
 
     // TLS handshake to the endpoint (its hostname as SNI), then one HTTP/1.1
     // GET whose body is the DNS wire-format response.
-    let roots = crate::tls::roots();
-    let mode = if insecure {
-        crate::tls::TlsMode::Insecure
-    } else {
-        crate::tls::TlsMode::Roots(&roots)
-    };
+    let roots = (!insecure).then(crate::tls::roots);
+    let mode = roots
+        .as_ref()
+        .map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
     let conn = match crate::tls::connect_to(
         SocketAddr::new(ip, eport),
         &ehost,
@@ -515,13 +646,13 @@ pub async fn doh_query(
             return fail(
                 FailureKind::Dns,
                 format!("http/1.1 handshake with DoH endpoint failed: {e}"),
-            )
+            );
         }
         Err(_) => {
             return fail(
                 FailureKind::Timeout,
                 format!("DoH handshake to {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     };
     tokio::spawn(async move {
@@ -535,7 +666,7 @@ pub async fn doh_query(
         // The endpoint's `host` header carries the port when it is not 443
         // (RFC 7230 §5.4): a DoH endpoint on a non-default port is otherwise
         // mistargeted by host-and-port vhosting on the far side.
-        .header("host", crate::http_common::wire_authority(&ehost, eport, true))
+        .header("host", crate::http::common::wire_authority(&ehost, eport, true))
         .header("accept", "application/dns-message")
         .header("user-agent", "ip-tools")
         .body(Empty::<hyper::body::Bytes>::new())
@@ -551,12 +682,12 @@ pub async fn doh_query(
             return fail(
                 FailureKind::Timeout,
                 format!("DoH request to {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     };
 
     let status = response.status().as_u16();
-    if status != 200 {
+    if !(200..=299).contains(&status) {
         return fail(
             FailureKind::Dns,
             format!("DoH endpoint {endpoint} responded HTTP {status}"),
@@ -584,7 +715,7 @@ pub async fn doh_query(
             return fail(
                 FailureKind::Timeout,
                 format!("DoH body from {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     };
     let parsed = match parse_dns_response(&bytes, record_type) {
@@ -593,9 +724,15 @@ pub async fn doh_query(
             return fail(
                 FailureKind::Dns,
                 format!("DoH endpoint {endpoint} returned an invalid response: {msg}"),
-            )
+            );
         }
     };
+    if let Err(msg) = validate_response_matches_query(&parsed, host, record_type) {
+        return fail(
+            FailureKind::Dns,
+            format!("DoH endpoint {endpoint} returned an invalid response: {msg}"),
+        );
+    }
     // A NOERROR answer with no wanted-type records is NODATA — the name
     // exists but has none of this record type. The resolver-backed path
     // reports the identical condition as a `no {type} records found for
@@ -700,27 +837,32 @@ pub async fn dot_query(
         Ok(p) => p,
         Err(msg) => return fail(FailureKind::Other, msg),
     };
-    let ip = match resolve_endpoint_host(&ehost, timeout).await {
-        Ok(ip) => ip,
-        Err(msg) => return fail(FailureKind::Dns, msg),
-    };
+    // As in `doh_query`: reject a malformed question before endpoint
+    // resolution can turn it into an unrelated DNS/timeout failure.
     let query = match build_query(host, record_type) {
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
+    let ip = match resolve_endpoint_host(&ehost, timeout).await {
+        Ok(ip) => ip,
+        Err(err) => {
+            return DnsObservation {
+                error: Some(err),
+                ..base
+            };
+        }
+    };
 
     // DoT carries raw DNS over TLS (no ALPN, no HTTP): TCP connect, then a
     // rustls handshake to the endpoint hostname, then length-prefixed framing.
-    let roots = crate::tls::roots();
-    let mode = if insecure {
-        crate::tls::TlsMode::Insecure
-    } else {
-        crate::tls::TlsMode::Roots(&roots)
-    };
+    let roots = (!insecure).then(crate::tls::roots);
+    let mode = roots
+        .as_ref()
+        .map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
     let conn = match crate::tls::connect_to(
         SocketAddr::new(ip, eport),
         &ehost,
-        &[],
+        crate::tls::ALPN_DOT,
         timeout,
         mode,
         crate::tls::TlsProtocol::Auto,
@@ -732,9 +874,9 @@ pub async fn dot_query(
     };
     let mut stream = conn.stream;
 
-    // RFC 7858 §3.2: each DNS message is prefixed by a 2-byte length.
-    // The query id is fixed (0) by `build_query`; DoT responses must echo a
-    // matching id, but we validate structural correctness, not the id.
+    // RFC 7858 §3.2: each DNS message is prefixed by a 2-byte length. The
+    // query id is fixed (0) by `build_query`; the parsed response is checked
+    // against the query id/question type/name/class before it is accepted.
     let Ok(frame_len) = u16::try_from(query.len()) else {
         return fail(
             FailureKind::Protocol,
@@ -755,7 +897,7 @@ pub async fn dot_query(
             return fail(
                 FailureKind::Timeout,
                 format!("DoT write to {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     }
 
@@ -769,7 +911,7 @@ pub async fn dot_query(
             return fail(
                 FailureKind::Timeout,
                 format!("DoT read from {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     }
     // A DoT message is wrapped by a 2-byte length prefix, so `resp_len` is at
@@ -786,13 +928,13 @@ pub async fn dot_query(
             return fail(
                 FailureKind::Dns,
                 format!("DoT response read from {endpoint} failed: {e}"),
-            )
+            );
         }
         Err(_elapsed) => {
             return fail(
                 FailureKind::Timeout,
                 format!("DoT response from {endpoint} timed out after {timeout:?}"),
-            )
+            );
         }
     }
 
@@ -802,9 +944,15 @@ pub async fn dot_query(
             return fail(
                 FailureKind::Dns,
                 format!("DoT endpoint {endpoint} returned an invalid response: {msg}"),
-            )
+            );
         }
     };
+    if let Err(msg) = validate_response_matches_query(&parsed, host, record_type) {
+        return fail(
+            FailureKind::Dns,
+            format!("DoT endpoint {endpoint} returned an invalid response: {msg}"),
+        );
+    }
     // NODATA (NOERROR, zero wanted records) is reported as a `no {type}
     // records found for {host}` failure, exactly as the resolver-backed path
     // surfaces hickory's NoRecordsFound — see `doh_query` for the rationale.
@@ -855,26 +1003,39 @@ const fn rcode_name(rcode: u8) -> &'static str {
     }
 }
 
+/// Parse a decimal endpoint port in `1..=65535` (`u16::from_str` would accept
+/// a leading `+`, and port 0 is not a usable destination).
+fn parse_endpoint_port(text: &str, label: &str, endpoint: &str) -> Result<u16, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{label} endpoint {endpoint:?} has a non-numeric port"));
+    }
+    let port = text
+        .parse::<u16>()
+        .map_err(|_| format!("{label} endpoint {endpoint:?} has a port outside 1..=65535"))?;
+    if port == 0 {
+        return Err(format!("{label} endpoint {endpoint:?} has a port outside 1..=65535"));
+    }
+    Ok(port)
+}
+
 /// Split an `https://host[:port]/path` endpoint URL into its components
 /// (port defaults to 443, path to `/dns-query`).
 fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| format!("DoH endpoint {url:?} must be an https:// URL"))?;
+    // Strip query+fragment BEFORE splitting the authority/path: a valid URI
+    // query can follow an empty path (`https://dns.example?key=abc`), and
+    // splitting on `/` first would leave `?key=abc` glued to the host. The
+    // probe appends `?dns=<base64url>` (RFC 8484), so a configured query or
+    // fragment must never survive into the request target.
+    let rest = match rest.split_once(['?', '#']) {
+        Some((before, _)) => before,
+        None => rest,
+    };
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/dns-query".to_string()),
-    };
-    // The probe appends `?dns=<base64url>` to `path` (RFC 8484), so an
-    // endpoint whose configured path already carries a query string or
-    // fragment (`https://dns.example/resolve?key=abc`, a corporate DNS
-    // gateway) must not keep it: a second `?` in the request target is
-    // malformed (`/resolve?key=abc?dns=...`) and the `dns` parameter would
-    // never be parsed as its own query param. Strip query+fragment, keeping
-    // the base path RFC 8484 places the parameter on.
-    let path = match path.split_once(['?', '#']) {
-        Some((base, _)) => base.to_string(),
-        None => path,
     };
     if authority.is_empty() {
         return Err(format!("DoH endpoint {url:?} has an empty authority"));
@@ -882,14 +1043,20 @@ fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
     // `[::1]:443`, `[::1]`, `host:8080`, `host`, `1.1.1.1`
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (addr, port) = match rest.split_once(']') {
-            Some((addr, "")) => (addr, 443u16),
-            Some((addr, port)) => {
+            Some((addr, "")) if addr.parse::<Ipv6Addr>().is_ok() => (addr, 443u16),
+            Some((addr, port)) if addr.parse::<Ipv6Addr>().is_ok() => {
                 let port = port
                     .strip_prefix(':')
-                    .ok_or_else(|| format!("DoH endpoint {url:?} has a malformed bracket authority"))?
-                    .parse::<u16>()
-                    .map_err(|_| format!("DoH endpoint {url:?} has a non-numeric port"))?;
-                (addr, port)
+                    .ok_or_else(|| format!("DoH endpoint {url:?} has a malformed bracket authority"))?;
+                (addr, parse_endpoint_port(port, "DoH", url)?)
+            }
+            Some(("", _)) => {
+                return Err(format!("DoH endpoint {url:?} has an empty host"));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "DoH endpoint {url:?} has a bracketed host that is not an IPv6 literal"
+                ));
             }
             None => return Err(format!("DoH endpoint {url:?} has an unterminated '['")),
         };
@@ -903,48 +1070,72 @@ fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
             "DoH endpoint {url:?} has an unbracketed IPv6 authority (use [addr]:port)"
         ));
     } else if let Some((host, port)) = authority.rsplit_once(':') {
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| format!("DoH endpoint {url:?} has a non-numeric port"))?;
-        (host.to_string(), port)
+        (host.to_string(), parse_endpoint_port(port, "DoH", url)?)
     } else {
         (authority.to_string(), 443)
     };
-    if host.is_empty() {
-        return Err(format!("DoH endpoint {url:?} has an empty host"));
-    }
+    validate_endpoint_host(&host, "DoH", url)?;
     Ok((host, port, path))
+}
+
+/// Validate an encrypted DNS endpoint's host as a DNS name or IP literal.
+fn validate_endpoint_host(host: &str, label: &str, endpoint: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err(format!("{label} endpoint {endpoint:?} has an empty host"));
+    }
+    if rustls_pki_types::ServerName::try_from(host.to_string()).is_err() {
+        return Err(format!(
+            "{label} endpoint {endpoint:?} has an invalid host {host:?}: expected a DNS name or IP literal"
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve an encrypted-DNS endpoint's hostname to one connectable address
 /// (`IPv4` first), using the system resolver. `IP` literals pass through
-/// unchanged.
-async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<IpAddr, String> {
+/// unchanged. Both family lookups share one `timeout` deadline, and an elapsed
+/// deadline is reported as `Timeout` (not a DNS lookup failure).
+async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<IpAddr, ProbeError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
     let resolver = TokioResolver::builder_tokio()
-        .map_err(|e| format!("could not build resolver for DNS endpoint host: {e}"))?
+        .map_err(|e| ProbeError {
+            kind: FailureKind::Dns,
+            message: format!("could not build resolver for DNS endpoint host: {e}"),
+        })?
         .build()
-        .map_err(|e| format!("could not build resolver for DNS endpoint host: {e}"))?;
+        .map_err(|e| ProbeError {
+            kind: FailureKind::Dns,
+            message: format!("could not build resolver for DNS endpoint host: {e}"),
+        })?;
     let wanted = |rec: &hickory_resolver::proto::rr::Record| match rec.data {
         RData::A(ip) => Some(IpAddr::from(*ip)),
         RData::AAAA(ip) => Some(IpAddr::from(*ip)),
         _ => None,
     };
-    if let Ok(Ok(lookup)) = tokio::time::timeout(timeout, resolver.ipv4_lookup(host)).await {
-        if let Some(ip) = lookup.answers().iter().find_map(wanted) {
+    let lookup = async {
+        if let Ok(lookup) = resolver.ipv4_lookup(host).await
+            && let Some(ip) = lookup.answers().iter().find_map(wanted)
+        {
             return Ok(ip);
         }
-    }
-    if let Ok(Ok(lookup)) = tokio::time::timeout(timeout, resolver.ipv6_lookup(host)).await {
-        if let Some(ip) = lookup.answers().iter().find_map(wanted) {
+        if let Ok(lookup) = resolver.ipv6_lookup(host).await
+            && let Some(ip) = lookup.answers().iter().find_map(wanted)
+        {
             return Ok(ip);
         }
-    }
-    Err(format!(
-        "could not resolve DNS endpoint host {host:?} via the system resolver"
-    ))
+        Err(ProbeError {
+            kind: FailureKind::Dns,
+            message: format!("could not resolve DNS endpoint host {host:?} via the system resolver"),
+        })
+    };
+    tokio::time::timeout(timeout, lookup).await.unwrap_or_else(|_| {
+        Err(ProbeError {
+            kind: FailureKind::Timeout,
+            message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
+        })
+    })
 }
 
 /// Split a `host[:port]` `DoT` endpoint into (host, port), defaulting the port
@@ -955,14 +1146,20 @@ fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String> {
     }
     let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
         match rest.split_once(']') {
-            Some((addr, "")) => (addr.to_string(), 853),
-            Some((addr, port)) => {
+            Some((addr, "")) if addr.parse::<Ipv6Addr>().is_ok() => (addr.to_string(), 853),
+            Some((addr, port)) if addr.parse::<Ipv6Addr>().is_ok() => {
                 let port = port
                     .strip_prefix(':')
-                    .ok_or_else(|| format!("DoT endpoint {endpoint:?} has a malformed bracket authority"))?
-                    .parse::<u16>()
-                    .map_err(|_| format!("DoT endpoint {endpoint:?} has a non-numeric port"))?;
-                (addr.to_string(), port)
+                    .ok_or_else(|| format!("DoT endpoint {endpoint:?} has a malformed bracket authority"))?;
+                (addr.to_string(), parse_endpoint_port(port, "DoT", endpoint)?)
+            }
+            Some(("", _)) => {
+                return Err(format!("DoT endpoint {endpoint:?} has an empty host"));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "DoT endpoint {endpoint:?} has a bracketed host that is not an IPv6 literal"
+                ));
             }
             None => return Err(format!("DoT endpoint {endpoint:?} has an unterminated '['")),
         }
@@ -974,21 +1171,33 @@ fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String> {
                 "DoT endpoint {endpoint:?} has an unbracketed IPv6 authority (use [addr]:port)"
             ));
         }
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| format!("DoT endpoint {endpoint:?} has a non-numeric port"))?;
+        let port = parse_endpoint_port(port, "DoT", endpoint)?;
         (host.to_string(), port)
     } else {
         (endpoint.to_string(), 853)
     };
-    if host.is_empty() {
-        return Err(format!("DoT endpoint {endpoint:?} has an empty host"));
-    }
+    validate_endpoint_host(&host, "DoT", endpoint)?;
     Ok((host, port))
 }
 
+/// Wire QTYPE code for a [`DnsRecordType`].
+const fn record_type_code(record_type: DnsRecordType) -> u16 {
+    match record_type {
+        DnsRecordType::A => 1,
+        DnsRecordType::Aaaa => 28,
+        DnsRecordType::Cname => 5,
+        DnsRecordType::Mx => 15,
+        DnsRecordType::Txt => 16,
+        DnsRecordType::Ns => 2,
+        DnsRecordType::Soa => 6,
+        DnsRecordType::Caa => 257,
+        DnsRecordType::Srv => 33,
+        DnsRecordType::Ptr => 12,
+    }
+}
+
 /// Build a single-question DNS query message (RFC 1035 §4.1) with recursion
-/// requested and an arbitrary id.
+/// requested and wire id 0.
 ///
 /// The name is normalized through hickory's parser/IDNA encoder so the wire
 /// paths accept and encode the same hostnames as the system/`--server`
@@ -1017,19 +1226,7 @@ fn build_query(host: &str, record_type: DnsRecordType) -> Result<Vec<u8>, String
         out.extend_from_slice(label);
     }
     out.push(0); // root label
-    let qtype: u16 = match record_type {
-        DnsRecordType::A => 1,
-        DnsRecordType::Aaaa => 28,
-        DnsRecordType::Cname => 5,
-        DnsRecordType::Mx => 15,
-        DnsRecordType::Txt => 16,
-        DnsRecordType::Ns => 2,
-        DnsRecordType::Soa => 6,
-        DnsRecordType::Caa => 257,
-        DnsRecordType::Srv => 33,
-        DnsRecordType::Ptr => 12,
-    };
-    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&record_type_code(record_type).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
     Ok(out)
 }
@@ -1038,10 +1235,18 @@ fn build_query(host: &str, record_type: DnsRecordType) -> Result<Vec<u8>, String
 /// flags) plus the requested record type's addresses from the answer section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedDnsResponse {
+    /// Transaction id echoed in the response header.
+    id: u16,
+    /// Question name labels echoed by the responder.
+    question_labels: Vec<Vec<u8>>,
+    /// Question QTYPE echoed by the responder.
+    question_type: u16,
+    /// Question QCLASS echoed by the responder.
+    question_class: u16,
     /// `0` means `NOERROR`; 1-5 are `FORMERR`..`REFUSED`; anything else is an
     /// extension code.
     rcode: u8,
-    /// TTL (seconds) of the first answer record, when any answer is present.
+    /// TTL (seconds) of the first wanted-type answer record, when present.
     ttl: Option<u32>,
     /// Records of the wanted record type found in the answers.
     records: Vec<DnsRecord>,
@@ -1061,20 +1266,27 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
     if bytes.len() < 12 {
         return Err("message shorter than the 12-byte header".to_string());
     }
+    let id = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let flags = bytes[2];
+    if flags & 0x80 == 0 {
+        return Err("DNS message has QR=0 (not a response)".to_string());
+    }
+    if flags & 0x02 != 0 {
+        return Err("DNS response has TC=1 (truncated message)".to_string());
+    }
     let rcode = bytes[3] & 0x0F;
     let qdcount = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     let ancount = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
     if qdcount != 1 {
         return Err(format!("expected exactly one question, got {qdcount}"));
     }
-    let mut pos = 12;
-    for _ in 0..qdcount {
-        pos = skip_name(bytes, pos)?; // question name
-        if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
-            return Err("truncated question header".to_string());
-        }
-        pos += 4; // qtype + qclass
+    let (question_labels, question_end) = read_name_labels(bytes, 12)?;
+    if question_end.checked_add(4).is_none_or(|end| end > bytes.len()) {
+        return Err("truncated question header".to_string());
     }
+    let question_type = u16::from_be_bytes([bytes[question_end], bytes[question_end + 1]]);
+    let question_class = u16::from_be_bytes([bytes[question_end + 2], bytes[question_end + 3]]);
+    let mut pos = question_end + 4;
     let mut recs = Vec::new();
     let mut first_ttl: Option<u32> = None;
     let mut saw_cname = false;
@@ -1084,13 +1296,17 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
             return Err("truncated answer header".to_string());
         }
         let rtype = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+        let class = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]);
+        if rtype == record_type_code(want) && class != 1 {
+            return Err(format!("{want} answer has class {class} (expected IN=1)"));
+        }
         // Record whether the answer section carried any CNAME. A CNAME answer
         // is the wanted record only when the caller asked for the CNAME type
         // itself (that decode lands in `records`); for any other wanted type it
         // is an unconsumed alias, and flagging it lets the callers' empty-
         // records gate tell a CNAME-only answer ("chain not followed") apart
         // from true NODATA.
-        if rtype == 5 {
+        if rtype == 5 && class == 1 {
             saw_cname = true;
         }
         // The TTL is captured only after the wanted-type record decodes
@@ -1227,11 +1443,57 @@ fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<ParsedDnsResp
         }
     }
     Ok(ParsedDnsResponse {
+        id,
+        question_labels,
+        question_type,
+        question_class,
         rcode,
         ttl: first_ttl,
         records: recs,
         saw_cname,
     })
+}
+
+/// Verify that a parsed wire response actually answers our query: matching
+/// transaction id (fixed to 0 by [`build_query`]), question name (case- and
+/// root-insensitive, matching DNS name semantics), QTYPE and QCLASS.
+fn validate_response_matches_query(
+    parsed: &ParsedDnsResponse,
+    host: &str,
+    record_type: DnsRecordType,
+) -> Result<(), String> {
+    if parsed.id != 0 {
+        return Err(format!(
+            "response transaction id {} does not match query id 0",
+            parsed.id
+        ));
+    }
+    if parsed.question_type != record_type_code(record_type) {
+        return Err(format!(
+            "response question type {} does not match requested {record_type}",
+            parsed.question_type
+        ));
+    }
+    if parsed.question_class != 1 {
+        return Err(format!("response question class {} is not IN=1", parsed.question_class));
+    }
+    let expected = Name::from_utf8(host).map_err(|e| format!("invalid query hostname {host:?}: {e}"))?;
+    let expected_labels: Vec<&[u8]> = expected.iter().collect();
+    if expected_labels.len() != parsed.question_labels.len()
+        || expected_labels
+            .iter()
+            .zip(&parsed.question_labels)
+            .any(|(expected, actual)| {
+                expected.len() != actual.len()
+                    || !expected
+                        .iter()
+                        .zip(actual.iter())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+    {
+        return Err(format!("response question name does not match queried host {host:?}"));
+    }
+    Ok(())
 }
 
 /// Decode a TXT rdata blob: a sequence of length-prefixed character-strings
@@ -1252,14 +1514,16 @@ fn read_txt(rdata: &[u8]) -> Result<String, String> {
 }
 
 /// Decode a domain name at `start` (RFC 1035 §4.1.4: plain labels with an
-/// optional trailing compression pointer), returning the dotted name and the
-/// position just past the name in the wire stream (after the pointer, not the
-/// pointed-to location).
-fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
-    let mut labels: Vec<String> = Vec::new();
+/// optional trailing compression pointer), returning the raw label bytes and
+/// the position just past the name in the wire stream (after the pointer, not
+/// the pointed-to location). Keeping raw labels lets question matching compare
+/// DNS names without ambiguity from dots embedded in a label.
+fn read_name_labels(bytes: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let mut labels: Vec<Vec<u8>> = Vec::new();
     let mut pos = start;
     let mut end = None;
     let mut hops = 0;
+    let mut expanded_len = 0usize;
     loop {
         if hops > 8 {
             return Err("too many compression-pointer hops".to_string());
@@ -1268,6 +1532,9 @@ fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
             .get(pos)
             .ok_or_else(|| format!("name overruns message at {pos}"))?;
         if b == 0 {
+            if expanded_len + 1 > 255 {
+                return Err("DNS name exceeds 255 octets".to_string());
+            }
             if end.is_none() {
                 end = Some(pos + 1);
             }
@@ -1290,19 +1557,35 @@ fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
         if len == 0 || len > 63 {
             return Err("bad label length".to_string());
         }
+        expanded_len += 1 + len;
+        if expanded_len + 1 > 255 {
+            return Err("DNS name exceeds 255 octets".to_string());
+        }
         let label_end = pos + 1 + len;
         if label_end > bytes.len() {
             return Err("name overruns message".to_string());
         }
-        labels.push(String::from_utf8_lossy(&bytes[pos + 1..label_end]).into_owned());
+        labels.push(bytes[pos + 1..label_end].to_vec());
         pos = label_end;
     }
+    Ok((labels, end.unwrap_or(pos)))
+}
+
+/// Decode a domain name at `start` (RFC 1035 §4.1.4: plain labels with an
+/// optional trailing compression pointer), returning the dotted display name
+/// and the position just past the name in the wire stream.
+fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
+    let (labels, end) = read_name_labels(bytes, start)?;
     let name = if labels.is_empty() {
         ".".to_string()
     } else {
-        labels.join(".")
+        labels
+            .iter()
+            .map(|label| String::from_utf8_lossy(label).into_owned())
+            .collect::<Vec<_>>()
+            .join(".")
     };
-    Ok((name, end.unwrap_or(pos)))
+    Ok((name, end))
 }
 
 /// Return the byte position just past the name at `start`. Handles plain
@@ -1310,11 +1593,15 @@ fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize), String> {
 /// a bounded walk of its target).
 fn skip_name(bytes: &[u8], start: usize) -> Result<usize, String> {
     let mut pos = start;
+    let mut expanded_len = 0usize;
     loop {
         let b = *bytes
             .get(pos)
             .ok_or_else(|| format!("name overruns message at {pos}"))?;
         if b == 0 {
+            if expanded_len + 1 > 255 {
+                return Err("DNS name exceeds 255 octets".to_string());
+            }
             return Ok(pos + 1);
         }
         if b & 0xC0 == 0xC0 {
@@ -1323,12 +1610,16 @@ fn skip_name(bytes: &[u8], start: usize) -> Result<usize, String> {
             if target >= bytes.len() {
                 return Err("compression pointer out of range".to_string());
             }
-            validate_name(bytes, target, 0)?;
+            validate_name(bytes, target, 0, expanded_len)?;
             return Ok(pos + 2);
         }
         let len = usize::from(b);
         if len == 0 || len > 63 {
             return Err("bad label length".to_string());
+        }
+        expanded_len += 1 + len;
+        if expanded_len + 1 > 255 {
+            return Err("DNS name exceeds 255 octets".to_string());
         }
         pos += 1 + len;
         if pos > bytes.len() {
@@ -1338,17 +1629,22 @@ fn skip_name(bytes: &[u8], start: usize) -> Result<usize, String> {
 }
 
 /// Validate the label chain at `start`, capping compression hops to bound
-/// pointer loops.
-fn validate_name(bytes: &[u8], start: usize, depth: usize) -> Result<(), String> {
+/// pointer loops and carrying the expanded-length prefix from any labels
+/// already consumed before a compression pointer.
+fn validate_name(bytes: &[u8], start: usize, depth: usize, prior_len: usize) -> Result<(), String> {
     if depth > 8 {
         return Err("too many compression-pointer hops".to_string());
     }
     let mut pos = start;
+    let mut expanded_len = prior_len;
     loop {
         let b = *bytes
             .get(pos)
             .ok_or_else(|| format!("name overruns message at {pos}"))?;
         if b == 0 {
+            if expanded_len + 1 > 255 {
+                return Err("DNS name exceeds 255 octets".to_string());
+            }
             return Ok(());
         }
         if b & 0xC0 == 0xC0 {
@@ -1357,11 +1653,15 @@ fn validate_name(bytes: &[u8], start: usize, depth: usize) -> Result<(), String>
             if target >= bytes.len() {
                 return Err("compression pointer out of range".to_string());
             }
-            return validate_name(bytes, target, depth + 1);
+            return validate_name(bytes, target, depth + 1, expanded_len);
         }
         let len = usize::from(b);
         if len == 0 || len > 63 {
             return Err("bad label length".to_string());
+        }
+        expanded_len += 1 + len;
+        if expanded_len + 1 > 255 {
+            return Err("DNS name exceeds 255 octets".to_string());
         }
         pos += 1 + len;
         if pos > bytes.len() {
@@ -1530,6 +1830,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_server_falls_back_to_tcp_when_udp_is_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp-only dns server");
+        let addr = listener.local_addr().expect("tcp dns local addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut len = [0u8; 2];
+            if stream.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut query = vec![0u8; usize::from(u16::from_be_bytes(len))];
+            if stream.read_exact(&mut query).await.is_err() {
+                return;
+            }
+            let Some(response) = fake_dns_response(&query, &["192.0.2.9".parse().unwrap()], &[]) else {
+                return;
+            };
+            let _ = stream.write_all(&(response.len() as u16).to_be_bytes()).await;
+            let _ = stream.write_all(&response).await;
+        });
+        let client = custom(&[addr], Duration::from_secs(2));
+        let obs = client.resolve("host.example", DnsRecordType::A).await;
+        let o = obs
+            .iter()
+            .find(|o| o.resolver == ResolverKind::Custom(addr))
+            .expect("custom resolver observation");
+        assert!(o.error.is_none(), "TCP fallback should resolve: {:?}", o.error);
+        assert_eq!(o.records, vec![addr_rec("192.0.2.9")]);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn resolves_aaaa_records_from_custom_server() {
         let fake = FakeDns::start(&[], &["2001:db8::1"]);
         let client = custom(&[fake.addr()], Duration::from_secs(2));
@@ -1616,11 +1952,13 @@ mod tests {
                 }),
             },
         ];
-        let r = aggregate_repeat(&bucket, DnsRecordType::A, 3);
+        let r = aggregate_repeat(&bucket, DnsRecordType::A, 4);
         assert_eq!(r.resolver, ResolverKind::Custom(addr));
-        assert_eq!(r.attempts, 3);
+        assert_eq!(r.attempts, 4);
         assert_eq!(r.successes, 2);
-        assert_eq!(r.failures, 1);
+        assert_eq!(r.failures, 2);
+        assert_eq!(r.successes + r.failures, r.attempts);
+        assert!((r.success_rate - 0.5).abs() < f64::EPSILON);
         assert_eq!(r.latency.count, 2);
         assert_eq!(r.latency.min, Some(3));
         // The minimum TTL across the successful answers is the caching bound.
@@ -1630,6 +1968,62 @@ mod tests {
         assert!(kinds.contains(&crate::model::FailureKind::Dns));
         assert!(kinds.contains(&crate::model::FailureKind::Timeout));
         assert!(r.failure_counts.iter().all(|f| f.count == 1));
+        assert_eq!(r.failure_counts.iter().map(|f| f.count).sum::<usize>(), r.failures);
+
+        // An explicitly passed attempt count larger than the observations
+        // counts the missing outcomes as Unknown failures instead of leaving
+        // failure_counts shorter than `failures` or success_rate > 1.
+        let short = aggregate_repeat(&bucket[..2], DnsRecordType::A, 3);
+        assert_eq!(short.attempts, 3);
+        assert_eq!(short.successes, 2);
+        assert_eq!(short.failures, 1);
+        assert_eq!(short.failure_counts.len(), 1);
+        assert_eq!(short.failure_counts[0].kind, crate::model::FailureKind::Unknown);
+        assert_eq!(short.failure_counts[0].count, 1);
+        assert_eq!(
+            short.failure_counts.iter().map(|f| f.count).sum::<usize>(),
+            short.failures
+        );
+
+        // A caller-supplied attempts smaller than the supplied observations is
+        // normalized upward so success_rate never exceeds 1.
+        let overfull = aggregate_repeat(&bucket, DnsRecordType::A, 1);
+        assert_eq!(overfull.attempts, 4);
+        assert_eq!(overfull.successes + overfull.failures, overfull.attempts);
+        assert!(overfull.success_rate <= 1.0);
+    }
+
+    #[test]
+    fn wire_response_validation_checks_id_question_type_and_class() {
+        let mut bytes = response_with(&[(1, vec![192, 0, 2, 1])]);
+        bytes[0] = 0;
+        bytes[1] = 0; // match build_query's fixed id 0
+        let parsed = parse_dns_response(&bytes, DnsRecordType::A).unwrap();
+        assert!(validate_response_matches_query(&parsed, "host.example", DnsRecordType::A).is_ok());
+        assert!(
+            validate_response_matches_query(&parsed, "HOST.EXAMPLE", DnsRecordType::A).is_ok(),
+            "DNS question matching is case-insensitive"
+        );
+        assert!(validate_response_matches_query(&parsed, "other.example", DnsRecordType::A).is_err());
+        assert!(validate_response_matches_query(&parsed, "host.example", DnsRecordType::Aaaa).is_err());
+
+        let mut wrong_id = bytes.clone();
+        wrong_id[0] = 0x12;
+        wrong_id[1] = 0x34;
+        let parsed = parse_dns_response(&wrong_id, DnsRecordType::A).unwrap();
+        assert!(validate_response_matches_query(&parsed, "host.example", DnsRecordType::A).is_err());
+
+        let mut wrong_qclass = bytes.clone();
+        wrong_qclass[29] = 3; // question class CH instead of IN
+        let parsed = parse_dns_response(&wrong_qclass, DnsRecordType::A).unwrap();
+        assert!(validate_response_matches_query(&parsed, "host.example", DnsRecordType::A).is_err());
+
+        let mut wrong_answer_class = bytes;
+        wrong_answer_class[35] = 3; // first answer class CH
+        assert!(
+            parse_dns_response(&wrong_answer_class, DnsRecordType::A).is_err(),
+            "wanted-type answer records must be IN class"
+        );
     }
 
     #[test]
@@ -1666,6 +2060,30 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_parsers_reject_malformed_hosts() {
+        for bad in [
+            "https://user@doh.example/dns-query",
+            "https://doh.example\\evil/dns-query",
+            "https://doh..example/dns-query",
+        ] {
+            assert!(parse_doh_url(bad).is_err(), "DoH endpoint {bad:?} must be rejected");
+        }
+        for bad in [
+            "user@dns.example",
+            "dns.example/path",
+            "dns.example/path:853",
+            "dns..example",
+        ] {
+            assert!(
+                parse_dot_endpoint(bad).is_err(),
+                "DoT endpoint {bad:?} must be rejected"
+            );
+        }
+        assert!(parse_dot_endpoint("dns.example:853").is_ok());
+        assert!(parse_doh_url("https://dns.example/dns-query").is_ok());
+    }
+
+    #[test]
     fn doh_url_strips_query_and_fragment_from_the_path() {
         // The probe appends `?dns=<base64url>` (RFC 8484) to the path, so a
         // configured path with its own query string or fragment must be
@@ -1683,6 +2101,20 @@ mod tests {
             parse_doh_url("https://1.1.1.1/resolve?key=abc#frag").unwrap(),
             ("1.1.1.1".to_string(), 443, "/resolve".to_string())
         );
+        // A query/fragment can follow an empty path; stripping after the
+        // authority split mistakenly put `?key=abc` in the hostname.
+        assert_eq!(
+            parse_doh_url("https://dns.example?key=abc").unwrap(),
+            ("dns.example".to_string(), 443, "/dns-query".to_string())
+        );
+        assert_eq!(
+            parse_doh_url("https://dns.example#frag").unwrap(),
+            ("dns.example".to_string(), 443, "/dns-query".to_string())
+        );
+        assert_eq!(
+            parse_doh_url("https://dns.example:8443?key=abc").unwrap(),
+            ("dns.example".to_string(), 8443, "/dns-query".to_string())
+        );
     }
 
     #[test]
@@ -1690,9 +2122,14 @@ mod tests {
         // Unterminated bracket: the closing ']' is missing.
         assert!(parse_doh_url("https://[::1/dns-query").is_err());
         assert!(parse_doh_url("https://1.1.1.1").is_ok());
-        // Non-numeric port (bracketed or plain form) is rejected.
+        // Non-numeric, plus-signed and zero ports (bracketed or plain form) are rejected.
         assert!(parse_doh_url("https://[::1]:dns/dns-query").is_err());
         assert!(parse_doh_url("https://example.com:port/dns-query").is_err());
+        assert!(parse_doh_url("https://example.com:+443/dns-query").is_err());
+        assert!(parse_doh_url("https://example.com:0/dns-query").is_err());
+        assert!(parse_doh_url("https://[::1]:+443/dns-query").is_err());
+        assert!(parse_doh_url("https://[dns.example]/dns-query").is_err());
+        assert!(parse_doh_url("https://[]/dns-query").is_err());
         // Empty host is rejected.
         assert!(parse_doh_url("https://:443/dns-query").is_err());
         // A bare IPv6 literal is not a valid URI authority (RFC 3986 §3.2.2):
@@ -1723,10 +2160,12 @@ mod tests {
         assert_eq!(&q[0..4], &[0, 0, 0x01, 0x00]);
         assert_eq!(&q[4..6], &[0x00, 0x01]); // QDCOUNT
         assert_eq!(&q[6..12], &[0, 0, 0, 0, 0, 0]); // AN/NS/AR
-                                                    // question at 12: 4 host 7 example 0 root, qtype A, qclass IN
+        // question at 12: 4 host 7 example 0 root, qtype A, qclass IN
         assert_eq!(
             &q[12..],
-            &[4, b'h', b'o', b's', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1]
+            &[
+                4, b'h', b'o', b's', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1
+            ]
         );
         // AAAA uses qtype 28
         let q6 = build_query("host.example", DnsRecordType::Aaaa).unwrap();
@@ -1777,6 +2216,49 @@ mod tests {
         // a pointer loop is detected rather than hanging
         let looped = vec![0x12, 0x34, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x0E, 0xC0, 0x0C];
         assert!(parse_dns_response(&looped, DnsRecordType::A).is_err());
+    }
+
+    #[test]
+    fn parse_dns_response_rejects_query_echo_and_truncated_answers() {
+        let mut echo = response_with(&[(1, vec![192, 0, 2, 1])]);
+        echo[2] &= !0x80;
+        let err = parse_dns_response(&echo, DnsRecordType::A).unwrap_err();
+        assert!(err.contains("QR=0"), "unexpected error: {err}");
+
+        let mut truncated = response_with(&[(1, vec![192, 0, 2, 1])]);
+        truncated[2] |= 0x02; // TC=1
+        let err = parse_dns_response(&truncated, DnsRecordType::A).unwrap_err();
+        assert!(err.contains("TC=1"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wire_names_enforce_the_255_octet_expanded_limit() {
+        let mut valid = Vec::new();
+        for len in [63usize, 63, 63, 61] {
+            valid.push(len as u8);
+            valid.extend(std::iter::repeat_n(b'a', len));
+        }
+        valid.push(0);
+        assert_eq!(valid.len(), 255);
+        let (name, end) = read_name(&valid, 0).unwrap();
+        assert_eq!(end, 255);
+        assert_eq!(name.chars().filter(|&c| c == 'a').count(), 250);
+
+        let mut too_long = Vec::new();
+        for _ in 0..4 {
+            too_long.push(63);
+            too_long.extend(std::iter::repeat_n(b'a', 63));
+        }
+        too_long.push(0);
+        let err = read_name(&too_long, 0).unwrap_err();
+        assert!(err.contains("255"), "unexpected error: {err}");
+
+        // A prefix plus a compression pointer into a near-maximal name must
+        // count both parts against the 255-octet limit.
+        let mut compressed = vec![1, b'a', 0xC0, 0x04];
+        compressed.extend_from_slice(&valid);
+        assert!(read_name(&compressed, 0).unwrap_err().contains("255"));
+        assert!(skip_name(&compressed, 0).unwrap_err().contains("255"));
     }
 
     #[test]
@@ -1963,7 +2445,7 @@ mod tests {
             Some(DnsRecord::A(Ipv4Addr::new(192, 0, 2, 1)))
         );
         // A non-address type is decoded from a TXT answer.
-        let txt = RData::TXT(TXT::new(vec!["v=spf1".to_string()]));
+        let txt = RData::TXT(TXT::try_new([b"v=spf1".to_vec()].into_iter()).expect("valid TXT"));
         assert_eq!(
             record_from_rdata(DnsRecordType::Txt, &txt),
             Some(DnsRecord::Txt("v=spf1".into()))
@@ -1988,6 +2470,11 @@ mod tests {
         assert!(parse_dot_endpoint("::1").is_err(), "bare IPv6 needs brackets");
         assert!(parse_dot_endpoint("[::1").is_err(), "unterminated bracket");
         assert!(parse_dot_endpoint("host:notaport").is_err());
+        assert!(parse_dot_endpoint("host:+853").is_err());
+        assert!(parse_dot_endpoint("host:0").is_err());
+        assert!(parse_dot_endpoint("[::1]:+853").is_err());
+        assert!(parse_dot_endpoint("[dns.example]:853").is_err());
+        assert!(parse_dot_endpoint("[]").is_err());
     }
 
     #[tokio::test]

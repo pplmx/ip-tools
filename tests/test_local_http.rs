@@ -494,6 +494,42 @@ async fn http3_default_verification_reports_certificate_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http2_large_post_keeps_early_response_when_server_does_not_read_body() {
+    // The fixture handler answers immediately without consuming the request
+    // body; for a body large enough to keep the upload open, HTTP/2 servers
+    // commonly answer early and reset the request stream with NO_ERROR. The
+    // client must retain the already-received response rather than treating
+    // the reset/send error as the probe verdict.
+    let fixture = FixtureServer::start().await;
+    let body = vec![b'x'; 512 * 1024];
+    let obs = http2::probe_insecure(
+        fixture.tcp_addr(),
+        "localhost",
+        "POST",
+        "/",
+        &[],
+        Some(&body),
+        timeout(),
+    )
+    .await;
+    assert!(
+        obs.failure.is_none(),
+        "large-body POST must observe the response: {obs:?}"
+    );
+    assert_eq!(obs.status, Some(200), "early 200 must be retained: {obs:?}");
+    assert_eq!(obs.body_bytes, Some(2), "response body 'ok' must complete: {obs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_invalid_server_name_is_protocol_error_before_network() {
+    let fixture = FixtureServer::start().await;
+    let obs = http3::probe_insecure(fixture.udp_addr(), "not a host name", "GET", "/", &[], None, timeout()).await;
+    let failure = obs.failure.as_ref().expect("invalid server name must fail");
+    assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{failure:?}");
+    assert!(failure.message.contains("server name"), "{failure:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_probes_work_insecure_against_self_signed_fixture() {
     let fixture = FixtureServer::start().await;
     let h1 = http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
@@ -744,6 +780,11 @@ async fn http_body_transport_error_keeps_observed_response_metadata() {
         obs.body_bytes.is_none(),
         "incomplete body must have no final size: {obs:?}"
     );
+    assert_eq!(
+        obs.body_snippet.as_deref(),
+        Some("abc"),
+        "bytes captured before the body error must survive as a snippet: {obs:?}"
+    );
 }
 
 /// The body must still be observable (non-zero) when a real body is served —
@@ -906,6 +947,129 @@ async fn http_protocol_failure_retains_completed_tls_evidence() {
     let h3 = http3::probe_insecure(fixture.udp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
     assert!(h3.failure.is_some(), "h3 malformed path must fail: {h3:?}");
     assert!(h3.tls.is_some(), "h3 HTTP-layer failure must keep TLS evidence: {h3:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_and_http3_reject_connection_specific_headers() {
+    let fixture = FixtureServer::start().await;
+    let h2 = http2::probe_insecure(
+        fixture.tcp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[("connection", "close")],
+        None,
+        timeout(),
+    )
+    .await;
+    assert!(h2.failure.is_some(), "h2 connection header must be rejected: {h2:?}");
+    assert_eq!(
+        h2.failure.as_ref().expect("failure").kind,
+        ip_tools::FailureKind::Protocol
+    );
+    let h3 = http3::probe_insecure(
+        fixture.udp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[("connection", "close")],
+        None,
+        timeout(),
+    )
+    .await;
+    assert!(h3.failure.is_some(), "h3 connection header must be rejected: {h3:?}");
+    assert_eq!(
+        h3.failure.as_ref().expect("failure").kind,
+        ip_tools::FailureKind::Protocol
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_observes_an_early_response_while_uploading_a_large_body() {
+    let fixture = FixtureServer::start().await;
+    let body = vec![b'x'; 2 * 1024 * 1024];
+    let obs = http3::probe_insecure(
+        fixture.udp_addr(),
+        "early.invalid",
+        "POST",
+        "/",
+        &[],
+        Some(&body),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(
+        obs.failure.is_none(),
+        "early response must be observed, not a send timeout: {obs:?}"
+    );
+    assert_eq!(obs.status, Some(413), "server status must be recorded: {obs:?}");
+    assert_eq!(obs.body_bytes, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_skips_informational_response_heads() {
+    let fixture = FixtureServer::start().await;
+    let obs = http3::probe_insecure(
+        fixture.udp_addr(),
+        "earlyhints.invalid",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+    )
+    .await;
+    assert!(
+        obs.failure.is_none(),
+        "103 interim must not be treated as the final response: {obs:?}"
+    );
+    assert_eq!(obs.status, Some(200), "final response status must be recorded: {obs:?}");
+    assert_eq!(obs.body_bytes, Some(5), "final response body must be read: {obs:?}");
+    assert_eq!(obs.body_snippet.as_deref(), Some("final"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_rejects_response_content_length_mismatches() {
+    let fixture = FixtureServer::start().await;
+    let short = http3::probe_insecure(
+        fixture.udp_addr(),
+        "shortbody.invalid",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+    )
+    .await;
+    assert!(
+        short.failure.is_some(),
+        "declared 10 bytes but received 3 must fail: {short:?}"
+    );
+    assert_eq!(
+        short.status,
+        Some(200),
+        "response head evidence must be retained: {short:?}"
+    );
+    assert_eq!(
+        short.body_bytes, None,
+        "an underflowed body is not a completed body: {short:?}"
+    );
+    assert_eq!(short.body_snippet.as_deref(), Some("abc"));
+
+    let long = http3::probe_insecure(fixture.udp_addr(), "longbody.invalid", "GET", "/", &[], None, timeout()).await;
+    assert!(
+        long.failure.is_some(),
+        "declared 3 bytes but received 6 must fail: {long:?}"
+    );
+    assert_eq!(
+        long.status,
+        Some(200),
+        "response head evidence must be retained: {long:?}"
+    );
+    assert_eq!(
+        long.body_bytes, None,
+        "an overlong body is not a completed body: {long:?}"
+    );
 }
 
 /// A QUIC endpoint that completes the handshake but never establishes the h3
@@ -1386,6 +1550,73 @@ async fn content_length_header_is_deduped_when_a_body_is_sent() {
     server.abort();
 }
 
+/// Without a request body, a user-supplied `content-length` must not survive
+/// onto the wire (no bytes follow, so a server would wait forever); meanwhile
+/// explicit `user-agent`/`accept` overrides must replace, not duplicate, the
+/// probe defaults.
+#[tokio::test(flavor = "current_thread")]
+async fn content_length_header_is_dropped_without_a_body_and_defaults_are_overridable() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        if let Ok((mut stream, _peer)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+                .await
+                .map_or(0, |r| r.unwrap_or(0));
+            let _ = sent_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let obs = http::probe_plain(
+        addr,
+        "default.example",
+        "GET",
+        "/",
+        &[
+            ("content-length", "9"),
+            ("user-agent", "custom-agent"),
+            ("accept", "text/plain"),
+        ],
+        None,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
+    assert!(obs.failure.is_none(), "probe must not fail: {obs:?}");
+
+    let request = tokio::time::timeout(Duration::from_secs(3), sent_rx.recv())
+        .await
+        .expect("server should report the request")
+        .expect("channel open");
+    let lower = request.to_ascii_lowercase();
+    assert!(
+        !lower.contains("content-length:"),
+        "no-body request must not carry content-length:\n{request}"
+    );
+    assert_eq!(
+        lower.matches("user-agent:").count(),
+        1,
+        "custom user-agent must replace the default:\n{request}"
+    );
+    assert!(lower.contains("user-agent: custom-agent"), "{request}");
+    assert_eq!(
+        lower.matches("accept:").count(),
+        1,
+        "custom accept must replace the default:\n{request}"
+    );
+    assert!(lower.contains("accept: text/plain"), "{request}");
+    server.abort();
+}
+
 /// A probe to a NON-default port must put `host:port` on the wire (RFC 7230
 /// §5.4): an origin server doing host-based vhosting keys on host **and**
 /// port, so a bare `Host: host` would route a `:8080` probe to the wrong
@@ -1517,7 +1748,7 @@ async fn tls_probe_against_a_cleartext_http_port_names_the_plaintext_hint() {
 
     let obs = tls::probe(addr, "localhost", Duration::from_secs(2)).await;
     assert!(!obs.success, "a plaintext server cannot complete TLS: {obs:?}");
-    let message = obs.failure.as_ref().map(|f| f.message.clone()).unwrap_or_default();
+    let message = obs.failure.as_ref().map_or_default(|f| f.message.clone());
     assert!(
         message.contains("cleartext") && message.contains("--plain"),
         "the failure must say the server answered in cleartext and point at --plain: {message}"
@@ -1571,6 +1802,63 @@ fn dns_cli_queries_doh_fixture_endpoint() {
     assert!(
         stdout.contains("ttl 60s"),
         "the canned DoH answer's TTL (60s) should be surfaced: {stdout}"
+    );
+}
+
+#[test]
+fn dns_cli_doh_accepts_non_200_2xx_and_rejects_mismatched_id() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+
+    let created = format!("https://{}/dns-created", fixture.tcp_addr());
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "dns",
+            "host.example",
+            "--record-type",
+            "A",
+            "--doh",
+            &created,
+            "--insecure",
+            "--timeout",
+            "2000",
+        ])
+        .output()
+        .expect("run dns --doh 203");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "DoH 203 must be accepted: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("192.0.2.77"), "DoH 203 record missing: {stdout}");
+
+    let wrong_id = format!("https://{}/dns-wrong-id", fixture.tcp_addr());
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "dns",
+            "host.example",
+            "--record-type",
+            "A",
+            "--doh",
+            &wrong_id,
+            "--insecure",
+            "--strict",
+            "--timeout",
+            "2000",
+        ])
+        .output()
+        .expect("run dns --doh mismatched id");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "mismatched DNS id must fail --strict");
+    assert!(
+        stdout.contains("invalid response") && stdout.contains("transaction id"),
+        "mismatched DNS id must surface as an invalid response: {stdout}"
     );
 }
 
@@ -2939,7 +3227,9 @@ fn probe_cli_csv_export_renders_rows() {
     let mut lines = stdout.lines();
     assert_eq!(
         lines.next(),
-        Some("host,destination,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,jitter_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms,failures,statuses"),
+        Some(
+            "host,destination,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,jitter_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms,failures,statuses"
+        ),
         "CSV header: {stdout}"
     );
     assert!(
@@ -3093,8 +3383,8 @@ fn probe_cli_plain_repeats_cleartext_http() {
 #[test]
 fn diagnose_cli_plain_does_not_attempt_tls_http2_probes() {
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind plain listener");
     let addr = listener.local_addr().expect("plain listener addr");
@@ -3706,6 +3996,51 @@ fn http_output_body_writes_full_body_to_file() {
 }
 
 #[test]
+fn http_output_body_does_not_replace_a_capture_with_an_incomplete_body() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+    for (cmd, dest_addr) in [
+        ("http", fixture.tcp_addr().to_string()),
+        ("http2", fixture.tcp_addr().to_string()),
+        ("http3", fixture.udp_addr().to_string()),
+    ] {
+        let dir = std::env::temp_dir();
+        let out_path = dir.join(format!("ip-tools-output-body-stalled-{cmd}-{}.txt", std::process::id()));
+        std::fs::write(&out_path, b"previous capture").expect("seed capture");
+        let out = Command::cargo_bin("ip-tools")
+            .expect("ip-tools binary")
+            .args([
+                cmd,
+                &dest_addr,
+                "--sni",
+                "stall.invalid",
+                "--insecure",
+                "--output-body",
+                out_path.to_str().unwrap(),
+                "--timeout",
+                "500",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("run {cmd} --output-body against stall: {e}"));
+        assert!(
+            out.status.success(),
+            "{cmd} stalled body should still exit 0: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let written = std::fs::read(&out_path).expect("read capture");
+        assert_eq!(
+            written, b"previous capture",
+            "{cmd} must not truncate/replace the capture with an incomplete body"
+        );
+        let _ = std::fs::remove_file(&out_path);
+    }
+}
+
+#[test]
 fn http_cli_truncates_large_body_snippet() {
     // `big.invalid` streams 2 MiB of 'x'. The captured snippet must be capped
     // at BODY_SNIPPET_BYTES and carry the explicit truncation marker.
@@ -4262,14 +4597,19 @@ fn probe_sweep_preserves_input_order_under_concurrency() {
 #[test]
 fn diagnose_cli_strict_aggregates_across_targets() {
     // `--strict` is aggregated across hosts: one unhealthy target (a refused
-    // TCP connect on 127.0.0.1:443) makes the whole sweep exit non-zero.
+    // TCP connect on an ephemeral closed loopback port) makes the whole sweep
+    // exit non-zero.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("runtime");
     let fixture = rt.block_on(FixtureServer::start());
     let addr1 = fixture.tcp_addr().to_string();
-    let addr2 = "127.0.0.1".to_string();
+    // Bind then drop a listener to obtain a loopback port that is reliably
+    // closed even when a real service happens to listen on 127.0.0.1:443.
+    let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    let addr2 = closed.local_addr().expect("ephemeral addr").to_string();
+    drop(closed);
 
     let out = Command::cargo_bin("ip-tools")
         .expect("ip-tools binary")

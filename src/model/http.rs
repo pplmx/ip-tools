@@ -46,7 +46,7 @@ pub struct HttpObservation {
     /// count as the true response size.
     pub body_capped: bool,
     /// A bounded, lossy-UTF8 textual snippet of the response body (first
-    /// `http_common::BODY_SNIPPET_BYTES` bytes, with an explicit `…` when the
+    /// `http::common::BODY_SNIPPET_BYTES` bytes, with an explicit `…` when the
     /// body continued past the cap). `None` when no response body bytes were
     /// captured. Carried in `--json` and shown as evidence in the human report.
     pub body_snippet: Option<String>,

@@ -16,10 +16,77 @@ pub const BODY_SNIPPET_BYTES: usize = 1024;
 /// hostile or chatty server cannot balloon the probe's memory.
 pub const MAX_RESPONSE_HEADERS: usize = 24;
 
+/// Reject request headers forbidden in HTTP/2 and HTTP/3 (RFC 9113 §8.2.2,
+/// RFC 9114 §4.2): connection-specific fields and any `TE` other than
+/// `trailers`. The h2 crate enforces these itself while h3 forwards them, and
+/// H1 accepts them; validating uniformly keeps the three probes consistent
+/// and avoids emitting a protocol violation on the wire.
+pub fn validate_h2_h3_request_headers(headers: &[(&str, &str)]) -> Result<(), String> {
+    const FORBIDDEN: [&str; 5] = [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    for (name, value) in headers {
+        if FORBIDDEN.iter().any(|forbidden| name.eq_ignore_ascii_case(forbidden)) {
+            return Err(format!(
+                "connection-specific request header {name:?} is not allowed in HTTP/2 or HTTP/3"
+            ));
+        }
+        if name.eq_ignore_ascii_case("te") && !value.trim().eq_ignore_ascii_case("trailers") {
+            return Err(format!(
+                "HTTP/2 and HTTP/3 only allow TE: trailers, got {name:?}: {value:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a response `Content-Length` header (all occurrences and comma-list
+/// members), rejecting non-decimal values and inconsistent duplicates as
+/// hyper/H2 do. Returns `None` when the header is absent. HTTP/3 leaves this
+/// framing validation to the caller, so the probe uses it to detect short or
+/// overlong bodies that H1/H2 reject themselves.
+pub fn parse_content_length(headers: &hyper::HeaderMap) -> Result<Option<u64>, String> {
+    let mut parsed: Option<u64> = None;
+    for raw in headers.get_all(hyper::header::CONTENT_LENGTH) {
+        let value = raw
+            .to_str()
+            .map_err(|_| "content-length is not visible ASCII".to_string())?;
+        for part in value.split(',') {
+            let digits = part.trim_matches([' ', '\t']);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid content-length value {part:?}"));
+            }
+            let length = digits
+                .parse::<u64>()
+                .map_err(|_| format!("content-length value {part:?} overflows u64"))?;
+            if let Some(previous) = parsed {
+                if previous != length {
+                    return Err(format!("conflicting content-length values {previous} and {length}"));
+                }
+            } else {
+                parsed = Some(length);
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Decode a header value as UTF-8 text. Unlike `HeaderValue::to_str`, this
+/// accepts valid UTF-8 obs-text (e.g. `café`) while still rejecting invalid
+/// UTF-8 byte sequences. Callers rendering to a terminal must escape C0/C1
+/// control characters (the CSV and human renderers do).
+pub fn header_text(value: &hyper::header::HeaderValue) -> Option<&str> {
+    std::str::from_utf8(value.as_bytes()).ok()
+}
+
 /// Collect the response headers into a bounded (name, value) list for the
-/// observation. Only lossy-convertible values are kept (raw bytes that are
-/// not valid UTF-8 are skipped); order is preserved, and the `Location`
-/// header is recorded separately by the probes rather than here.
+/// observation. Only valid UTF-8 values are kept (raw bytes that are not valid
+/// UTF-8 are skipped); order is preserved, and the `Location` header is
+/// recorded separately by the probes rather than here.
 pub fn collect_response_headers(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -30,7 +97,7 @@ pub fn collect_response_headers(headers: &hyper::HeaderMap) -> Vec<(String, Stri
         // cap while valid later headers were discarded.
         .filter_map(|(name, value)| {
             let name = name.as_str();
-            let value = value.to_str().ok()?;
+            let value = header_text(value)?;
             if name.eq_ignore_ascii_case("location") {
                 return None;
             }
@@ -69,11 +136,11 @@ pub fn http_error(step: &str, e: impl std::fmt::Display) -> ProbeError {
 }
 
 /// The wire-presented host: a bracketed IPv6-literal target keeps its
-/// brackets on the `host` string (`Target::parse("[::1]", _)` → `"[::1]"`),
-/// but the wire forms must not carry them — the `Host` header / `:authority`
-/// value is unbracketed (RFC 7230 §5.4 / RFC 9113 §8.3.1), and a TLS/QUIC
-/// server name cannot include them at all (quinn's `ServerName::try_from`
-/// rejects `"[::1]"`). Idempotent.
+/// brackets on the `host` string (`Target::parse("[::1]", _)` → `"[::1]"`).
+/// TLS/QUIC server names must not carry brackets (quinn's
+/// `ServerName::try_from` rejects `"[::1]"`), while the HTTP `Host`/`:authority`
+/// forms are re-bracketed by [`wire_authority`]/[`uri_authority`] for IPv6
+/// literals (RFC 7230 §5.4 / RFC 3986 §3.2.2). Idempotent.
 #[must_use]
 pub fn wire_host(host: &str) -> &str {
     host.trim_start_matches('[').trim_end_matches(']')
@@ -109,14 +176,16 @@ pub const HTTP_DEFAULT_PORT: u16 = 80;
 /// port is present).
 #[must_use]
 pub fn authority_has_explicit_port(input: &str) -> bool {
+    let valid_port =
+        |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok();
     let t = input.trim();
     if t.starts_with('[') {
         return t
             .split_once(']')
-            .is_some_and(|(_, after)| after.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok()));
+            .is_some_and(|(_, after)| after.strip_prefix(':').is_some_and(&valid_port));
     }
     t.rsplit_once(':')
-        .is_some_and(|(host, port)| !host.contains(':') && port.parse::<u16>().is_ok())
+        .is_some_and(|(host, port)| !host.contains(':') && valid_port(port))
 }
 
 /// The wire `Host` header / `:authority` value for a target probed at `port`:
@@ -238,10 +307,14 @@ pub fn body_snippet_string(snippet: &[u8], truncated: bool) -> Option<String> {
 }
 
 /// Write the accumulated bounded response body to `path` (best effort). Only
-/// the bytes read up to [`MAX_BODY_BYTES`] are retained, so a hostile or
-/// multi-megabyte body is capped just like the in-memory body handling. The
+/// the bytes read up to the configured body cap are retained, so a hostile or
+/// multi-megabyte body is bounded just like the in-memory body handling. The
 /// write happens only after the probe body loop finishes, so a write error
 /// doesn't corrupt an otherwise-complete observation.
+///
+/// # Errors
+///
+/// Returns the filesystem error from writing `body` to `path`.
 pub fn write_body_to_file(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, body)
 }
@@ -249,8 +322,8 @@ pub fn write_body_to_file(path: &std::path::Path, body: &[u8]) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::{
-        authority_has_explicit_port, collect_response_headers, push_bounded_body, uri_authority, uri_authority_at,
-        wire_authority, wire_host,
+        authority_has_explicit_port, collect_response_headers, parse_content_length, push_bounded_body, uri_authority,
+        uri_authority_at, validate_h2_h3_request_headers, wire_authority, wire_host,
     };
 
     #[test]
@@ -306,6 +379,8 @@ mod tests {
         assert!(authority_has_explicit_port("vhost.example:8443"));
         assert!(authority_has_explicit_port("[::1]:8443"));
         assert!(!authority_has_explicit_port("[::1]"));
+        assert!(!authority_has_explicit_port("vhost.example:+8443"));
+        assert!(!authority_has_explicit_port("[::1]:+8443"));
         // An unset port (0) is treated as "not named".
         assert_eq!(wire_authority("example.com", 0, true), "example.com");
     }
@@ -394,6 +469,79 @@ mod tests {
             "Location must be excluded before the cap: {collected:?}"
         );
         assert_eq!(collected[0].0, "x-hdr-0", "iteration order preserved: {collected:?}");
+    }
+
+    #[test]
+    fn h2_h3_request_header_validation_rejects_connection_specific_fields() {
+        assert!(validate_h2_h3_request_headers(&[]).is_ok());
+        assert!(validate_h2_h3_request_headers(&[("x-custom", "1")]).is_ok());
+        assert!(validate_h2_h3_request_headers(&[("te", "trailers")]).is_ok());
+        for (name, value) in [
+            ("connection", "close"),
+            ("proxy-connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+        ] {
+            assert!(
+                validate_h2_h3_request_headers(&[(name, value)]).is_err(),
+                "{name}: {value} must be rejected"
+            );
+        }
+        assert!(validate_h2_h3_request_headers(&[("te", "gzip")]).is_err());
+    }
+
+    #[test]
+    fn response_headers_keep_valid_utf8_and_skip_invalid_bytes() {
+        let mut map = hyper::HeaderMap::new();
+        map.insert(
+            "x-note",
+            hyper::header::HeaderValue::from_bytes("café".as_bytes()).expect("valid UTF-8 header"),
+        );
+        map.insert(
+            "x-bad",
+            hyper::header::HeaderValue::from_bytes(&[0xff, 0xfe]).expect("obs-text header"),
+        );
+        map.insert("location", hyper::header::HeaderValue::from_static("/next"));
+        let headers = collect_response_headers(&map);
+        assert_eq!(headers, vec![("x-note".to_string(), "café".to_string())]);
+    }
+
+    #[test]
+    fn content_length_parses_valid_duplicates_and_rejects_conflicts() {
+        let mut headers = hyper::HeaderMap::new();
+        assert_eq!(parse_content_length(&headers), Ok(None));
+        headers.append(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from_static("10"),
+        );
+        assert_eq!(parse_content_length(&headers), Ok(Some(10)));
+        headers.append(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from_static(" 10 "),
+        );
+        assert_eq!(parse_content_length(&headers), Ok(Some(10)));
+        headers.append(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from_static("11"),
+        );
+        assert!(parse_content_length(&headers).is_err());
+
+        let mut comma = hyper::HeaderMap::new();
+        comma.insert(
+            hyper::header::CONTENT_LENGTH,
+            hyper::header::HeaderValue::from_static("5, 5"),
+        );
+        assert_eq!(parse_content_length(&comma), Ok(Some(5)));
+
+        for bad in ["", "-1", "+1", "1x", "1 2", "5,,5"] {
+            let mut map = hyper::HeaderMap::new();
+            map.insert(
+                hyper::header::CONTENT_LENGTH,
+                hyper::header::HeaderValue::from_str(bad).expect("header value"),
+            );
+            assert!(parse_content_length(&map).is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! `route` subcommand handler.
 
-use super::{print_stdout, resolve_for_tcp_servers, DEFAULT_PORT};
+use super::{DEFAULT_PORT, print_stdout, resolve_for_tcp_servers};
 use clap::ArgMatches;
+use ip_tools::RouteHop;
+use ip_tools::RouteRepeat;
+use ip_tools::TracerouteConfig;
 use ip_tools::report::{render_route, render_route_repeat, to_json};
 use ip_tools::route as ip_route;
 use ip_tools::style::Style;
 use ip_tools::target::Target;
-use ip_tools::RouteHop;
-use ip_tools::RouteRepeat;
-use ip_tools::TracerouteConfig;
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Duration;

@@ -2,8 +2,8 @@
 
 use std::net::SocketAddr;
 
-use super::latency::LatencySummary;
 use super::FailureKind;
+use super::latency::LatencySummary;
 
 /// A single failure-mode count within a repeated probe.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

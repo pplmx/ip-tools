@@ -29,6 +29,10 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(e) = super::validate_h2_h3_headers(&headers) {
+        eprintln!("Error: {e}");
+        return ExitCode::FAILURE;
+    }
     let body = match super::parse_body(sub_m) {
         Ok(b) => b,
         Err(e) => {

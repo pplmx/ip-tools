@@ -50,10 +50,10 @@ jobs:
                     components: clippy
             -   uses: Swatinem/rust-cache@v2
             -   name: Clippy check
-                run: cargo clippy --all-targets --all-features --workspace -- -D warnings -W clippy::pedantic -W clippy::nursery
+                run: cargo clippy --all-targets --all-features --workspace -- -D warnings
 
     msrv:
-        name: MSRV (1.88)
+        name: MSRV (1.100)
         runs-on: ubuntu-latest
         steps:
             -   name: Checkout repository
@@ -61,7 +61,7 @@ jobs:
             -   name: Install Rust toolchain
                 uses: dtolnay/rust-toolchain@stable
                 with:
-                    toolchain: "1.88"
+                    toolchain: "1.100"
             -   uses: Swatinem/rust-cache@v2
             -   name: Check MSRV
                 run: cargo check --all-targets --all-features --workspace
@@ -129,10 +129,10 @@ jobs:
                 # stable. Bump the date and regenerate the baseline together.
                 uses: dtolnay/rust-toolchain@master
                 with:
-                    toolchain: nightly-2026-07-25
+                    toolchain: nightly-2026-11-23
             -   name: Check public API diff
                 env:
-                    RUSTUP_TOOLCHAIN: nightly-2026-07-25
+                    RUSTUP_TOOLCHAIN: nightly-2026-11-23
                 run: cargo public-api --manifest-path Cargo.toml -sss | diff - api-baseline.txt
 
     deny:
@@ -146,3 +146,14 @@ jobs:
                 uses: taiki-e/install-action@cargo-deny
             -   name: Run cargo-deny
                 run: cargo deny check
+
+    markdown:
+        name: Markdown (rumdl)
+        runs-on: ubuntu-latest
+        steps:
+            -   name: Checkout repository
+                uses: actions/checkout@v7
+            -   name: Install uv
+                uses: astral-sh/setup-uv@v7
+            -   name: Check Markdown documents
+                run: uv tool run --from 'rumdl==0.4.3' rumdl check .

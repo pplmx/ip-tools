@@ -1,3 +1,5 @@
+//! Integration tests for top-level CLI dispatch, help, completions and output handling.
+
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
@@ -243,6 +245,21 @@ fn completions_subcommand_generates_for_each_supported_shell() {
 }
 
 #[test]
+fn completions_rejects_json_output_flag() {
+    for args in [
+        vec!["completions", "bash", "--json"],
+        vec!["--json", "completions", "bash"],
+    ] {
+        Command::cargo_bin("ip-tools")
+            .unwrap()
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(contains("not supported for completions"));
+    }
+}
+
+#[test]
 fn completions_output_survives_an_early_closing_pipe() {
     // A `completions zsh | head` (a pager, a preview) closes stdout early;
     // that must not panic with a BrokenPipe backtrace — the script is
@@ -251,12 +268,30 @@ fn completions_output_survives_an_early_closing_pipe() {
     use std::io::Read;
     // powershell generates the largest script (~38 KiB), keeping the child
     // likely to still be writing when the read end is closed.
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ip-tools"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ip-tools"));
+    command
         .args(["completions", "powershell"])
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn completions");
+        .stderr(std::process::Stdio::null());
+    // A 39 KiB write fits in Linux's default 64 KiB pipe buffer, so the child
+    // can exit before the reader closes and the test would never exercise
+    // EPIPE. Shrink the pipe in the child before exec so the script exceeds
+    // the buffer and must block until the reader closes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs in the child after fork and calls only the
+        // async-signal-safe `fcntl(2)` system call before returning / exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::fcntl(1, libc::F_SETPIPE_SZ, 4096) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().expect("spawn completions");
     let mut buf = [0u8; 1];
     {
         let mut out = child.stdout.take().expect("piped stdout");

@@ -2,12 +2,12 @@
 
 use super::{parallel_map, parse_custom_servers, print_stdout};
 use clap::ArgMatches;
-use ip_tools::dns::{aggregate_repeat, DnsClient};
+use ip_tools::dns::{DnsClient, aggregate_repeat};
 use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, ResolverKind};
 use ip_tools::report::{render_dns, render_dns_repeat, to_json};
 use ip_tools::style::Style;
 use ip_tools::target::Target;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         }
     }
 
-    let custom: Vec<SocketAddr> = match parse_custom_servers(sub_m) {
+    let custom = match parse_custom_servers(sub_m) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -67,12 +67,16 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let insecure = sub_m.get_flag("insecure");
     let doh_endpoints: Vec<String> = sub_m
         .get_many::<String>("doh")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
-        .map(|vals| vals.cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|vals| vals.cloned().collect());
+    if insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
+        eprintln!(
+            "Error: --insecure has no effect without --doh or --dot (it only skips encrypted DNS endpoint certificate validation)"
+        );
+        return ExitCode::from(2);
+    }
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     // `--concurrency` parallelizes a multi-target DNS health sweep (default 1
     // preserves the original sequential ordering/semantics).
@@ -95,6 +99,10 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     } else {
         vec![DnsRecordType::A, DnsRecordType::Aaaa]
     };
+    // Build the resolver pools once for the sweep (created only after all
+    // command arguments validate).
+    let has_custom_resolvers = !custom.is_empty();
+    let dns_client = std::sync::Arc::new(DnsClient::new(&custom, timeout, 1));
 
     // Resolve every target, parallelizing across hosts when `--concurrency` > 1.
     // `parallel_map` returns results in completion order, so each item carries
@@ -106,7 +114,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
     let mut indexed: Vec<(usize, TargetDns)> = parallel_map(targets_with_index, concurrency, move |(idx, target)| {
         let record_types = record_types.clone();
-        let custom = custom.clone();
+        let dns_client = dns_client.clone();
         let doh_endpoints = doh_endpoints.clone();
         let dot_eps = dot_eps.clone();
         let progress = progress_for_tasks.clone();
@@ -114,7 +122,8 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
             let result = dns_compute(
                 &target,
                 &record_types,
-                &custom,
+                &dns_client,
+                has_custom_resolvers,
                 &doh_endpoints,
                 &dot_eps,
                 count,
@@ -207,7 +216,8 @@ struct TargetDns {
 async fn dns_compute(
     target: &Target,
     record_types: &[DnsRecordType],
-    custom: &[SocketAddr],
+    client: &std::sync::Arc<DnsClient>,
+    has_custom_resolvers: bool,
     doh_endpoints: &[String],
     dot_eps: &[String],
     count: usize,
@@ -234,7 +244,6 @@ async fn dns_compute(
         // the output stays stable.
         if record_types.len() == 1 && record_types[0] == DnsRecordType::Ptr {
             let query_name = reverse_zone(literal);
-            let client = DnsClient::new(custom, timeout, 1);
             // `--count N` repeats the reverse lookup and aggregates
             // per-resolver latency/failure statistics exactly like any other
             // record type; the user's IP target labels the report.
@@ -259,18 +268,16 @@ async fn dns_compute(
                     results,
                 };
             }
-            let mut observations = client.resolve(&query_name, DnsRecordType::Ptr).await;
-            observations.extend(
-                encrypted_dns(
-                    doh_endpoints,
-                    dot_eps,
-                    &query_name,
-                    DnsRecordType::Ptr,
-                    timeout,
-                    insecure,
-                )
-                .await,
-            );
+            let mut observations = super::resolve_dns_sources(
+                client,
+                &query_name,
+                &[DnsRecordType::Ptr],
+                doh_endpoints,
+                dot_eps,
+                timeout,
+                insecure,
+            )
+            .await;
             for o in &mut observations {
                 o.hostname.clone_from(&target.host);
             }
@@ -287,8 +294,10 @@ async fn dns_compute(
         // silently dropping it: the PTR branch above *does* use the resolver,
         // so the same flags do opposite things across record types and the
         // gap is easy to trip by accident.
-        if !custom.is_empty() || !doh_endpoints.is_empty() || !dot_eps.is_empty() {
-            eprintln!("Note: --server/--doh/--dot are ignored for an IP-literal forward lookup (the address is reported directly, nothing is resolved); use --record-type PTR <ip> to query a resolver for the reverse zone");
+        if has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty() {
+            eprintln!(
+                "Note: --server/--doh/--dot are ignored for an IP-literal forward lookup (the address is reported directly, nothing is resolved); use --record-type PTR <ip> to query a resolver for the reverse zone"
+            );
         }
         // An IP literal with `--count N` (N>1) is re-queried only in the
         // reverse-PTR branch above; for a forward record type `--count` has no
@@ -296,7 +305,9 @@ async fn dns_compute(
         // would silently degrade to a single shot. Warn instead of pretending
         // the count was honored, matching the fail-fast spirit of `--count 0`.
         if count > 1 {
-            eprintln!("Note: --count {count} is ignored for an IP-literal target (no repeat aggregation applies); use --record-type PTR <ip> to repeat a reverse lookup");
+            eprintln!(
+                "Note: --count {count} is ignored for an IP-literal target (no repeat aggregation applies); use --record-type PTR <ip> to repeat a reverse lookup"
+            );
         }
         return TargetDns {
             host: target.host.clone(),
@@ -306,7 +317,6 @@ async fn dns_compute(
         };
     }
 
-    let client = DnsClient::new(custom, timeout, 1);
     if repeat {
         let mut results = Vec::new();
         for &rt in record_types {
@@ -320,11 +330,16 @@ async fn dns_compute(
             results,
         }
     } else {
-        let mut observations = Vec::new();
-        for &rt in record_types {
-            observations.extend(client.resolve(&target.host, rt).await);
-            observations.extend(encrypted_dns(doh_endpoints, dot_eps, &target.host, rt, timeout, insecure).await);
-        }
+        let observations = super::resolve_dns_sources(
+            client,
+            &target.host,
+            record_types,
+            doh_endpoints,
+            dot_eps,
+            timeout,
+            insecure,
+        )
+        .await;
         TargetDns {
             host: target.host.clone(),
             repeat: false,
@@ -332,26 +347,6 @@ async fn dns_compute(
             results: Vec::new(),
         }
     }
-}
-
-/// Query every configured encrypted-DNS endpoint (`DoH` then `DoT`) for
-/// `host`/`rt`, returning one observation per endpoint.
-async fn encrypted_dns(
-    https_endpoints: &[String],
-    tls_endpoints: &[String],
-    host: &str,
-    rt: DnsRecordType,
-    timeout: Duration,
-    insecure: bool,
-) -> Vec<DnsObservation> {
-    let mut out = Vec::with_capacity(https_endpoints.len() + tls_endpoints.len());
-    for endpoint in https_endpoints {
-        out.push(ip_tools::dns::doh_query(endpoint, host, rt, timeout, insecure).await);
-    }
-    for endpoint in tls_endpoints {
-        out.push(ip_tools::dns::dot_query(endpoint, host, rt, timeout, insecure).await);
-    }
-    out
 }
 
 /// Repeatedly query each encrypted-DNS endpoint `count` times and aggregate
@@ -492,7 +487,7 @@ fn literal_observations(host: &str, literal: IpAddr, record_types: &[DnsRecordTy
 }
 
 /// Parse a `--record-type` argument into a [`DnsRecordType`].
-fn parse_record_type(s: &str) -> Option<DnsRecordType> {
+pub(super) fn parse_record_type(s: &str) -> Option<DnsRecordType> {
     match s.to_ascii_uppercase().as_str() {
         "A" => Some(DnsRecordType::A),
         "AAAA" => Some(DnsRecordType::Aaaa),

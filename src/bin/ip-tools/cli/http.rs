@@ -148,8 +148,9 @@ pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<su
 /// destination, with the response status/protocol/TTFB when present. Shared
 /// by `http`, `http2` and `http3`.
 pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> String {
-    let mut out =
-        String::from("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped\n");
+    let mut out = String::from(
+        "host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped\n",
+    );
     for (host, results) in per_target {
         for o in results {
             // The HTTPS probes embed the negotiated TLS handshake in each
@@ -159,7 +160,10 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             // The presented identity is what TLS observed, or the host the
             // probe was asked to present when no TLS layer exists (a failed
             // connection or a cleartext `--plain` row).
-            let presented_sni = tls.map_or(o.host.as_str(), |t| t.sni.as_str());
+            let presented_sni = tls.map_or_else(
+                || o.host.trim_start_matches('[').trim_end_matches(']'),
+                |t| t.sni.as_str(),
+            );
             out.push_str(&csv_field(host));
             out.push(',');
             out.push_str(&csv_field(&o.destination.to_string()));
@@ -194,7 +198,7 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             // The served certificate's SANs and the `covers <sni>` verdict,
             // mirroring `tls --csv` and the human `covers <sni>: yes/no` row —
             // a wrong-host/wildcard mismatch must survive a spreadsheet sweep.
-            out.push_str(&csv_field(&cert.map(|c| c.sans.join(";")).unwrap_or_default()));
+            out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
             out.push(',');
             // The `covers` verdict: "yes" when the SANs cover the presented
             // SNI, "no" when a certificate was presented but does not cover it
@@ -321,7 +325,9 @@ mod tests {
     fn head(destination: &str) -> String {
         // The repeated leading columns (host..not_after), after which the
         // per-row assertions anchor the sans+covers pair.
-        format!("example.com,{destination},HTTP/1.1,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,2027-01-01T00:00:00Z,")
+        format!(
+            "example.com,{destination},HTTP/1.1,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,2027-01-01T00:00:00Z,"
+        )
     }
 
     #[test]
@@ -342,7 +348,9 @@ mod tests {
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
-            Some("host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped")
+            Some(
+                "host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped"
+            )
         );
         assert!(
             lines
@@ -394,5 +402,17 @@ mod tests {
         let row = out.lines().nth(1).expect("data row");
         let columns: Vec<&str> = row.split(',').collect();
         assert_eq!(columns.get(8).copied(), Some("example.com"), "sni column: {row}");
+
+        let mut v6_plain = obs("[::1]:80", None);
+        v6_plain.host = "[::1]".into();
+        v6_plain.tls = None;
+        let out = render_http_csv(&[("example.com".to_string(), vec![v6_plain])]);
+        let row = out.lines().nth(1).expect("data row");
+        let columns: Vec<&str> = row.split(',').collect();
+        assert_eq!(
+            columns.get(8).copied(),
+            Some("::1"),
+            "plain/failed IPv6 row must present the wire SNI form: {row}"
+        );
     }
 }
