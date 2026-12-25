@@ -346,7 +346,7 @@ fn tcp_failure_json_contract_serializes_the_failure_object() {
     let addr = {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let addr = l.local_addr().expect("listener addr");
-        drop(l); // nothing listens now: connect => ECONNREFUSED
+        drop(l); // nothing listens now: refused, or timeout on stacks that retry
         addr
     };
     let out = cmd()
@@ -360,10 +360,10 @@ fn tcp_failure_json_contract_serializes_the_failure_object() {
         .as_array()
         .and_then(|a| a.first())
         .expect("single observation");
-    let failure = obs.get("failure").expect("a refused probe must carry a failure object");
-    assert_eq!(
-        failure.get("kind").and_then(serde_json::Value::as_str),
-        Some("connection_refused"),
+    let failure = obs.get("failure").expect("a failed probe must carry a failure object");
+    let kind = failure.get("kind").and_then(serde_json::Value::as_str);
+    assert!(
+        matches!(kind, Some("connection_refused" | "timeout")),
         "FailureKind must serialize snake_case: {failure}"
     );
     assert!(

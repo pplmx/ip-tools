@@ -332,7 +332,7 @@ pub fn authority_has_explicit_port(input: &str) -> bool {
     if t.starts_with('[') {
         return t
             .split_once(']')
-            .is_some_and(|(_, after)| after.strip_prefix(':').is_some_and(&valid_port));
+            .is_some_and(|(_, after)| after.strip_prefix(':').is_some_and(valid_port));
     }
     t.rsplit_once(':')
         .is_some_and(|(host, port)| !host.contains(':') && valid_port(port))
