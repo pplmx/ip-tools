@@ -235,7 +235,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Err(e) => return super::usage_error(e),
     };
     if matches!(protocol.as_str(), "http2" | "http3")
-        && let Err(e) = super::validate_h2_h3_headers(&headers)
+        && let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers)
     {
         return super::usage_error(e);
     }

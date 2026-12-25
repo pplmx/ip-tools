@@ -20,7 +20,7 @@ use ip_tools::dns::DnsClient;
 use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
 use ip_tools::report::to_json;
 use ip_tools::style::Style;
-use ip_tools::target::Target;
+use ip_tools::target::{Target, strip_host_brackets};
 use ip_tools::text::escape_control_chars;
 use ip_tools::{get_local_ip, list_net_ifs};
 use progress::Progress;
@@ -36,15 +36,14 @@ const MAX_CONCURRENCY: usize = 256;
 /// certainly mistaken unit (e.g. passing nanoseconds) and can overflow
 /// deadline arithmetic on some platforms.
 const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
-/// Cap on the response-body snippet the library keeps in each observation
-/// (mirrors `http::common::BODY_SNIPPET_BYTES` — the library module is crate
-/// private, so the CLI names the same bound for its `--expect-contains`
-/// caveat rather than importing it).
-const SNIPPET_BODY_BYTES: u64 = 1024;
+/// Cap on the response-body snippet the library keeps in each observation,
+/// shared from `ip_tools::http::BODY_SNIPPET_BYTES` so the CLI caveat and wire
+/// capture cannot drift.
+const SNIPPET_BODY_BYTES: u64 = ip_tools::http::BODY_SNIPPET_BYTES as u64;
 /// Default port for `tcp`/`tls`/HTTPS probes when none is given.
-pub const DEFAULT_PORT: u16 = 443;
+pub const DEFAULT_PORT: u16 = ip_tools::http::HTTPS_DEFAULT_PORT;
 /// Default port for cleartext HTTP (`--plain`) probes when none is given.
-pub const DEFAULT_PLAIN_HTTP_PORT: u16 = 80;
+pub const DEFAULT_PLAIN_HTTP_PORT: u16 = ip_tools::http::HTTP_DEFAULT_PORT;
 
 /// Report an invalid invocation (bad/missing/incompatible argument value)
 /// through clap's exit-2 usage-error channel.
@@ -1352,13 +1351,9 @@ where
     // letting an encrypted-resolver health check believe its resolver was in
     // play for a literal it never sent anywhere.
     if (!servers.is_empty() || !doh_endpoints.is_empty() || !dot_eps.is_empty())
-        && targets.iter().any(|t| {
-            t.host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok()
-        })
+        && targets
+            .iter()
+            .any(|t| strip_host_brackets(&t.host).parse::<std::net::IpAddr>().is_ok())
     {
         eprintln!(
             "Note: --server/--doh/--dot are ignored for an IP-literal target (the address is probed directly, nothing is resolved)"
@@ -1908,7 +1903,7 @@ async fn resolve_for_tcp_servers_detailed_with_client(
 ) -> Result<TargetResolution, String> {
     // Bracket-form IPv6 literals (`[::1]`, as parsed from `[::1]:443`) must be
     // recognized as literals here, not sent to a resolver.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = strip_host_brackets(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(TargetResolution {
             addresses: vec![ip],
@@ -2178,34 +2173,6 @@ pub fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>,
     }
     validate_host_header_override(&headers)?;
     Ok(headers)
-}
-
-/// Reject request headers forbidden in HTTP/2 and HTTP/3 (RFC 9113 §8.2.2,
-/// RFC 9114 §4.2), matching the library-side guard in the probes. Validating
-/// here turns a protocol-invalid flag combination into a fail-fast CLI error
-/// instead of a per-destination `Protocol` observation that exits 0 unless
-/// `--strict` is also passed.
-fn validate_h2_h3_headers(headers: &[(String, String)]) -> Result<(), String> {
-    const FORBIDDEN: [&str; 5] = [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-    ];
-    for (name, value) in headers {
-        if FORBIDDEN.iter().any(|forbidden| name.eq_ignore_ascii_case(forbidden)) {
-            return Err(format!(
-                "connection-specific request header {name:?} is not allowed in HTTP/2 or HTTP/3"
-            ));
-        }
-        if name.eq_ignore_ascii_case("te") && !value.trim().eq_ignore_ascii_case("trailers") {
-            return Err(format!(
-                "HTTP/2 and HTTP/3 only allow TE: trailers, got {name:?}: {value:?}"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Validate an explicit `host` header override as a URI authority before any

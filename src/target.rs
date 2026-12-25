@@ -6,10 +6,24 @@ use crate::error::{DiagError, Result};
 /// A resolved target: a hostname (or literal IP) plus a port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Hostname, or an IP literal in textual form (bracketed for IPv6).
+    /// Hostname, or an IP literal in its input spelling; an IPv6 literal keeps
+    /// brackets when supplied as `[addr]` and stays bare when supplied bare.
+    /// Use [`strip_host_brackets`] before address/SNI processing.
     pub host: String,
     /// Port to probe.
     pub port: u16,
+}
+
+/// Strip one matching pair of square brackets from a host literal.
+///
+/// Unbracketed inputs and unbalanced brackets are returned unchanged, unlike
+/// repeated `trim_start_matches('[')`/`trim_end_matches(']')` calls which
+/// silently rewrite malformed values such as `[[::1]]`.
+#[must_use]
+pub fn strip_host_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 impl Target {
@@ -308,6 +322,15 @@ mod tests {
                 port: 443
             }
         );
+    }
+
+    #[test]
+    fn strip_host_brackets_removes_only_one_matching_pair() {
+        assert_eq!(strip_host_brackets("[::1]"), "::1");
+        assert_eq!(strip_host_brackets("::1"), "::1");
+        assert_eq!(strip_host_brackets("[::1"), "[::1");
+        assert_eq!(strip_host_brackets("::1]"), "::1]");
+        assert_eq!(strip_host_brackets("[[::1]]"), "[::1]");
     }
 
     #[test]

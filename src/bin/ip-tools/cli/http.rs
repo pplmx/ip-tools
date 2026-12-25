@@ -6,6 +6,7 @@ use ip_tools::http as ip_http;
 use ip_tools::model::HttpObservation;
 use ip_tools::report::{cert_covers_hostname, render_http, render_http_plain};
 use ip_tools::style::Style;
+use ip_tools::target::strip_host_brackets;
 use std::process::ExitCode;
 
 /// Resolve a target's addresses and perform an HTTPS/HTTP1.1 request to each
@@ -153,10 +154,7 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             // The presented identity is what TLS observed, or the host the
             // probe was asked to present when no TLS layer exists (a failed
             // connection or a cleartext `--plain` row).
-            let presented_sni = tls.map_or_else(
-                || o.host.trim_start_matches('[').trim_end_matches(']'),
-                |t| t.sni.as_str(),
-            );
+            let presented_sni = tls.map_or_else(|| strip_host_brackets(&o.host), |t| t.sni.as_str());
             out.push_str(&csv_field(host));
             out.push(',');
             out.push_str(&csv_field(&o.destination.to_string()));

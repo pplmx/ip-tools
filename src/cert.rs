@@ -17,7 +17,7 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
     // Strip them so the presented name matches the bare IP SAN. A trailing root
     // dot is equivalent for a DNS name (`example.com.`), so normalize it on
     // both sides of the match.
-    let sni = sni.trim_start_matches('[').trim_end_matches(']');
+    let sni = crate::target::strip_host_brackets(sni);
     let sni = sni.strip_suffix('.').unwrap_or(sni);
     if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
         return sans.iter().any(|san| {

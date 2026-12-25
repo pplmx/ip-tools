@@ -14,13 +14,15 @@ use crate::model::{FailureKind, ProbeError};
 use bytes::Buf;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Build a QUIC client configuration for the given trust mode (insecure skips
-/// certificate validation, per the `--insecure` CLI flag).
-fn quic_client_config_from(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
+static QUIC_CONFIGS: std::sync::LazyLock<std::sync::RwLock<HashMap<bool, QuinnClientConfig>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+fn build_quic_client_config(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
     let rustls_cfg = match mode {
         crate::tls::TlsMode::Roots(roots) => {
             let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
@@ -38,6 +40,31 @@ fn quic_client_config_from(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientC
     };
     let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
     Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
+}
+
+/// Build a QUIC client configuration for the given trust mode (insecure skips
+/// certificate validation, per the `--insecure` CLI flag). Default-roots and
+/// insecure configurations are cached per mode so repeated probes do not
+/// rebuild rustls roots/VERIFY state.
+fn quic_client_config_from(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
+    let cache_key = match mode {
+        crate::tls::TlsMode::Roots(roots) if std::ptr::eq(roots, crate::tls::roots_ref()) => Some(false),
+        crate::tls::TlsMode::Insecure => Some(true),
+        crate::tls::TlsMode::Roots(_) => None,
+    };
+    if let Some(insecure) = cache_key {
+        if let Some(config) = QUIC_CONFIGS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&insecure)
+        {
+            return Ok(config.clone());
+        }
+        let config = build_quic_client_config(mode)?;
+        let mut cache = QUIC_CONFIGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return Ok(cache.entry(insecure).or_insert(config).clone());
+    }
+    build_quic_client_config(mode)
 }
 
 /// Bind a client QUIC endpoint on an ephemeral port suitable for `destination`.

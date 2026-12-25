@@ -16,7 +16,7 @@ use ip_tools::report::{
     render_diagnoses, render_dns, render_http, render_http_plain, render_probe, render_tcp, render_tls, to_json,
 };
 use ip_tools::style::Style;
-use ip_tools::target::Target;
+use ip_tools::target::{Target, strip_host_brackets};
 use ip_tools::tcp as ip_tcp;
 use ip_tools::tls as ip_tls;
 use serde::Serialize;
@@ -127,7 +127,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     };
-    if !plain && let Err(e) = super::validate_h2_h3_headers(&headers) {
+    if !plain && let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers) {
         return super::usage_error(e);
     }
     let body = match super::parse_body(sub_m) {
@@ -181,12 +181,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
             let progress = progress_for_tasks.clone();
             let probe_limit = probe_limit.clone();
             async move {
-                let literal = target
-                    .host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<IpAddr>()
-                    .is_ok();
+                let literal = strip_host_brackets(&target.host).parse::<IpAddr>().is_ok();
                 if !reverse
                     && literal
                     && (has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty())
@@ -338,7 +333,7 @@ async fn diagnose_one(
     // `--sni` well-defined.
     let mut dns_obs = Vec::new();
     let mut addresses: Vec<IpAddr> = Vec::new();
-    let literal = target.host.trim_start_matches('[').trim_end_matches(']');
+    let literal = strip_host_brackets(&target.host);
     if let Ok(ip) = literal.parse::<IpAddr>() {
         addresses.push(ip);
     } else {
@@ -407,10 +402,7 @@ async fn diagnose_one(
     if reverse {
         // An IP-literal target reverses itself; a hostname target reverses each
         // resolved address (so --reverse is never silently ignored).
-        let reverse_addresses: Vec<IpAddr> = target
-            .host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
+        let reverse_addresses: Vec<IpAddr> = strip_host_brackets(&target.host)
             .parse::<IpAddr>()
             .map_or_else(|_| addresses.clone(), |ip| vec![ip]);
         for ip in reverse_addresses {

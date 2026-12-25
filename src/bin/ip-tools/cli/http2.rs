@@ -25,7 +25,7 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     };
-    if let Err(e) = super::validate_h2_h3_headers(&headers) {
+    if let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers) {
         return super::usage_error(e);
     }
     let body = match super::parse_body(sub_m) {

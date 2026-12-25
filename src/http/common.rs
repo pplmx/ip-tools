@@ -16,12 +16,18 @@ pub const BODY_SNIPPET_BYTES: usize = 1024;
 /// hostile or chatty server cannot balloon the probe's memory.
 pub const MAX_RESPONSE_HEADERS: usize = 24;
 
-/// Reject request headers forbidden in HTTP/2 and HTTP/3 (RFC 9113 §8.2.2,
-/// RFC 9114 §4.2): connection-specific fields and any `TE` other than
-/// `trailers`. The h2 crate enforces these itself while h3 forwards them, and
-/// H1 accepts them; validating uniformly keeps the three probes consistent
-/// and avoids emitting a protocol violation on the wire.
-pub fn validate_h2_h3_request_headers(headers: &[(&str, &str)]) -> Result<(), String> {
+/// Reject request headers forbidden in HTTP/2 and HTTP/3.
+///
+/// RFC 9113 §8.2.2 and RFC 9114 §4.2 forbid connection-specific fields and
+/// any `TE` other than `trailers`. The h2 crate enforces these itself while h3
+/// forwards them, and H1 accepts them; validating uniformly keeps the three
+/// probes consistent and avoids emitting a protocol violation on the wire.
+///
+/// # Errors
+///
+/// Returns an error naming the offending header when a connection-specific
+/// field or non-`trailers` `TE` value is present.
+pub fn validate_h2_h3_request_headers<T: AsRef<str>, U: AsRef<str>>(headers: &[(T, U)]) -> Result<(), String> {
     const FORBIDDEN: [&str; 5] = [
         "connection",
         "proxy-connection",
@@ -29,7 +35,8 @@ pub fn validate_h2_h3_request_headers(headers: &[(&str, &str)]) -> Result<(), St
         "transfer-encoding",
         "upgrade",
     ];
-    for (name, value) in headers {
+    for (raw_name, raw_value) in headers {
+        let (name, value) = (raw_name.as_ref(), raw_value.as_ref());
         if FORBIDDEN.iter().any(|forbidden| name.eq_ignore_ascii_case(forbidden)) {
             return Err(format!(
                 "connection-specific request header {name:?} is not allowed in HTTP/2 or HTTP/3"
@@ -143,7 +150,7 @@ pub fn http_error(step: &str, e: impl std::fmt::Display) -> ProbeError {
 /// literals (RFC 7230 §5.4 / RFC 3986 §3.2.2). Idempotent.
 #[must_use]
 pub fn wire_host(host: &str) -> &str {
-    host.trim_start_matches('[').trim_end_matches(']')
+    crate::target::strip_host_brackets(host)
 }
 
 /// The URI-authority form of a wire host: an IPv6 literal must be bracketed
@@ -168,9 +175,9 @@ pub fn uri_authority(host: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Scheme default ports: the port omitted from a wire authority is 443 for
-/// HTTPS and 80 for HTTP (RFC 7230 §5.4).
+/// Default port for HTTPS probes (RFC 7230 §5.4).
 pub const HTTPS_DEFAULT_PORT: u16 = 443;
+/// Default port for cleartext HTTP probes (RFC 7230 §5.4).
 pub const HTTP_DEFAULT_PORT: u16 = 80;
 
 /// Whether `input` unambiguously carries an authority port: either bracketed
@@ -338,6 +345,8 @@ mod tests {
         assert_eq!(wire_host("[::1]"), "::1");
         assert_eq!(wire_host("[2001:db8::1]"), "2001:db8::1");
         assert_eq!(wire_host("::1"), "::1");
+        assert_eq!(wire_host("[::1"), "[::1");
+        assert_eq!(wire_host("[[::1]]"), "[::1]");
         assert_eq!(wire_host("vhost.example"), "vhost.example");
         assert_eq!(wire_host("1.2.3.4"), "1.2.3.4");
     }
@@ -483,7 +492,7 @@ mod tests {
 
     #[test]
     fn h2_h3_request_header_validation_rejects_connection_specific_fields() {
-        assert!(validate_h2_h3_request_headers(&[]).is_ok());
+        assert!(validate_h2_h3_request_headers::<&str, &str>(&[]).is_ok());
         assert!(validate_h2_h3_request_headers(&[("x-custom", "1")]).is_ok());
         assert!(validate_h2_h3_request_headers(&[("te", "trailers")]).is_ok());
         for (name, value) in [

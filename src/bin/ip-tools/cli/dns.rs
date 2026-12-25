@@ -6,7 +6,7 @@ use ip_tools::dns::{DnsClient, aggregate_repeat};
 use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, ResolverKind};
 use ip_tools::report::{render_dns, render_dns_repeat, to_json};
 use ip_tools::style::Style;
-use ip_tools::target::Target;
+use ip_tools::target::{Target, strip_host_brackets};
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -221,12 +221,7 @@ async fn dns_compute(
     // An IP-literal target is already an address: it is reported as its own
     // record for the matching family and an empty (no-records, no-error)
     // answer for the other — like a NODATA reply, never a lookup error.
-    let literal = target
-        .host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-        .ok();
+    let literal = strip_host_brackets(&target.host).parse::<IpAddr>().ok();
     // A DNS repeat is hostname-centric (aggregate per-resolver/per-record-type
     // latency + failure stats over `--count`), so IP-literal targets skip it.
     let repeat = literal.is_none() && count > 1;

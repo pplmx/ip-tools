@@ -31,7 +31,7 @@ use crate::{RouteHop, RouteRepeat};
 /// explicit. An IP-literal presentation equal to the destination is the
 /// ordinary case and is not shown.
 fn presented_name_differs(presented: &str, destination: std::net::SocketAddr) -> bool {
-    let trimmed = presented.trim_start_matches('[').trim_end_matches(']');
+    let trimmed = crate::target::strip_host_brackets(presented);
     trimmed
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip != destination.ip())
@@ -97,7 +97,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
 /// spellings of the same address (`[::1]` vs `::1`) compare equal. A bare
 /// name is returned unchanged.
 fn trim_brackets(s: &str) -> &str {
-    s.trim_start_matches('[').trim_end_matches(']')
+    crate::target::strip_host_brackets(s)
 }
 
 /// Whether two labels denote the same address or name; IP literals compare by

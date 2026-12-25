@@ -9,9 +9,11 @@
 
 pub(crate) mod common;
 
+pub use crate::http::common::{
+    BODY_SNIPPET_BYTES, HTTP_DEFAULT_PORT, HTTPS_DEFAULT_PORT, MAX_BODY_BYTES, validate_h2_h3_request_headers,
+};
 use crate::http::common::{
-    BODY_SNIPPET_BYTES, MAX_BODY_BYTES, body_snippet_string, build_tls_observation, collect_response_headers,
-    http_error, push_bounded_body,
+    body_snippet_string, build_tls_observation, collect_response_headers, http_error, push_bounded_body,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, TlsObservation};

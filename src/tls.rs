@@ -15,6 +15,7 @@ use crate::tcp::classify_io_error;
 use crate::text::escape_control_chars;
 use crate::time::format_utc;
 use rustls_pki_types::ServerName;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,7 +77,7 @@ pub(crate) enum TlsMode<'a> {
 }
 
 /// Which TLS protocol versions to offer during the handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TlsProtocol {
     /// Offer the rustls defaults (TLS 1.2 and 1.3).
     Auto,
@@ -97,16 +98,56 @@ fn protocol_versions(protocol: TlsProtocol) -> &'static [&'static rustls::Suppor
     }
 }
 
-/// Build a TLS client configuration offering the given ALPN protocols and
-/// trusting `roots`.
-fn client_config(alpn: &[&[u8]], roots: &rustls::RootCertStore, protocol: TlsProtocol) -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+type ClientConfigKey = (Vec<Vec<u8>>, TlsProtocol, bool);
+
+static CLIENT_CONFIGS: std::sync::LazyLock<std::sync::RwLock<HashMap<ClientConfigKey, Arc<rustls::ClientConfig>>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+fn build_client_config(
+    alpn: &[&[u8]],
+    roots: Option<&rustls::RootCertStore>,
+    protocol: TlsProtocol,
+) -> Arc<rustls::ClientConfig> {
+    let provider = crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(protocol_versions(protocol))
-        .expect("ring supports the selected TLS protocols")
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+        .expect("ring supports the selected TLS protocols");
+    let mut config = if let Some(roots) = roots {
+        builder.with_root_certificates(roots.clone()).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+            .with_no_client_auth()
+    };
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Arc::new(config)
+}
+
+fn cached_client_config(alpn: &[&[u8]], protocol: TlsProtocol, insecure: bool) -> Arc<rustls::ClientConfig> {
+    let key = (alpn.iter().map(|p| p.to_vec()).collect(), protocol, insecure);
+    if let Some(config) = CLIENT_CONFIGS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Arc::clone(config);
+    }
+    let config = build_client_config(alpn, (!insecure).then(roots_ref), protocol);
+    let mut cache = CLIENT_CONFIGS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(cache.entry(key).or_insert(config))
+}
+
+/// Build a TLS client configuration offering the given ALPN protocols and
+/// trusting `roots` (the default system store is cached per ALPN/protocol).
+fn client_config(alpn: &[&[u8]], roots: &rustls::RootCertStore, protocol: TlsProtocol) -> Arc<rustls::ClientConfig> {
+    if std::ptr::eq(roots, roots_ref()) {
+        cached_client_config(alpn, protocol, false)
+    } else {
+        build_client_config(alpn, Some(roots), protocol)
+    }
 }
 
 /// Build a TLS client configuration that skips certificate verification.
@@ -115,15 +156,7 @@ fn client_config(alpn: &[&[u8]], roots: &rustls::RootCertStore, protocol: TlsPro
 /// private-PKI endpoints; signatures are still verified, so the wire
 /// cryptography is unchanged.
 pub(crate) fn insecure_client_config(alpn: &[&[u8]], protocol: TlsProtocol) -> Arc<rustls::ClientConfig> {
-    let provider = crypto_provider();
-    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(protocol_versions(protocol))
-        .expect("ring supports the selected TLS protocols")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
-        .with_no_client_auth();
-    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Arc::new(config)
+    cached_client_config(alpn, protocol, true)
 }
 
 /// A [`rustls::client::danger::ServerCertVerifier`] that accepts any
@@ -375,7 +408,7 @@ async fn probe_impl(
 /// Build a rustls [`ServerName`] from a host string, supporting IP literals
 /// (bracketed or bare) and DNS hostnames.
 pub(crate) fn server_name(host: &str) -> Option<ServerName<'static>> {
-    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let trimmed = crate::target::strip_host_brackets(host);
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         return Some(ServerName::IpAddress(ip.into()));
     }
@@ -570,5 +603,15 @@ mod tests {
         let hint = plaintext_hint("received corrupt message", "vhost.example").unwrap();
         assert!(hint.contains("cleartext") && hint.contains("--plain"), "{hint}");
         assert!(hint.contains("vhost.example"), "{hint}");
+    }
+
+    #[test]
+    fn default_root_client_configs_are_cached() {
+        let a = client_config(ALPN_HTTP1, roots_ref(), TlsProtocol::Auto);
+        let b = client_config(ALPN_HTTP1, roots_ref(), TlsProtocol::Auto);
+        assert!(Arc::ptr_eq(&a, &b));
+        let plain = insecure_client_config(ALPN_HTTP1, TlsProtocol::Auto);
+        let plain_again = insecure_client_config(ALPN_HTTP1, TlsProtocol::Auto);
+        assert!(Arc::ptr_eq(&plain, &plain_again));
     }
 }
