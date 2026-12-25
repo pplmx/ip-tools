@@ -157,6 +157,6 @@ jobs:
             -   name: Checkout repository
                 uses: actions/checkout@v7
             -   name: Install uv
-                uses: astral-sh/setup-uv@v7
+                uses: astral-sh/setup-uv@v10.4.2
             -   name: Check Markdown documents
                 run: uv tool run --from 'rumdl==0.4.3' rumdl check .
