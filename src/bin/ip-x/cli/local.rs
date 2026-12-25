@@ -1,7 +1,7 @@
 use super::output::{JSON_SCHEMA_VERSION, print_json, print_stdout};
 use clap::ArgMatches;
-use ip_tools::text::escape_control_chars;
-use ip_tools::{get_local_ip, list_net_ifs};
+use ip_x::text::escape_control_chars;
+use ip_x::{get_local_ip, list_net_ifs};
 use serde::Serialize;
 use std::net::IpAddr;
 use std::process::ExitCode;

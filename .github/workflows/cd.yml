@@ -114,7 +114,7 @@ jobs:
                 run: |
                     cd target/${{ matrix.job.target }}/release
 
-                    BINARY_NAME=ip-tools${{ matrix.job.binary-postfix }}
+                    BINARY_NAME=ip-x${{ matrix.job.binary-postfix }}
                     if [[ ${{ matrix.job.target }} == aarch64-unknown-linux-gnu ]]; then
                       GCC_PREFIX="aarch64-linux-gnu-"
                     else
@@ -122,7 +122,7 @@ jobs:
                     fi
                     "$GCC_PREFIX"strip $BINARY_NAME
 
-                    RELEASE_NAME=ip-tools-${GITHUB_REF/refs\/tags\//}-${{ matrix.job.os-name }}-${{ matrix.job.architecture }}
+                    RELEASE_NAME=ip-x-${GITHUB_REF/refs\/tags\//}-${{ matrix.job.os-name }}-${{ matrix.job.architecture }}
                     tar czvf $RELEASE_NAME.tar.gz $BINARY_NAME
 
                     if [[ ${{ runner.os }} == 'Windows' ]]; then
@@ -134,8 +134,8 @@ jobs:
                 uses: softprops/action-gh-release@v3
                 with:
                     files: |
-                        target/${{ matrix.job.target }}/release/ip-tools-*.tar.gz
-                        target/${{ matrix.job.target }}/release/ip-tools-*.sha256
+                        target/${{ matrix.job.target }}/release/ip-x-*.tar.gz
+                        target/${{ matrix.job.target }}/release/ip-x-*.sha256
                 env:
                     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

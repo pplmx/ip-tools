@@ -34,7 +34,7 @@ fn plain_http_commands_default_to_port_80() {
         "probe --protocol http --plain must default to port 80: {out}"
     );
 
-    let tmp = std::env::temp_dir().join(format!("ip-tools-plain-port-{}.txt", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-plain-port-{}.txt", std::process::id()));
     std::fs::write(&tmp, "127.0.0.1\n").expect("write target file");
     let out = stdout(
         &cmd()
@@ -224,7 +224,7 @@ fn diagnose_cli_sni_presents_chosen_hostname_against_listener() {
 
 #[test]
 fn probe_family_cli_rejects_an_empty_target_list() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-empty-{}.txt", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-empty-{}.txt", std::process::id()));
     std::fs::write(&tmp, "# nothing to probe\n\n").expect("write empty target file");
     for sub in ["tcp", "tls", "http", "probe"] {
         cmd()
@@ -244,7 +244,7 @@ fn probe_family_cli_rejects_an_empty_target_list() {
 
 #[test]
 fn dns_and_diagnose_cli_reject_an_empty_target_list() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-empty2-{}.txt", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-empty2-{}.txt", std::process::id()));
     std::fs::write(&tmp, "").expect("write empty target file");
     for sub in ["dns", "diagnose"] {
         cmd()
@@ -262,7 +262,7 @@ fn probe_family_cli_surfaces_a_lost_output_as_failure() {
     use std::process::{Command as StdCommand, Stdio};
     let addr = local_tcp_listener();
     let full = std::fs::File::create("/dev/full").expect("open /dev/full");
-    let out = StdCommand::new(env!("CARGO_BIN_EXE_ip-tools"))
+    let out = StdCommand::new(env!("CARGO_BIN_EXE_ip-x"))
         .args(["tcp", &addr.to_string(), "--timeout", "800"])
         .stdout(Stdio::from(full))
         .output()
@@ -280,7 +280,7 @@ fn probe_family_cli_surfaces_a_lost_output_as_failure() {
 fn completions_cli_surfaces_a_lost_output_as_failure() {
     use std::process::{Command as StdCommand, Stdio};
     let full = std::fs::File::create("/dev/full").expect("open /dev/full");
-    let out = StdCommand::new(env!("CARGO_BIN_EXE_ip-tools"))
+    let out = StdCommand::new(env!("CARGO_BIN_EXE_ip-x"))
         .args(["completions", "zsh"])
         .stdout(Stdio::from(full))
         .output()
@@ -454,8 +454,38 @@ fn cli_rejects_unbounded_count_and_max_body_values() {
 }
 
 #[test]
+fn duplicate_host_headers_are_rejected_as_usage_error() {
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1:1",
+            "--plain",
+            "--header",
+            "host: good.example",
+            "--header",
+            "host: bad host",
+            "--timeout",
+            "100",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(contains("multiple 'host' headers"));
+}
+
+#[test]
+fn target_with_url_path_is_rejected_as_usage_error() {
+    cmd()
+        .args(["http", "example.com/foo", "--plain"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(contains("--path"));
+}
+
+#[test]
 fn cli_rejects_output_body_with_zero_body_cap() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-zero-cap-conflict-{}.bin", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-zero-cap-conflict-{}.bin", std::process::id()));
     cmd()
         .args([
             "http",

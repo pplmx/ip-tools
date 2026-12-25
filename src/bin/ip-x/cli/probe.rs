@@ -1,10 +1,10 @@
-use super::output::{csv_field, failure_counts_csv, push_latency_csv};
+use super::output::{csv_field, failure_counts_csv, push_csv_error, push_csv_unresolved_row, push_latency_csv};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
-use ip_tools::model::ProbeResult;
-use ip_tools::probe as ip_probe;
-use ip_tools::report::render_probe;
-use ip_tools::style::Style;
+use ip_x::model::ProbeResult;
+use ip_x::probe as ip_probe;
+use ip_x::report::render_probe;
+use ip_x::style::Style;
 use std::process::ExitCode;
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +31,12 @@ impl ProbeExpectation {
                         "statuses {{{}}} outside expected {}",
                         outside.join(", "),
                         spec.describes()
+                    ));
+                }
+                if r.failures > 0 {
+                    reasons.push(format!(
+                        "{} of {} attempt(s) failed to complete",
+                        r.failures, r.attempts
                     ));
                 }
             }
@@ -166,7 +172,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Err(e) => return super::usage_error(e),
     };
     if matches!(protocol.as_str(), "http2" | "http3")
-        && let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers)
+        && let Err(e) = ip_x::http::validate_h2_h3_request_headers(&headers)
     {
         return super::usage_error(e);
     }
@@ -263,10 +269,10 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
+fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)], unresolved: &[(String, String)]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses\n",
+        "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses,error\n",
     );
     for (host, results) in per_target {
         for r in results {
@@ -291,8 +297,12 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
                 .collect::<Vec<_>>()
                 .join(";");
             out.push_str(&csv_field(&statuses));
+            push_csv_error(&mut out, None);
             out.push('\n');
         }
+    }
+    for (host, error) in unresolved {
+        push_csv_unresolved_row(&mut out, host, 22, error);
     }
     out
 }
@@ -300,8 +310,8 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ProbeExpectation, parse_expect_rate, render_probe_csv};
-    use ip_tools::model::probe::StatusCount;
-    use ip_tools::model::{FailureCount, FailureKind, LatencyStats, ProbeResult};
+    use ip_x::model::probe::StatusCount;
+    use ip_x::model::{FailureCount, FailureKind, LatencyStats, ProbeResult};
     use std::net::SocketAddr;
 
     fn addr() -> SocketAddr {
@@ -383,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn probe_expectation_status_rejects_incomplete_attempts_even_with_expected_status() {
+        let e = ProbeExpectation {
+            status: Some(super::super::StatusSpec::Class(2)),
+            rate: None,
+        };
+        let mut r = result(0.5, &[(200, 2)]);
+        r.attempts = 3;
+        r.successes = 1;
+        r.failures = 2;
+        let v = e.violation(&r).expect("failed attempts must violate the status gate");
+        assert!(
+            v.contains("2 of 3 attempt(s) failed to complete"),
+            "failure count must be named: {v}"
+        );
+    }
+
+    #[test]
     fn probe_expectation_rate_gates_the_aggregate() {
         let e = ProbeExpectation {
             status: None,
@@ -430,17 +457,27 @@ mod tests {
             count: 1,
         }];
 
-        let csv = render_probe_csv(&[("example.com".into(), vec![r])]);
+        let csv = render_probe_csv(&[("example.com".into(), vec![r])], &[]);
         let mut lines = csv.lines();
         let header = lines.next().expect("header");
-        assert_eq!(header.split(',').count(), 23, "header: {header}");
+        assert_eq!(header.split(',').count(), 24, "header: {header}");
         assert!(header.contains("latency_p90_ms") && header.contains("latency_p99_ms"));
         assert!(header.contains("ttfb_p90_ms") && header.contains("failure_counts"));
         let row: Vec<&str> = lines.next().expect("row").split(',').collect();
-        assert_eq!(row.len(), 23, "row: {row:?}");
+        assert_eq!(row.len(), 24, "row: {row:?}");
         assert_eq!(row[0], "example.com");
         assert_eq!(row[20], "1");
         assert_eq!(row[21], "timeout=1");
         assert_eq!(row[22], "200x1;503x1");
+        assert_eq!(row[23], "");
+
+        let csv = render_probe_csv(&[], &[("bad.example".into(), "resolver failed".into())]);
+        let mut lines = csv.lines();
+        let _ = lines.next().expect("header");
+        let row: Vec<&str> = lines.next().expect("unresolved row").split(',').collect();
+        assert_eq!(row.len(), 24, "unresolved row: {row:?}");
+        assert_eq!(row[0], "bad.example");
+        assert!(row[1..23].iter().all(|field| field.is_empty()), "row: {row:?}");
+        assert_eq!(row[23], "resolver failed");
     }
 }

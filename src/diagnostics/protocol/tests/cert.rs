@@ -20,6 +20,26 @@ fn tls_with_cert(not_after: &str) -> TlsObservation {
     }
 }
 
+fn tls_with_bounds(not_before: &str, not_after: &str) -> TlsObservation {
+    TlsObservation {
+        destination: "1.1.1.1:443".parse().unwrap(),
+        sni: "example.com".into(),
+        success: true,
+        version: Some("TLSv1.3".into()),
+        cipher: Some("AES_256_GCM".into()),
+        alpn: Some("h2".into()),
+        certificate: Some(crate::model::CertificateSummary {
+            subject: "CN=example.com".into(),
+            issuer: "CN=CA".into(),
+            not_before_utc: Some(not_before.into()),
+            not_after_utc: Some(not_after.into()),
+            sans: Vec::new(),
+        }),
+        latency_ms: Some(7),
+        failure: None,
+    }
+}
+
 #[test]
 fn certificate_lifetime_raises_expired_and_expiring() {
     let expired = [tls_with_cert(&crate::time::rfc3339_days_from_now(-5))];
@@ -104,24 +124,6 @@ fn certificate_lifetime_deduped_per_observation() {
 
 #[test]
 fn certificate_lifetime_raises_not_yet_valid() {
-    let tls_with_bounds = |not_before: &str, not_after: &str| TlsObservation {
-        destination: "1.1.1.1:443".parse().unwrap(),
-        sni: "example.com".into(),
-        success: true,
-        version: Some("TLSv1.3".into()),
-        cipher: Some("AES_256_GCM".into()),
-        alpn: Some("h2".into()),
-        certificate: Some(crate::model::CertificateSummary {
-            subject: "CN=example.com".into(),
-            issuer: "CN=CA".into(),
-            not_before_utc: Some(not_before.into()),
-            not_after_utc: Some(not_after.into()),
-            sans: Vec::new(),
-        }),
-        latency_ms: Some(7),
-        failure: None,
-    };
-
     let not_yet = [tls_with_bounds(
         &crate::time::rfc3339_days_from_now(10),
         &crate::time::rfc3339_days_from_now(400),
@@ -149,6 +151,44 @@ fn certificate_lifetime_raises_not_yet_valid() {
     assert!(
         !out.iter().any(|d| d.summary.contains("not yet valid")),
         "past notBefore must not raise not-yet-valid: {out:?}"
+    );
+}
+
+#[test]
+fn certificate_not_yet_valid_catches_a_later_today_window() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    let secs_today = now % 86_400;
+    if secs_today >= 86_399 {
+        return; // no later second remains in today's UTC day
+    }
+    let offset = i64::try_from(86_400 - secs_today - 1).expect("offset fits i64");
+    let not_before = crate::time::rfc3339_relative(offset);
+    let obs = [tls_with_bounds(&not_before, &crate::time::rfc3339_days_from_now(400))];
+    let mut out = Vec::new();
+    certificate_lifetime_rules(&input(&obs, &[], &[]), &mut out);
+    let d = out
+        .iter()
+        .find(|d| d.category == DiagnosticCategory::Certificate)
+        .expect("later-today notBefore verdict");
+    assert_eq!(d.rule, "certificate_not_yet_valid");
+    assert!(d.summary.contains("later today"), "summary: {}", d.summary);
+    assert!(
+        d.evidence.iter().any(|e| e.detail.contains(&not_before)),
+        "evidence must name notBefore {not_before}: {d:?}"
+    );
+
+    let past = [tls_with_bounds(
+        &crate::time::rfc3339_relative(-3600),
+        &crate::time::rfc3339_days_from_now(400),
+    )];
+    let mut out = Vec::new();
+    certificate_lifetime_rules(&input(&past, &[], &[]), &mut out);
+    assert!(
+        !out.iter().any(|d| d.rule == "certificate_not_yet_valid"),
+        "an already-past notBefore must not fire: {out:?}"
     );
 }
 

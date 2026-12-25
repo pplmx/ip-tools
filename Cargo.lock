@@ -1057,8 +1057,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "ip-tools"
-version = "0.2.0"
+name = "ip-x"
+version = "0.3.0"
 dependencies = [
  "assert_cmd",
  "bytes",

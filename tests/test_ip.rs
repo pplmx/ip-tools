@@ -1,6 +1,6 @@
 //! Integration tests for the legacy local-IP helpers.
 
-use ip_tools::{get_local_ip, list_net_ifs};
+use ip_x::{get_local_ip, list_net_ifs};
 
 #[test]
 fn test_get_local_ip() {

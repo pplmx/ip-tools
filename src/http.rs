@@ -10,8 +10,8 @@ pub use crate::http::shared::{
     validate_request_target,
 };
 use crate::http::shared::{
-    BodyCollector, build_tls_observation, collect_response_headers, http_error, parse_content_length,
-    response_has_no_body, validate_probe_inputs, write_body_file_async,
+    BodyCollector, build_failed_tls_observation, build_tls_observation, collect_response_headers, http_error,
+    parse_content_length, response_has_no_body, validate_probe_inputs, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage, TlsObservation};
@@ -468,7 +468,18 @@ async fn probe_impl(
             tls_obs = build_tls_observation(&c, destination, host);
             c
         }
-        Err(err) => return base.with_failure(err.failure),
+        Err(err) => {
+            let crate::tls::TlsConnectError { failure, certificate } = err;
+            let tls_failure = failure.clone();
+            let mut obs = base.with_failure(failure);
+            obs.tls = Some(build_failed_tls_observation(
+                destination,
+                host,
+                tls_failure,
+                certificate.map(|cert| *cert),
+            ));
+            return obs;
+        }
     };
     drive_http1(
         TokioIo::new(conn.stream),
@@ -630,7 +641,7 @@ where
         .uri(path)
         .header("host", default_host);
     if !has_custom("user-agent") {
-        builder = builder.header("user-agent", "ip-tools");
+        builder = builder.header("user-agent", "ip-x");
     }
     if !has_custom("accept") {
         builder = builder.header("accept", "*/*");
@@ -748,7 +759,7 @@ where
     let ended = collector.ended();
     let body_bytes = ended.then_some(collector.bytes_read());
     let body_snippet = collector.snippet_string();
-    let body_capped = collector.body_capped();
+    let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     if ended
         && !header_only

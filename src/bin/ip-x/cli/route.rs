@@ -1,13 +1,13 @@
 use super::output::{JsonEnvelope, csv_field, opt_u64, print_json, print_stdout};
 use super::{DEFAULT_PORT, resolve_target_addresses};
 use clap::ArgMatches;
-use ip_tools::RouteHop;
-use ip_tools::RouteRepeat;
-use ip_tools::TracerouteConfig;
-use ip_tools::report::{render_route, render_route_repeat};
-use ip_tools::route as ip_route;
-use ip_tools::style::Style;
-use ip_tools::target::Target;
+use ip_x::RouteHop;
+use ip_x::RouteRepeat;
+use ip_x::TracerouteConfig;
+use ip_x::report::{render_route, render_route_repeat};
+use ip_x::route as ip_route;
+use ip_x::style::Style;
+use ip_x::target::Target;
 use serde::Serialize;
 use std::net::IpAddr;
 use std::process::ExitCode;
@@ -40,6 +40,10 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     if let Some(note) = route_port_note(&target) {
         eprintln!("Note: {note}");
     }
+    // Route probes target addresses via ICMP; report the normalized host (no
+    // ignored port or surrounding whitespace) in JSON to match the other
+    // probe commands.
+    let reported_target = target.host.clone();
 
     let addresses =
         match resolve_target_addresses(&target.host, &[], &[], &[], false, Duration::from_millis(timeout_ms)).await {
@@ -62,7 +66,15 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     };
 
     if count > 1 {
-        return run_route_repeat(sub_m, target_str, dest_ip, cfg, count, RouteOutput { json, csv, style }).await;
+        return run_route_repeat(
+            sub_m,
+            &reported_target,
+            dest_ip,
+            cfg,
+            count,
+            RouteOutput { json, csv, style },
+        )
+        .await;
     }
 
     let mut hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
@@ -89,7 +101,7 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         print_stdout(&render_route_csv(&hops))
     } else if json {
         let entries = [RouteJsonTarget::Single {
-            target: target_str,
+            target: &reported_target,
             hops: &hops,
         }];
         print_json(&JsonEnvelope::new(&entries))
@@ -174,27 +186,39 @@ async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) ->
     let Ok(resolver) = builder.build() else {
         return Vec::new();
     };
+    let mut unique: Vec<IpAddr> = Vec::new();
+    for (_, addr) in &entries {
+        if !unique.contains(addr) {
+            unique.push(*addr);
+        }
+    }
     let mut tasks = tokio::task::JoinSet::new();
-    for (idx, addr) in entries {
+    for addr in unique {
         let resolver = resolver.clone();
         tasks.spawn(async move {
             let hostname = match tokio::time::timeout(timeout, resolver.reverse_lookup(addr)).await {
                 Ok(Ok(lookup)) => lookup.answers().iter().find_map(|rec| match &rec.data {
-                    hickory_resolver::proto::rr::RData::PTR(name) => Some(name.to_string()),
+                    hickory_resolver::proto::rr::RData::PTR(name) => {
+                        let name = name.to_string();
+                        Some(name.strip_suffix('.').unwrap_or(&name).to_string())
+                    }
                     _ => None,
                 }),
                 _ => None,
             };
-            (idx, hostname)
+            (addr, hostname)
         });
     }
-    let mut results = Vec::new();
+    let mut resolved_hosts: std::collections::HashMap<IpAddr, Option<String>> = std::collections::HashMap::new();
     while let Some(res) = tasks.join_next().await {
-        if let Ok(pair) = res {
-            results.push(pair);
+        if let Ok((addr, hostname)) = res {
+            resolved_hosts.insert(addr, hostname);
         }
     }
-    results
+    entries
+        .into_iter()
+        .map(|(idx, addr)| (idx, resolved_hosts.get(&addr).cloned().flatten()))
+        .collect()
 }
 
 async fn resolve_hop_hostnames(hops: &mut [RouteHop], timeout: Duration) {
@@ -263,7 +287,7 @@ fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
     out
 }
 
-fn hop_addrs(h: &ip_tools::RouteHopStats) -> String {
+fn hop_addrs(h: &ip_x::RouteHopStats) -> String {
     h.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(";")
 }
 
@@ -287,8 +311,15 @@ fn render_route_csv(hops: &[RouteHop]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ip_tools::LatencyStats;
-    use ip_tools::report::to_json;
+    use ip_x::LatencyStats;
+    use ip_x::report::to_json;
+
+    #[test]
+    fn route_reported_target_normalizes_port_and_whitespace() {
+        let target = Target::parse("  example.com:8080  ", DEFAULT_PORT).expect("target");
+        assert_eq!(target.host, "example.com");
+        assert!(route_port_note(&target).is_some());
+    }
 
     #[test]
     fn render_route_repeat_csv_aggregates_answered_and_path_change() {
@@ -298,7 +329,7 @@ mod tests {
         let repeat = RouteRepeat {
             runs: 2,
             hops: vec![
-                ip_tools::RouteHopStats {
+                ip_x::RouteHopStats {
                     ttl: 1,
                     answered: 2,
                     addrs: vec!["192.0.2.1".parse().unwrap()],
@@ -306,7 +337,7 @@ mod tests {
                     rtt: stable.summarize(),
                     path_changed: false,
                 },
-                ip_tools::RouteHopStats {
+                ip_x::RouteHopStats {
                     ttl: 2,
                     answered: 2,
                     addrs: vec!["192.0.2.2".parse().unwrap(), "192.0.2.9".parse().unwrap()],
@@ -314,12 +345,12 @@ mod tests {
                     rtt: LatencyStats::default().summarize(),
                     path_changed: true,
                 },
-                ip_tools::RouteHopStats {
+                ip_x::RouteHopStats {
                     ttl: 3,
                     answered: 0,
                     addrs: Vec::new(),
                     hostname: None,
-                    rtt: ip_tools::LatencyStats::default().summarize(),
+                    rtt: ip_x::LatencyStats::default().summarize(),
                     path_changed: false,
                 },
             ],

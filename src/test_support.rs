@@ -460,7 +460,7 @@ async fn run_tcp_server(
                         | FixtureRoute::EarlyResponse => {
                             let response = hyper::Response::builder()
                                 .status(200)
-                                .header("server", "ip-tools-fixture")
+                                .header("server", "ip-x-fixture")
                                 .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")).boxed())
                                 .expect("static ok response");
                             Ok::<_, std::convert::Infallible>(response)
@@ -518,7 +518,7 @@ async fn run_plain_http_server(listener: tokio::net::TcpListener) {
                     _ => Ok::<_, std::convert::Infallible>(
                         hyper::Response::builder()
                             .status(200)
-                            .header("server", "ip-tools-plain")
+                            .header("server", "ip-x-plain")
                             .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")).boxed())
                             .expect("static plain response"),
                     ),
@@ -727,7 +727,7 @@ async fn serve_quic_connection(incoming: quinn::Incoming, counters: Arc<FixtureC
             FixtureRoute::Normal => {
                 let response = hyper::Response::builder()
                     .status(200)
-                    .header("server", "ip-tools-fixture")
+                    .header("server", "ip-x-fixture")
                     .body(())
                     .expect("status 200");
                 if stream.send_response(response).await.is_err() {

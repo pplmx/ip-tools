@@ -1,826 +1,827 @@
-pub mod ip_tools
-pub mod ip_tools::diagnostics
-pub struct ip_tools::diagnostics::DiagnosticInput<'a>
-pub ip_tools::diagnostics::DiagnosticInput::dns: &'a [ip_tools::model::dns::DnsObservation]
-pub ip_tools::diagnostics::DiagnosticInput::hostname: &'a str
-pub ip_tools::diagnostics::DiagnosticInput::http: &'a [ip_tools::model::http::HttpObservation]
-pub ip_tools::diagnostics::DiagnosticInput::probes: &'a [ip_tools::model::probe::ProbeResult]
-pub ip_tools::diagnostics::DiagnosticInput::tcp: &'a [ip_tools::model::tcp::TcpObservation]
-pub ip_tools::diagnostics::DiagnosticInput::tls: &'a [ip_tools::model::tls::TlsObservation]
-pub fn ip_tools::diagnostics::diagnose(&ip_tools::diagnostics::DiagnosticInput<'_>) -> alloc::vec::Vec<ip_tools::model::diagnosis::Diagnosis>
-pub mod ip_tools::dns
-pub struct ip_tools::dns::DnsClient
-impl ip_tools::dns::DnsClient
-pub fn ip_tools::dns::DnsClient::new(&[core::net::socket_addr::SocketAddr], core::time::Duration, usize) -> Self
-pub async fn ip_tools::dns::DnsClient::resolve(&self, &str, ip_tools::model::dns::DnsRecordType) -> alloc::vec::Vec<ip_tools::model::dns::DnsObservation>
-pub async fn ip_tools::dns::DnsClient::resolve_repeat(&self, &str, ip_tools::model::dns::DnsRecordType, usize) -> alloc::vec::Vec<ip_tools::model::dns::DnsRepeatResult>
-pub fn ip_tools::dns::aggregate_repeat(&[ip_tools::model::dns::DnsObservation], ip_tools::model::dns::DnsRecordType, usize) -> ip_tools::model::dns::DnsRepeatResult
-pub async fn ip_tools::dns::doh_query(&str, &str, ip_tools::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_tools::model::dns::DnsObservation
-pub async fn ip_tools::dns::dot_query(&str, &str, ip_tools::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_tools::model::dns::DnsObservation
-pub fn ip_tools::dns::parse_server_addr(&str) -> core::result::Result<core::net::socket_addr::SocketAddr, alloc::string::String>
-pub fn ip_tools::dns::validate_doh_endpoint(&str) -> core::result::Result<(), alloc::string::String>
-pub fn ip_tools::dns::validate_dot_endpoint(&str) -> core::result::Result<(), alloc::string::String>
-pub mod ip_tools::error
-pub enum ip_tools::error::DiagError
-pub ip_tools::error::DiagError::InvalidTarget
-pub ip_tools::error::DiagError::InvalidTarget::input: alloc::string::String
-pub ip_tools::error::DiagError::InvalidTarget::reason: alloc::string::String
-pub mod ip_tools::http
-pub enum ip_tools::http::HttpTrust<'a>
-pub ip_tools::http::HttpTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
-pub ip_tools::http::HttpTrust::Insecure
-pub ip_tools::http::HttpTrust::SystemRoots
-pub struct ip_tools::http::HttpProbeOptions<'a>
-pub ip_tools::http::HttpProbeOptions::body: core::option::Option<&'a [u8]>
-pub ip_tools::http::HttpProbeOptions::headers: &'a [(&'a str, &'a str)]
-pub ip_tools::http::HttpProbeOptions::host: &'a str
-pub ip_tools::http::HttpProbeOptions::max_body_bytes: u64
-pub ip_tools::http::HttpProbeOptions::method: &'a str
-pub ip_tools::http::HttpProbeOptions::output: core::option::Option<&'a std::path::Path>
-pub ip_tools::http::HttpProbeOptions::path: &'a str
-pub ip_tools::http::HttpProbeOptions::plain: bool
-pub ip_tools::http::HttpProbeOptions::protocol: ip_tools::tls::TlsProtocol
-pub ip_tools::http::HttpProbeOptions::timeout: core::time::Duration
-pub ip_tools::http::HttpProbeOptions::trust: ip_tools::http::HttpTrust<'a>
-impl<'a> ip_tools::http::HttpProbeOptions<'a>
-pub const fn ip_tools::http::HttpProbeOptions<'a>::body(self, core::option::Option<&'a [u8]>) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::headers(self, &'a [(&'a str, &'a str)]) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::max_body_bytes(self, u64) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::new(&'a str, &'a str, &'a str, core::time::Duration) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::output(self, core::option::Option<&'a std::path::Path>) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::plain(self, bool) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::protocol(self, ip_tools::tls::TlsProtocol) -> Self
-pub const fn ip_tools::http::HttpProbeOptions<'a>::trust(self, ip_tools::http::HttpTrust<'a>) -> Self
-pub const ip_tools::http::BODY_SNIPPET_BYTES: usize
-pub const ip_tools::http::HTTPS_DEFAULT_PORT: u16
-pub const ip_tools::http::HTTP_DEFAULT_PORT: u16
-pub const ip_tools::http::MAX_BODY_BYTES: u64
-pub const ip_tools::http::MAX_BODY_BYTES_LIMIT: u64
-pub const ip_tools::http::MAX_REQUEST_BODY_BYTES: usize
-pub async fn ip_tools::http::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_plain_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_with_options(core::net::socket_addr::SocketAddr, ip_tools::http::HttpProbeOptions<'_>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub fn ip_tools::http::validate_h2_h3_request_headers<T: core::convert::AsRef<str>, U: core::convert::AsRef<str>>(&[(T, U)]) -> core::result::Result<(), alloc::string::String>
-pub fn ip_tools::http::validate_max_body_bytes(u64) -> core::result::Result<(), alloc::string::String>
-pub fn ip_tools::http::validate_request_authority(&str, u16) -> core::result::Result<(), alloc::string::String>
-pub fn ip_tools::http::validate_request_target(&str, &str) -> core::result::Result<(), alloc::string::String>
-pub mod ip_tools::http2
-pub async fn ip_tools::http2::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_with_options(core::net::socket_addr::SocketAddr, ip_tools::http::HttpProbeOptions<'_>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http2::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_tools::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub mod ip_tools::http3
-pub async fn ip_tools::http3::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http3::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http3::probe_insecure_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http3::probe_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http3::probe_with_options(core::net::socket_addr::SocketAddr, ip_tools::http::HttpProbeOptions<'_>) -> ip_tools::model::http::HttpObservation
-pub async fn ip_tools::http3::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_tools::model::http::HttpObservation
-pub mod ip_tools::model
-pub mod ip_tools::model::diagnosis
-pub enum ip_tools::model::diagnosis::Confidence
-pub ip_tools::model::diagnosis::Confidence::High
-pub ip_tools::model::diagnosis::Confidence::Low
-pub ip_tools::model::diagnosis::Confidence::Medium
-pub ip_tools::model::diagnosis::Confidence::Unknown
-impl ip_tools::model::diagnosis::Confidence
-pub const fn ip_tools::model::diagnosis::Confidence::as_str(self) -> &'static str
-pub enum ip_tools::model::diagnosis::DiagnosticCategory
-pub ip_tools::model::diagnosis::DiagnosticCategory::AddressFamily
-pub ip_tools::model::diagnosis::DiagnosticCategory::Certificate
-pub ip_tools::model::diagnosis::DiagnosticCategory::Dns
-pub ip_tools::model::diagnosis::DiagnosticCategory::Healthy
-pub ip_tools::model::diagnosis::DiagnosticCategory::Http
-pub ip_tools::model::diagnosis::DiagnosticCategory::Intermittent
-pub ip_tools::model::diagnosis::DiagnosticCategory::PartialConnectivity
-pub ip_tools::model::diagnosis::DiagnosticCategory::PossibleNetworkFiltering
-pub ip_tools::model::diagnosis::DiagnosticCategory::Quic
-pub ip_tools::model::diagnosis::DiagnosticCategory::Tls
-pub ip_tools::model::diagnosis::DiagnosticCategory::TotalConnectivityLoss
-pub ip_tools::model::diagnosis::DiagnosticCategory::Unknown
-impl ip_tools::model::diagnosis::DiagnosticCategory
-pub const fn ip_tools::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
-pub enum ip_tools::model::diagnosis::Severity
-pub ip_tools::model::diagnosis::Severity::High
-pub ip_tools::model::diagnosis::Severity::Info
-pub ip_tools::model::diagnosis::Severity::Low
-pub ip_tools::model::diagnosis::Severity::Medium
-impl ip_tools::model::diagnosis::Severity
-pub const fn ip_tools::model::diagnosis::Severity::as_str(self) -> &'static str
-pub struct ip_tools::model::diagnosis::Diagnosis
-pub ip_tools::model::diagnosis::Diagnosis::category: ip_tools::model::diagnosis::DiagnosticCategory
-pub ip_tools::model::diagnosis::Diagnosis::confidence: ip_tools::model::diagnosis::Confidence
-pub ip_tools::model::diagnosis::Diagnosis::evidence: alloc::vec::Vec<ip_tools::model::diagnosis::Evidence>
-pub ip_tools::model::diagnosis::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::model::diagnosis::Diagnosis::rule: &'static str
-pub ip_tools::model::diagnosis::Diagnosis::severity: ip_tools::model::diagnosis::Severity
-pub ip_tools::model::diagnosis::Diagnosis::summary: alloc::string::String
-pub struct ip_tools::model::diagnosis::Evidence
-pub ip_tools::model::diagnosis::Evidence::detail: alloc::string::String
-pub mod ip_tools::model::dns
-pub enum ip_tools::model::dns::DnsRecord
-pub ip_tools::model::dns::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
-pub ip_tools::model::dns::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
-pub ip_tools::model::dns::DnsRecord::Caa
-pub ip_tools::model::dns::DnsRecord::Caa::flags: u8
-pub ip_tools::model::dns::DnsRecord::Caa::tag: alloc::string::String
-pub ip_tools::model::dns::DnsRecord::Caa::value: alloc::string::String
-pub ip_tools::model::dns::DnsRecord::Cname(alloc::string::String)
-pub ip_tools::model::dns::DnsRecord::Mx
-pub ip_tools::model::dns::DnsRecord::Mx::exchange: alloc::string::String
-pub ip_tools::model::dns::DnsRecord::Mx::preference: u16
-pub ip_tools::model::dns::DnsRecord::Ns(alloc::string::String)
-pub ip_tools::model::dns::DnsRecord::Ptr(alloc::string::String)
-pub ip_tools::model::dns::DnsRecord::Soa(alloc::string::String)
-pub ip_tools::model::dns::DnsRecord::Srv
-pub ip_tools::model::dns::DnsRecord::Srv::port: u16
-pub ip_tools::model::dns::DnsRecord::Srv::priority: u16
-pub ip_tools::model::dns::DnsRecord::Srv::target: alloc::string::String
-pub ip_tools::model::dns::DnsRecord::Srv::weight: u16
-pub ip_tools::model::dns::DnsRecord::Txt(alloc::string::String)
-impl ip_tools::model::dns::DnsRecord
-pub const fn ip_tools::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
-impl core::fmt::Display for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl serde_core::ser::Serialize for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub enum ip_tools::model::dns::DnsRecordType
-pub ip_tools::model::dns::DnsRecordType::A
-pub ip_tools::model::dns::DnsRecordType::Aaaa
-pub ip_tools::model::dns::DnsRecordType::Caa
-pub ip_tools::model::dns::DnsRecordType::Cname
-pub ip_tools::model::dns::DnsRecordType::Mx
-pub ip_tools::model::dns::DnsRecordType::Ns
-pub ip_tools::model::dns::DnsRecordType::Ptr
-pub ip_tools::model::dns::DnsRecordType::Soa
-pub ip_tools::model::dns::DnsRecordType::Srv
-pub ip_tools::model::dns::DnsRecordType::Txt
-impl core::fmt::Display for ip_tools::model::dns::DnsRecordType
-pub fn ip_tools::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for ip_tools::model::dns::DnsRecordType
-pub type ip_tools::model::dns::DnsRecordType::Err = alloc::string::String
-pub fn ip_tools::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
-pub enum ip_tools::model::dns::ResolverKind
-pub ip_tools::model::dns::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
-pub ip_tools::model::dns::ResolverKind::Doh(alloc::string::String)
-pub ip_tools::model::dns::ResolverKind::Dot(alloc::string::String)
-pub ip_tools::model::dns::ResolverKind::System
-impl ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::label(&self) -> alloc::string::String
-impl serde_core::ser::Serialize for ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub struct ip_tools::model::dns::DnsObservation
-pub ip_tools::model::dns::DnsObservation::error: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::dns::DnsObservation::hostname: alloc::string::String
-pub ip_tools::model::dns::DnsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::dns::DnsObservation::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::model::dns::DnsObservation::records: alloc::vec::Vec<ip_tools::model::dns::DnsRecord>
-pub ip_tools::model::dns::DnsObservation::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::model::dns::DnsObservation::ttl: core::option::Option<u32>
-pub struct ip_tools::model::dns::DnsRepeatResult
-pub ip_tools::model::dns::DnsRepeatResult::attempts: usize
-pub ip_tools::model::dns::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::model::dns::DnsRepeatResult::failures: usize
-pub ip_tools::model::dns::DnsRepeatResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::model::dns::DnsRepeatResult::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::model::dns::DnsRepeatResult::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::model::dns::DnsRepeatResult::success_rate: f64
-pub ip_tools::model::dns::DnsRepeatResult::successes: usize
-pub ip_tools::model::dns::DnsRepeatResult::ttl: core::option::Option<u32>
-pub mod ip_tools::model::http
-pub struct ip_tools::model::http::HttpObservation
-pub ip_tools::model::http::HttpObservation::body_bytes: core::option::Option<u64>
-pub ip_tools::model::http::HttpObservation::body_capped: bool
-pub ip_tools::model::http::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
-pub ip_tools::model::http::HttpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::http::HttpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::http::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
-pub ip_tools::model::http::HttpObservation::host: alloc::string::String
-pub ip_tools::model::http::HttpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::http::HttpObservation::location: core::option::Option<alloc::string::String>
-pub ip_tools::model::http::HttpObservation::method: alloc::string::String
-pub ip_tools::model::http::HttpObservation::path: alloc::string::String
-pub ip_tools::model::http::HttpObservation::protocol: core::option::Option<alloc::string::String>
-pub ip_tools::model::http::HttpObservation::status: core::option::Option<u16>
-pub ip_tools::model::http::HttpObservation::tls: core::option::Option<ip_tools::model::tls::TlsObservation>
-pub ip_tools::model::http::HttpObservation::ttfb_ms: core::option::Option<u64>
-pub mod ip_tools::model::latency
-pub struct ip_tools::model::latency::LatencyStats
-impl ip_tools::model::latency::LatencyStats
-pub const fn ip_tools::model::latency::LatencyStats::count(&self) -> usize
-pub fn ip_tools::model::latency::LatencyStats::push(&mut self, u64)
-pub fn ip_tools::model::latency::LatencyStats::summarize(&self) -> ip_tools::model::latency::LatencySummary
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub struct ip_tools::model::latency::LatencySummary
-pub ip_tools::model::latency::LatencySummary::count: usize
-pub ip_tools::model::latency::LatencySummary::jitter: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::max: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::mean: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::min: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::p50: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::p90: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::p95: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::p99: core::option::Option<u64>
-pub ip_tools::model::latency::LatencySummary::samples: alloc::vec::Vec<u64>
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub mod ip_tools::model::probe
-pub struct ip_tools::model::probe::FailureCount
-pub ip_tools::model::probe::FailureCount::count: usize
-pub ip_tools::model::probe::FailureCount::kind: ip_tools::model::FailureKind
-pub struct ip_tools::model::probe::ProbeResult
-pub ip_tools::model::probe::ProbeResult::attempts: usize
-pub ip_tools::model::probe::ProbeResult::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::probe::ProbeResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::model::probe::ProbeResult::failures: usize
-pub ip_tools::model::probe::ProbeResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::model::probe::ProbeResult::status_counts: alloc::vec::Vec<ip_tools::model::probe::StatusCount>
-pub ip_tools::model::probe::ProbeResult::success_rate: f64
-pub ip_tools::model::probe::ProbeResult::successes: usize
-pub ip_tools::model::probe::ProbeResult::ttfb: ip_tools::model::latency::LatencySummary
-pub struct ip_tools::model::probe::StatusCount
-pub ip_tools::model::probe::StatusCount::count: usize
-pub ip_tools::model::probe::StatusCount::status: u16
-pub mod ip_tools::model::tcp
-pub struct ip_tools::model::tcp::TcpObservation
-pub ip_tools::model::tcp::TcpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::tcp::TcpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::tcp::TcpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::tcp::TcpObservation::success: bool
-pub mod ip_tools::model::tls
-pub struct ip_tools::model::tls::CertificateSummary
-pub ip_tools::model::tls::CertificateSummary::issuer: alloc::string::String
-pub ip_tools::model::tls::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
-pub ip_tools::model::tls::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
-pub ip_tools::model::tls::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::model::tls::CertificateSummary::subject: alloc::string::String
-pub struct ip_tools::model::tls::TlsObservation
-pub ip_tools::model::tls::TlsObservation::alpn: core::option::Option<alloc::string::String>
-pub ip_tools::model::tls::TlsObservation::certificate: core::option::Option<ip_tools::model::tls::CertificateSummary>
-pub ip_tools::model::tls::TlsObservation::cipher: core::option::Option<alloc::string::String>
-pub ip_tools::model::tls::TlsObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::tls::TlsObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::tls::TlsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::tls::TlsObservation::sni: alloc::string::String
-pub ip_tools::model::tls::TlsObservation::success: bool
-pub ip_tools::model::tls::TlsObservation::version: core::option::Option<alloc::string::String>
-pub enum ip_tools::model::Confidence
-pub ip_tools::model::Confidence::High
-pub ip_tools::model::Confidence::Low
-pub ip_tools::model::Confidence::Medium
-pub ip_tools::model::Confidence::Unknown
-impl ip_tools::model::diagnosis::Confidence
-pub const fn ip_tools::model::diagnosis::Confidence::as_str(self) -> &'static str
-pub enum ip_tools::model::DiagnosticCategory
-pub ip_tools::model::DiagnosticCategory::AddressFamily
-pub ip_tools::model::DiagnosticCategory::Certificate
-pub ip_tools::model::DiagnosticCategory::Dns
-pub ip_tools::model::DiagnosticCategory::Healthy
-pub ip_tools::model::DiagnosticCategory::Http
-pub ip_tools::model::DiagnosticCategory::Intermittent
-pub ip_tools::model::DiagnosticCategory::PartialConnectivity
-pub ip_tools::model::DiagnosticCategory::PossibleNetworkFiltering
-pub ip_tools::model::DiagnosticCategory::Quic
-pub ip_tools::model::DiagnosticCategory::Tls
-pub ip_tools::model::DiagnosticCategory::TotalConnectivityLoss
-pub ip_tools::model::DiagnosticCategory::Unknown
-impl ip_tools::model::diagnosis::DiagnosticCategory
-pub const fn ip_tools::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
-pub enum ip_tools::model::DnsRecord
-pub ip_tools::model::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
-pub ip_tools::model::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
-pub ip_tools::model::DnsRecord::Caa
-pub ip_tools::model::DnsRecord::Caa::flags: u8
-pub ip_tools::model::DnsRecord::Caa::tag: alloc::string::String
-pub ip_tools::model::DnsRecord::Caa::value: alloc::string::String
-pub ip_tools::model::DnsRecord::Cname(alloc::string::String)
-pub ip_tools::model::DnsRecord::Mx
-pub ip_tools::model::DnsRecord::Mx::exchange: alloc::string::String
-pub ip_tools::model::DnsRecord::Mx::preference: u16
-pub ip_tools::model::DnsRecord::Ns(alloc::string::String)
-pub ip_tools::model::DnsRecord::Ptr(alloc::string::String)
-pub ip_tools::model::DnsRecord::Soa(alloc::string::String)
-pub ip_tools::model::DnsRecord::Srv
-pub ip_tools::model::DnsRecord::Srv::port: u16
-pub ip_tools::model::DnsRecord::Srv::priority: u16
-pub ip_tools::model::DnsRecord::Srv::target: alloc::string::String
-pub ip_tools::model::DnsRecord::Srv::weight: u16
-pub ip_tools::model::DnsRecord::Txt(alloc::string::String)
-impl ip_tools::model::dns::DnsRecord
-pub const fn ip_tools::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
-impl core::fmt::Display for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl serde_core::ser::Serialize for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub enum ip_tools::model::DnsRecordType
-pub ip_tools::model::DnsRecordType::A
-pub ip_tools::model::DnsRecordType::Aaaa
-pub ip_tools::model::DnsRecordType::Caa
-pub ip_tools::model::DnsRecordType::Cname
-pub ip_tools::model::DnsRecordType::Mx
-pub ip_tools::model::DnsRecordType::Ns
-pub ip_tools::model::DnsRecordType::Ptr
-pub ip_tools::model::DnsRecordType::Soa
-pub ip_tools::model::DnsRecordType::Srv
-pub ip_tools::model::DnsRecordType::Txt
-impl core::fmt::Display for ip_tools::model::dns::DnsRecordType
-pub fn ip_tools::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for ip_tools::model::dns::DnsRecordType
-pub type ip_tools::model::dns::DnsRecordType::Err = alloc::string::String
-pub fn ip_tools::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
-pub enum ip_tools::model::FailureKind
-pub ip_tools::model::FailureKind::Certificate
-pub ip_tools::model::FailureKind::ConnectionRefused
-pub ip_tools::model::FailureKind::ConnectionReset
-pub ip_tools::model::FailureKind::Dns
-pub ip_tools::model::FailureKind::HostUnreachable
-pub ip_tools::model::FailureKind::Http
-pub ip_tools::model::FailureKind::NetworkUnreachable
-pub ip_tools::model::FailureKind::Other
-pub ip_tools::model::FailureKind::Protocol
-pub ip_tools::model::FailureKind::Quic
-pub ip_tools::model::FailureKind::Timeout
-pub ip_tools::model::FailureKind::TlsHandshake
-pub ip_tools::model::FailureKind::Unknown
-impl ip_tools::model::FailureKind
-pub const fn ip_tools::model::FailureKind::as_str(self) -> &'static str
-impl core::fmt::Display for ip_tools::model::FailureKind
-pub fn ip_tools::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum ip_tools::model::IpVersion
-pub ip_tools::model::IpVersion::V4
-pub ip_tools::model::IpVersion::V6
-pub enum ip_tools::model::ProbeStage
-pub ip_tools::model::ProbeStage::Dns
-pub ip_tools::model::ProbeStage::Http
-pub ip_tools::model::ProbeStage::Other
-pub ip_tools::model::ProbeStage::Quic
-pub ip_tools::model::ProbeStage::Tcp
-pub ip_tools::model::ProbeStage::Tls
-pub enum ip_tools::model::ResolverKind
-pub ip_tools::model::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
-pub ip_tools::model::ResolverKind::Doh(alloc::string::String)
-pub ip_tools::model::ResolverKind::Dot(alloc::string::String)
-pub ip_tools::model::ResolverKind::System
-impl ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::label(&self) -> alloc::string::String
-impl serde_core::ser::Serialize for ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub enum ip_tools::model::Severity
-pub ip_tools::model::Severity::High
-pub ip_tools::model::Severity::Info
-pub ip_tools::model::Severity::Low
-pub ip_tools::model::Severity::Medium
-impl ip_tools::model::diagnosis::Severity
-pub const fn ip_tools::model::diagnosis::Severity::as_str(self) -> &'static str
-pub struct ip_tools::model::CertificateSummary
-pub ip_tools::model::CertificateSummary::issuer: alloc::string::String
-pub ip_tools::model::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
-pub ip_tools::model::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
-pub ip_tools::model::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::model::CertificateSummary::subject: alloc::string::String
-pub struct ip_tools::model::Diagnosis
-pub ip_tools::model::Diagnosis::category: ip_tools::model::diagnosis::DiagnosticCategory
-pub ip_tools::model::Diagnosis::confidence: ip_tools::model::diagnosis::Confidence
-pub ip_tools::model::Diagnosis::evidence: alloc::vec::Vec<ip_tools::model::diagnosis::Evidence>
-pub ip_tools::model::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::model::Diagnosis::rule: &'static str
-pub ip_tools::model::Diagnosis::severity: ip_tools::model::diagnosis::Severity
-pub ip_tools::model::Diagnosis::summary: alloc::string::String
-pub struct ip_tools::model::DnsObservation
-pub ip_tools::model::DnsObservation::error: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::DnsObservation::hostname: alloc::string::String
-pub ip_tools::model::DnsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::DnsObservation::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::model::DnsObservation::records: alloc::vec::Vec<ip_tools::model::dns::DnsRecord>
-pub ip_tools::model::DnsObservation::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::model::DnsObservation::ttl: core::option::Option<u32>
-pub struct ip_tools::model::DnsRepeatResult
-pub ip_tools::model::DnsRepeatResult::attempts: usize
-pub ip_tools::model::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::model::DnsRepeatResult::failures: usize
-pub ip_tools::model::DnsRepeatResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::model::DnsRepeatResult::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::model::DnsRepeatResult::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::model::DnsRepeatResult::success_rate: f64
-pub ip_tools::model::DnsRepeatResult::successes: usize
-pub ip_tools::model::DnsRepeatResult::ttl: core::option::Option<u32>
-pub struct ip_tools::model::Evidence
-pub ip_tools::model::Evidence::detail: alloc::string::String
-pub struct ip_tools::model::FailureCount
-pub ip_tools::model::FailureCount::count: usize
-pub ip_tools::model::FailureCount::kind: ip_tools::model::FailureKind
-pub struct ip_tools::model::HttpObservation
-pub ip_tools::model::HttpObservation::body_bytes: core::option::Option<u64>
-pub ip_tools::model::HttpObservation::body_capped: bool
-pub ip_tools::model::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
-pub ip_tools::model::HttpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::HttpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
-pub ip_tools::model::HttpObservation::host: alloc::string::String
-pub ip_tools::model::HttpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::HttpObservation::location: core::option::Option<alloc::string::String>
-pub ip_tools::model::HttpObservation::method: alloc::string::String
-pub ip_tools::model::HttpObservation::path: alloc::string::String
-pub ip_tools::model::HttpObservation::protocol: core::option::Option<alloc::string::String>
-pub ip_tools::model::HttpObservation::status: core::option::Option<u16>
-pub ip_tools::model::HttpObservation::tls: core::option::Option<ip_tools::model::tls::TlsObservation>
-pub ip_tools::model::HttpObservation::ttfb_ms: core::option::Option<u64>
-pub struct ip_tools::model::LatencyStats
-impl ip_tools::model::latency::LatencyStats
-pub const fn ip_tools::model::latency::LatencyStats::count(&self) -> usize
-pub fn ip_tools::model::latency::LatencyStats::push(&mut self, u64)
-pub fn ip_tools::model::latency::LatencyStats::summarize(&self) -> ip_tools::model::latency::LatencySummary
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub struct ip_tools::model::LatencySummary
-pub ip_tools::model::LatencySummary::count: usize
-pub ip_tools::model::LatencySummary::jitter: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::max: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::mean: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::min: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::p50: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::p90: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::p95: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::p99: core::option::Option<u64>
-pub ip_tools::model::LatencySummary::samples: alloc::vec::Vec<u64>
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub struct ip_tools::model::ProbeError
-pub ip_tools::model::ProbeError::kind: ip_tools::model::FailureKind
-pub ip_tools::model::ProbeError::message: alloc::string::String
-pub ip_tools::model::ProbeError::stage: core::option::Option<ip_tools::model::ProbeStage>
-pub struct ip_tools::model::ProbeResult
-pub ip_tools::model::ProbeResult::attempts: usize
-pub ip_tools::model::ProbeResult::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::ProbeResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::model::ProbeResult::failures: usize
-pub ip_tools::model::ProbeResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::model::ProbeResult::status_counts: alloc::vec::Vec<ip_tools::model::probe::StatusCount>
-pub ip_tools::model::ProbeResult::success_rate: f64
-pub ip_tools::model::ProbeResult::successes: usize
-pub ip_tools::model::ProbeResult::ttfb: ip_tools::model::latency::LatencySummary
-pub struct ip_tools::model::StatusCount
-pub ip_tools::model::StatusCount::count: usize
-pub ip_tools::model::StatusCount::status: u16
-pub struct ip_tools::model::TcpObservation
-pub ip_tools::model::TcpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::TcpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::TcpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::TcpObservation::success: bool
-pub struct ip_tools::model::TlsObservation
-pub ip_tools::model::TlsObservation::alpn: core::option::Option<alloc::string::String>
-pub ip_tools::model::TlsObservation::certificate: core::option::Option<ip_tools::model::tls::CertificateSummary>
-pub ip_tools::model::TlsObservation::cipher: core::option::Option<alloc::string::String>
-pub ip_tools::model::TlsObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::model::TlsObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::model::TlsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::model::TlsObservation::sni: alloc::string::String
-pub ip_tools::model::TlsObservation::success: bool
-pub ip_tools::model::TlsObservation::version: core::option::Option<alloc::string::String>
-pub mod ip_tools::probe
-pub async fn ip_tools::probe::http2_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::http2_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_tools::tls::TlsProtocol) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::http3_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::http_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::http_repeat_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::http_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_tools::tls::TlsProtocol) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::tcp_repeat(core::net::socket_addr::SocketAddr, usize, core::time::Duration) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::tls_repeat(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool) -> ip_tools::model::probe::ProbeResult
-pub async fn ip_tools::probe::tls_repeat_with_version(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool, ip_tools::tls::TlsProtocol) -> ip_tools::model::probe::ProbeResult
-pub mod ip_tools::report
-pub fn ip_tools::report::cert_covers_hostname(&str, &[alloc::string::String]) -> bool
-pub fn ip_tools::report::render_diagnoses(&ip_tools::style::Style, &[ip_tools::model::diagnosis::Diagnosis]) -> alloc::string::String
-pub fn ip_tools::report::render_dns(&ip_tools::style::Style, &str, &[ip_tools::model::dns::DnsObservation]) -> alloc::string::String
-pub fn ip_tools::report::render_dns_repeat(&ip_tools::style::Style, &str, &[ip_tools::model::dns::DnsRepeatResult]) -> alloc::string::String
-pub fn ip_tools::report::render_http(&ip_tools::style::Style, &[ip_tools::model::http::HttpObservation]) -> alloc::string::String
-pub fn ip_tools::report::render_http_plain(&ip_tools::style::Style, &[ip_tools::model::http::HttpObservation]) -> alloc::string::String
-pub fn ip_tools::report::render_probe(&ip_tools::style::Style, &[ip_tools::model::probe::ProbeResult]) -> alloc::string::String
-pub fn ip_tools::report::render_route(&ip_tools::style::Style, &[ip_tools::route::RouteHop]) -> alloc::string::String
-pub fn ip_tools::report::render_route_repeat(&ip_tools::style::Style, &ip_tools::route::RouteRepeat) -> alloc::string::String
-pub fn ip_tools::report::render_tcp(&ip_tools::style::Style, &[ip_tools::model::tcp::TcpObservation]) -> alloc::string::String
-pub fn ip_tools::report::render_tls(&ip_tools::style::Style, &[ip_tools::model::tls::TlsObservation]) -> alloc::string::String
-pub fn ip_tools::report::to_json<T: serde_core::ser::Serialize>(&T) -> core::result::Result<alloc::string::String, serde_json::error::Error>
-pub mod ip_tools::route
-pub struct ip_tools::route::RouteHop
-pub ip_tools::route::RouteHop::addr: core::option::Option<core::net::ip_addr::IpAddr>
-pub ip_tools::route::RouteHop::hostname: core::option::Option<alloc::string::String>
-pub ip_tools::route::RouteHop::lost: bool
-pub ip_tools::route::RouteHop::rtt_ms: core::option::Option<u64>
-pub ip_tools::route::RouteHop::ttl: u8
-pub struct ip_tools::route::RouteHopStats
-pub ip_tools::route::RouteHopStats::addrs: alloc::vec::Vec<core::net::ip_addr::IpAddr>
-pub ip_tools::route::RouteHopStats::answered: u16
-pub ip_tools::route::RouteHopStats::hostname: core::option::Option<alloc::string::String>
-pub ip_tools::route::RouteHopStats::path_changed: bool
-pub ip_tools::route::RouteHopStats::rtt: ip_tools::model::latency::LatencySummary
-pub ip_tools::route::RouteHopStats::ttl: u8
-pub struct ip_tools::route::RouteRepeat
-pub ip_tools::route::RouteRepeat::hops: alloc::vec::Vec<ip_tools::route::RouteHopStats>
-pub ip_tools::route::RouteRepeat::runs: usize
-pub struct ip_tools::route::TracerouteConfig
-pub ip_tools::route::TracerouteConfig::max_hops: u8
-pub ip_tools::route::TracerouteConfig::probes_per_hop: u8
-pub ip_tools::route::TracerouteConfig::timeout: core::time::Duration
-impl core::default::Default for ip_tools::route::TracerouteConfig
-pub fn ip_tools::route::TracerouteConfig::default() -> Self
-pub fn ip_tools::route::aggregate_runs(&[alloc::vec::Vec<ip_tools::route::RouteHop>]) -> ip_tools::route::RouteRepeat
-pub fn ip_tools::route::traceroute(core::net::ip_addr::IpAddr, &ip_tools::route::TracerouteConfig) -> core::result::Result<alloc::vec::Vec<ip_tools::route::RouteHop>, alloc::string::String>
-pub fn ip_tools::route::traceroute_repeat(core::net::ip_addr::IpAddr, ip_tools::route::TracerouteConfig, usize) -> core::result::Result<ip_tools::route::RouteRepeat, alloc::string::String>
-pub mod ip_tools::style
-pub struct ip_tools::style::Style
-impl ip_tools::style::Style
-pub fn ip_tools::style::Style::auto(bool) -> Self
-pub const fn ip_tools::style::Style::colored(self) -> bool
-pub fn ip_tools::style::Style::fail(self, impl core::convert::AsRef<str>) -> alloc::string::String
-pub fn ip_tools::style::Style::info(self, impl core::convert::AsRef<str>) -> alloc::string::String
-pub fn ip_tools::style::Style::pass(self, impl core::convert::AsRef<str>) -> alloc::string::String
-pub const fn ip_tools::style::Style::plain() -> Self
-pub fn ip_tools::style::Style::warn(self, impl core::convert::AsRef<str>) -> alloc::string::String
-pub mod ip_tools::target
-pub struct ip_tools::target::Target
-pub ip_tools::target::Target::host: alloc::string::String
-pub ip_tools::target::Target::port: u16
-impl ip_tools::target::Target
-pub fn ip_tools::target::Target::parse(&str, u16) -> core::result::Result<Self, ip_tools::error::DiagError>
-pub fn ip_tools::target::strip_host_brackets(&str) -> &str
-pub mod ip_tools::tcp
-pub async fn ip_tools::tcp::probe(core::net::socket_addr::SocketAddr, core::time::Duration) -> ip_tools::model::tcp::TcpObservation
-pub mod ip_tools::text
-pub fn ip_tools::text::escape_control_chars(&str) -> alloc::string::String
-pub const fn ip_tools::text::is_unsafe_format_char(char) -> bool
-pub mod ip_tools::tls
-pub enum ip_tools::tls::TlsProtocol
-pub ip_tools::tls::TlsProtocol::Auto
-pub ip_tools::tls::TlsProtocol::Tls12
-pub ip_tools::tls::TlsProtocol::Tls13
-pub const ip_tools::tls::ALPN_GENERAL: &[&[u8]]
-pub const ip_tools::tls::ALPN_H2: &[&[u8]]
-pub const ip_tools::tls::ALPN_HTTP1: &[&[u8]]
-pub async fn ip_tools::tls::probe(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_tools::model::tls::TlsObservation
-pub async fn ip_tools::tls::probe_insecure(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_tools::model::tls::TlsObservation
-pub async fn ip_tools::tls::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::tls::TlsObservation
-pub async fn ip_tools::tls::probe_with_roots(core::net::socket_addr::SocketAddr, &str, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_tools::model::tls::TlsObservation
-pub async fn ip_tools::tls::probe_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_tools::tls::TlsProtocol) -> ip_tools::model::tls::TlsObservation
-pub enum ip_tools::Confidence
-pub ip_tools::Confidence::High
-pub ip_tools::Confidence::Low
-pub ip_tools::Confidence::Medium
-pub ip_tools::Confidence::Unknown
-impl ip_tools::model::diagnosis::Confidence
-pub const fn ip_tools::model::diagnosis::Confidence::as_str(self) -> &'static str
-pub enum ip_tools::DiagError
-pub ip_tools::DiagError::InvalidTarget
-pub ip_tools::DiagError::InvalidTarget::input: alloc::string::String
-pub ip_tools::DiagError::InvalidTarget::reason: alloc::string::String
-pub enum ip_tools::DiagnosticCategory
-pub ip_tools::DiagnosticCategory::AddressFamily
-pub ip_tools::DiagnosticCategory::Certificate
-pub ip_tools::DiagnosticCategory::Dns
-pub ip_tools::DiagnosticCategory::Healthy
-pub ip_tools::DiagnosticCategory::Http
-pub ip_tools::DiagnosticCategory::Intermittent
-pub ip_tools::DiagnosticCategory::PartialConnectivity
-pub ip_tools::DiagnosticCategory::PossibleNetworkFiltering
-pub ip_tools::DiagnosticCategory::Quic
-pub ip_tools::DiagnosticCategory::Tls
-pub ip_tools::DiagnosticCategory::TotalConnectivityLoss
-pub ip_tools::DiagnosticCategory::Unknown
-impl ip_tools::model::diagnosis::DiagnosticCategory
-pub const fn ip_tools::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
-pub enum ip_tools::DnsRecord
-pub ip_tools::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
-pub ip_tools::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
-pub ip_tools::DnsRecord::Caa
-pub ip_tools::DnsRecord::Caa::flags: u8
-pub ip_tools::DnsRecord::Caa::tag: alloc::string::String
-pub ip_tools::DnsRecord::Caa::value: alloc::string::String
-pub ip_tools::DnsRecord::Cname(alloc::string::String)
-pub ip_tools::DnsRecord::Mx
-pub ip_tools::DnsRecord::Mx::exchange: alloc::string::String
-pub ip_tools::DnsRecord::Mx::preference: u16
-pub ip_tools::DnsRecord::Ns(alloc::string::String)
-pub ip_tools::DnsRecord::Ptr(alloc::string::String)
-pub ip_tools::DnsRecord::Soa(alloc::string::String)
-pub ip_tools::DnsRecord::Srv
-pub ip_tools::DnsRecord::Srv::port: u16
-pub ip_tools::DnsRecord::Srv::priority: u16
-pub ip_tools::DnsRecord::Srv::target: alloc::string::String
-pub ip_tools::DnsRecord::Srv::weight: u16
-pub ip_tools::DnsRecord::Txt(alloc::string::String)
-impl ip_tools::model::dns::DnsRecord
-pub const fn ip_tools::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
-impl core::fmt::Display for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl serde_core::ser::Serialize for ip_tools::model::dns::DnsRecord
-pub fn ip_tools::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub enum ip_tools::DnsRecordType
-pub ip_tools::DnsRecordType::A
-pub ip_tools::DnsRecordType::Aaaa
-pub ip_tools::DnsRecordType::Caa
-pub ip_tools::DnsRecordType::Cname
-pub ip_tools::DnsRecordType::Mx
-pub ip_tools::DnsRecordType::Ns
-pub ip_tools::DnsRecordType::Ptr
-pub ip_tools::DnsRecordType::Soa
-pub ip_tools::DnsRecordType::Srv
-pub ip_tools::DnsRecordType::Txt
-impl core::fmt::Display for ip_tools::model::dns::DnsRecordType
-pub fn ip_tools::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::str::traits::FromStr for ip_tools::model::dns::DnsRecordType
-pub type ip_tools::model::dns::DnsRecordType::Err = alloc::string::String
-pub fn ip_tools::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
-pub enum ip_tools::FailureKind
-pub ip_tools::FailureKind::Certificate
-pub ip_tools::FailureKind::ConnectionRefused
-pub ip_tools::FailureKind::ConnectionReset
-pub ip_tools::FailureKind::Dns
-pub ip_tools::FailureKind::HostUnreachable
-pub ip_tools::FailureKind::Http
-pub ip_tools::FailureKind::NetworkUnreachable
-pub ip_tools::FailureKind::Other
-pub ip_tools::FailureKind::Protocol
-pub ip_tools::FailureKind::Quic
-pub ip_tools::FailureKind::Timeout
-pub ip_tools::FailureKind::TlsHandshake
-pub ip_tools::FailureKind::Unknown
-impl ip_tools::model::FailureKind
-pub const fn ip_tools::model::FailureKind::as_str(self) -> &'static str
-impl core::fmt::Display for ip_tools::model::FailureKind
-pub fn ip_tools::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum ip_tools::IpToolsError
-pub ip_tools::IpToolsError::ListInterfaces(local_ip_address::error::Error)
-pub ip_tools::IpToolsError::LocalIp(local_ip_address::error::Error)
-pub enum ip_tools::IpVersion
-pub ip_tools::IpVersion::V4
-pub ip_tools::IpVersion::V6
-pub enum ip_tools::ResolverKind
-pub ip_tools::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
-pub ip_tools::ResolverKind::Doh(alloc::string::String)
-pub ip_tools::ResolverKind::Dot(alloc::string::String)
-pub ip_tools::ResolverKind::System
-impl ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::label(&self) -> alloc::string::String
-impl serde_core::ser::Serialize for ip_tools::model::dns::ResolverKind
-pub fn ip_tools::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
-pub enum ip_tools::Severity
-pub ip_tools::Severity::High
-pub ip_tools::Severity::Info
-pub ip_tools::Severity::Low
-pub ip_tools::Severity::Medium
-impl ip_tools::model::diagnosis::Severity
-pub const fn ip_tools::model::diagnosis::Severity::as_str(self) -> &'static str
-pub enum ip_tools::TlsProtocol
-pub ip_tools::TlsProtocol::Auto
-pub ip_tools::TlsProtocol::Tls12
-pub ip_tools::TlsProtocol::Tls13
-pub struct ip_tools::CertificateSummary
-pub ip_tools::CertificateSummary::issuer: alloc::string::String
-pub ip_tools::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
-pub ip_tools::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
-pub ip_tools::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::CertificateSummary::subject: alloc::string::String
-pub struct ip_tools::Diagnosis
-pub ip_tools::Diagnosis::category: ip_tools::model::diagnosis::DiagnosticCategory
-pub ip_tools::Diagnosis::confidence: ip_tools::model::diagnosis::Confidence
-pub ip_tools::Diagnosis::evidence: alloc::vec::Vec<ip_tools::model::diagnosis::Evidence>
-pub ip_tools::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
-pub ip_tools::Diagnosis::rule: &'static str
-pub ip_tools::Diagnosis::severity: ip_tools::model::diagnosis::Severity
-pub ip_tools::Diagnosis::summary: alloc::string::String
-pub struct ip_tools::DiagnosticInput<'a>
-pub ip_tools::DiagnosticInput::dns: &'a [ip_tools::model::dns::DnsObservation]
-pub ip_tools::DiagnosticInput::hostname: &'a str
-pub ip_tools::DiagnosticInput::http: &'a [ip_tools::model::http::HttpObservation]
-pub ip_tools::DiagnosticInput::probes: &'a [ip_tools::model::probe::ProbeResult]
-pub ip_tools::DiagnosticInput::tcp: &'a [ip_tools::model::tcp::TcpObservation]
-pub ip_tools::DiagnosticInput::tls: &'a [ip_tools::model::tls::TlsObservation]
-pub struct ip_tools::DnsObservation
-pub ip_tools::DnsObservation::error: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::DnsObservation::hostname: alloc::string::String
-pub ip_tools::DnsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::DnsObservation::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::DnsObservation::records: alloc::vec::Vec<ip_tools::model::dns::DnsRecord>
-pub ip_tools::DnsObservation::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::DnsObservation::ttl: core::option::Option<u32>
-pub struct ip_tools::DnsRepeatResult
-pub ip_tools::DnsRepeatResult::attempts: usize
-pub ip_tools::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::DnsRepeatResult::failures: usize
-pub ip_tools::DnsRepeatResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::DnsRepeatResult::record_type: ip_tools::model::dns::DnsRecordType
-pub ip_tools::DnsRepeatResult::resolver: ip_tools::model::dns::ResolverKind
-pub ip_tools::DnsRepeatResult::success_rate: f64
-pub ip_tools::DnsRepeatResult::successes: usize
-pub ip_tools::DnsRepeatResult::ttl: core::option::Option<u32>
-pub struct ip_tools::Evidence
-pub ip_tools::Evidence::detail: alloc::string::String
-pub struct ip_tools::FailureCount
-pub ip_tools::FailureCount::count: usize
-pub ip_tools::FailureCount::kind: ip_tools::model::FailureKind
-pub struct ip_tools::HttpObservation
-pub ip_tools::HttpObservation::body_bytes: core::option::Option<u64>
-pub ip_tools::HttpObservation::body_capped: bool
-pub ip_tools::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
-pub ip_tools::HttpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::HttpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
-pub ip_tools::HttpObservation::host: alloc::string::String
-pub ip_tools::HttpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::HttpObservation::location: core::option::Option<alloc::string::String>
-pub ip_tools::HttpObservation::method: alloc::string::String
-pub ip_tools::HttpObservation::path: alloc::string::String
-pub ip_tools::HttpObservation::protocol: core::option::Option<alloc::string::String>
-pub ip_tools::HttpObservation::status: core::option::Option<u16>
-pub ip_tools::HttpObservation::tls: core::option::Option<ip_tools::model::tls::TlsObservation>
-pub ip_tools::HttpObservation::ttfb_ms: core::option::Option<u64>
-pub struct ip_tools::LatencyStats
-impl ip_tools::model::latency::LatencyStats
-pub const fn ip_tools::model::latency::LatencyStats::count(&self) -> usize
-pub fn ip_tools::model::latency::LatencyStats::push(&mut self, u64)
-pub fn ip_tools::model::latency::LatencyStats::summarize(&self) -> ip_tools::model::latency::LatencySummary
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub struct ip_tools::LatencySummary
-pub ip_tools::LatencySummary::count: usize
-pub ip_tools::LatencySummary::jitter: core::option::Option<u64>
-pub ip_tools::LatencySummary::max: core::option::Option<u64>
-pub ip_tools::LatencySummary::mean: core::option::Option<u64>
-pub ip_tools::LatencySummary::min: core::option::Option<u64>
-pub ip_tools::LatencySummary::p50: core::option::Option<u64>
-pub ip_tools::LatencySummary::p90: core::option::Option<u64>
-pub ip_tools::LatencySummary::p95: core::option::Option<u64>
-pub ip_tools::LatencySummary::p99: core::option::Option<u64>
-pub ip_tools::LatencySummary::samples: alloc::vec::Vec<u64>
-impl core::convert::From<&ip_tools::model::latency::LatencyStats> for ip_tools::model::latency::LatencySummary
-pub fn ip_tools::model::latency::LatencySummary::from(&ip_tools::model::latency::LatencyStats) -> Self
-pub struct ip_tools::ProbeError
-pub ip_tools::ProbeError::kind: ip_tools::model::FailureKind
-pub ip_tools::ProbeError::message: alloc::string::String
-pub ip_tools::ProbeError::stage: core::option::Option<ip_tools::model::ProbeStage>
-pub struct ip_tools::ProbeResult
-pub ip_tools::ProbeResult::attempts: usize
-pub ip_tools::ProbeResult::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::ProbeResult::failure_counts: alloc::vec::Vec<ip_tools::model::probe::FailureCount>
-pub ip_tools::ProbeResult::failures: usize
-pub ip_tools::ProbeResult::latency: ip_tools::model::latency::LatencySummary
-pub ip_tools::ProbeResult::status_counts: alloc::vec::Vec<ip_tools::model::probe::StatusCount>
-pub ip_tools::ProbeResult::success_rate: f64
-pub ip_tools::ProbeResult::successes: usize
-pub ip_tools::ProbeResult::ttfb: ip_tools::model::latency::LatencySummary
-pub struct ip_tools::RouteHop
-pub ip_tools::RouteHop::addr: core::option::Option<core::net::ip_addr::IpAddr>
-pub ip_tools::RouteHop::hostname: core::option::Option<alloc::string::String>
-pub ip_tools::RouteHop::lost: bool
-pub ip_tools::RouteHop::rtt_ms: core::option::Option<u64>
-pub ip_tools::RouteHop::ttl: u8
-pub struct ip_tools::RouteHopStats
-pub ip_tools::RouteHopStats::addrs: alloc::vec::Vec<core::net::ip_addr::IpAddr>
-pub ip_tools::RouteHopStats::answered: u16
-pub ip_tools::RouteHopStats::hostname: core::option::Option<alloc::string::String>
-pub ip_tools::RouteHopStats::path_changed: bool
-pub ip_tools::RouteHopStats::rtt: ip_tools::model::latency::LatencySummary
-pub ip_tools::RouteHopStats::ttl: u8
-pub struct ip_tools::RouteRepeat
-pub ip_tools::RouteRepeat::hops: alloc::vec::Vec<ip_tools::route::RouteHopStats>
-pub ip_tools::RouteRepeat::runs: usize
-pub struct ip_tools::StatusCount
-pub ip_tools::StatusCount::count: usize
-pub ip_tools::StatusCount::status: u16
-pub struct ip_tools::TcpObservation
-pub ip_tools::TcpObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::TcpObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::TcpObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::TcpObservation::success: bool
-pub struct ip_tools::TlsObservation
-pub ip_tools::TlsObservation::alpn: core::option::Option<alloc::string::String>
-pub ip_tools::TlsObservation::certificate: core::option::Option<ip_tools::model::tls::CertificateSummary>
-pub ip_tools::TlsObservation::cipher: core::option::Option<alloc::string::String>
-pub ip_tools::TlsObservation::destination: core::net::socket_addr::SocketAddr
-pub ip_tools::TlsObservation::failure: core::option::Option<ip_tools::model::ProbeError>
-pub ip_tools::TlsObservation::latency_ms: core::option::Option<u64>
-pub ip_tools::TlsObservation::sni: alloc::string::String
-pub ip_tools::TlsObservation::success: bool
-pub ip_tools::TlsObservation::version: core::option::Option<alloc::string::String>
-pub struct ip_tools::TracerouteConfig
-pub ip_tools::TracerouteConfig::max_hops: u8
-pub ip_tools::TracerouteConfig::probes_per_hop: u8
-pub ip_tools::TracerouteConfig::timeout: core::time::Duration
-impl core::default::Default for ip_tools::route::TracerouteConfig
-pub fn ip_tools::route::TracerouteConfig::default() -> Self
-pub fn ip_tools::aggregate_runs(&[alloc::vec::Vec<ip_tools::route::RouteHop>]) -> ip_tools::route::RouteRepeat
-pub fn ip_tools::diagnose(&ip_tools::diagnostics::DiagnosticInput<'_>) -> alloc::vec::Vec<ip_tools::model::diagnosis::Diagnosis>
-pub fn ip_tools::get_local_ip() -> core::result::Result<core::net::ip_addr::IpAddr, ip_tools::IpToolsError>
-pub fn ip_tools::list_net_ifs() -> core::result::Result<alloc::vec::Vec<(alloc::string::String, core::net::ip_addr::IpAddr)>, ip_tools::IpToolsError>
-pub fn ip_tools::traceroute_repeat(core::net::ip_addr::IpAddr, ip_tools::route::TracerouteConfig, usize) -> core::result::Result<ip_tools::route::RouteRepeat, alloc::string::String>
+pub mod ip_x
+pub mod ip_x::diagnostics
+pub struct ip_x::diagnostics::DiagnosticInput<'a>
+pub ip_x::diagnostics::DiagnosticInput::dns: &'a [ip_x::model::dns::DnsObservation]
+pub ip_x::diagnostics::DiagnosticInput::hostname: &'a str
+pub ip_x::diagnostics::DiagnosticInput::http: &'a [ip_x::model::http::HttpObservation]
+pub ip_x::diagnostics::DiagnosticInput::probes: &'a [ip_x::model::probe::ProbeResult]
+pub ip_x::diagnostics::DiagnosticInput::tcp: &'a [ip_x::model::tcp::TcpObservation]
+pub ip_x::diagnostics::DiagnosticInput::tls: &'a [ip_x::model::tls::TlsObservation]
+pub fn ip_x::diagnostics::diagnose(&ip_x::diagnostics::DiagnosticInput<'_>) -> alloc::vec::Vec<ip_x::model::diagnosis::Diagnosis>
+pub mod ip_x::dns
+pub struct ip_x::dns::DnsClient
+impl ip_x::dns::DnsClient
+pub fn ip_x::dns::DnsClient::new(&[core::net::socket_addr::SocketAddr], core::time::Duration, usize) -> Self
+pub async fn ip_x::dns::DnsClient::resolve(&self, &str, ip_x::model::dns::DnsRecordType) -> alloc::vec::Vec<ip_x::model::dns::DnsObservation>
+pub async fn ip_x::dns::DnsClient::resolve_repeat(&self, &str, ip_x::model::dns::DnsRecordType, usize) -> alloc::vec::Vec<ip_x::model::dns::DnsRepeatResult>
+pub fn ip_x::dns::aggregate_repeat(&[ip_x::model::dns::DnsObservation], ip_x::model::dns::DnsRecordType, usize) -> ip_x::model::dns::DnsRepeatResult
+pub async fn ip_x::dns::doh_query(&str, &str, ip_x::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_x::model::dns::DnsObservation
+pub async fn ip_x::dns::dot_query(&str, &str, ip_x::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_x::model::dns::DnsObservation
+pub fn ip_x::dns::parse_server_addr(&str) -> core::result::Result<core::net::socket_addr::SocketAddr, alloc::string::String>
+pub fn ip_x::dns::validate_doh_endpoint(&str) -> core::result::Result<(), alloc::string::String>
+pub fn ip_x::dns::validate_dot_endpoint(&str) -> core::result::Result<(), alloc::string::String>
+pub mod ip_x::error
+pub enum ip_x::error::DiagError
+pub ip_x::error::DiagError::InvalidTarget
+pub ip_x::error::DiagError::InvalidTarget::input: alloc::string::String
+pub ip_x::error::DiagError::InvalidTarget::reason: alloc::string::String
+pub mod ip_x::http
+pub enum ip_x::http::HttpTrust<'a>
+pub ip_x::http::HttpTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
+pub ip_x::http::HttpTrust::Insecure
+pub ip_x::http::HttpTrust::SystemRoots
+pub struct ip_x::http::HttpProbeOptions<'a>
+pub ip_x::http::HttpProbeOptions::body: core::option::Option<&'a [u8]>
+pub ip_x::http::HttpProbeOptions::headers: &'a [(&'a str, &'a str)]
+pub ip_x::http::HttpProbeOptions::host: &'a str
+pub ip_x::http::HttpProbeOptions::max_body_bytes: u64
+pub ip_x::http::HttpProbeOptions::method: &'a str
+pub ip_x::http::HttpProbeOptions::output: core::option::Option<&'a std::path::Path>
+pub ip_x::http::HttpProbeOptions::path: &'a str
+pub ip_x::http::HttpProbeOptions::plain: bool
+pub ip_x::http::HttpProbeOptions::protocol: ip_x::tls::TlsProtocol
+pub ip_x::http::HttpProbeOptions::timeout: core::time::Duration
+pub ip_x::http::HttpProbeOptions::trust: ip_x::http::HttpTrust<'a>
+impl<'a> ip_x::http::HttpProbeOptions<'a>
+pub const fn ip_x::http::HttpProbeOptions<'a>::body(self, core::option::Option<&'a [u8]>) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::headers(self, &'a [(&'a str, &'a str)]) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::max_body_bytes(self, u64) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::new(&'a str, &'a str, &'a str, core::time::Duration) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::output(self, core::option::Option<&'a std::path::Path>) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::plain(self, bool) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::protocol(self, ip_x::tls::TlsProtocol) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::trust(self, ip_x::http::HttpTrust<'a>) -> Self
+pub const ip_x::http::BODY_SNIPPET_BYTES: usize
+pub const ip_x::http::HTTPS_DEFAULT_PORT: u16
+pub const ip_x::http::HTTP_DEFAULT_PORT: u16
+pub const ip_x::http::MAX_BODY_BYTES: u64
+pub const ip_x::http::MAX_BODY_BYTES_LIMIT: u64
+pub const ip_x::http::MAX_REQUEST_BODY_BYTES: usize
+pub async fn ip_x::http::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_plain_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub fn ip_x::http::validate_h2_h3_request_headers<T: core::convert::AsRef<str>, U: core::convert::AsRef<str>>(&[(T, U)]) -> core::result::Result<(), alloc::string::String>
+pub fn ip_x::http::validate_max_body_bytes(u64) -> core::result::Result<(), alloc::string::String>
+pub fn ip_x::http::validate_request_authority(&str, u16) -> core::result::Result<(), alloc::string::String>
+pub fn ip_x::http::validate_request_target(&str, &str) -> core::result::Result<(), alloc::string::String>
+pub mod ip_x::http2
+pub async fn ip_x::http2::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http2::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub mod ip_x::http3
+pub async fn ip_x::http3::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http3::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http3::probe_insecure_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http3::probe_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http3::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
+pub async fn ip_x::http3::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
+pub mod ip_x::model
+pub mod ip_x::model::diagnosis
+pub enum ip_x::model::diagnosis::Confidence
+pub ip_x::model::diagnosis::Confidence::High
+pub ip_x::model::diagnosis::Confidence::Low
+pub ip_x::model::diagnosis::Confidence::Medium
+pub ip_x::model::diagnosis::Confidence::Unknown
+impl ip_x::model::diagnosis::Confidence
+pub const fn ip_x::model::diagnosis::Confidence::as_str(self) -> &'static str
+pub enum ip_x::model::diagnosis::DiagnosticCategory
+pub ip_x::model::diagnosis::DiagnosticCategory::AddressFamily
+pub ip_x::model::diagnosis::DiagnosticCategory::Certificate
+pub ip_x::model::diagnosis::DiagnosticCategory::Dns
+pub ip_x::model::diagnosis::DiagnosticCategory::Healthy
+pub ip_x::model::diagnosis::DiagnosticCategory::Http
+pub ip_x::model::diagnosis::DiagnosticCategory::Intermittent
+pub ip_x::model::diagnosis::DiagnosticCategory::PartialConnectivity
+pub ip_x::model::diagnosis::DiagnosticCategory::PossibleNetworkFiltering
+pub ip_x::model::diagnosis::DiagnosticCategory::Quic
+pub ip_x::model::diagnosis::DiagnosticCategory::Tls
+pub ip_x::model::diagnosis::DiagnosticCategory::TotalConnectivityLoss
+pub ip_x::model::diagnosis::DiagnosticCategory::Unknown
+impl ip_x::model::diagnosis::DiagnosticCategory
+pub const fn ip_x::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
+pub enum ip_x::model::diagnosis::Severity
+pub ip_x::model::diagnosis::Severity::High
+pub ip_x::model::diagnosis::Severity::Info
+pub ip_x::model::diagnosis::Severity::Low
+pub ip_x::model::diagnosis::Severity::Medium
+impl ip_x::model::diagnosis::Severity
+pub const fn ip_x::model::diagnosis::Severity::as_str(self) -> &'static str
+pub struct ip_x::model::diagnosis::Diagnosis
+pub ip_x::model::diagnosis::Diagnosis::category: ip_x::model::diagnosis::DiagnosticCategory
+pub ip_x::model::diagnosis::Diagnosis::confidence: ip_x::model::diagnosis::Confidence
+pub ip_x::model::diagnosis::Diagnosis::evidence: alloc::vec::Vec<ip_x::model::diagnosis::Evidence>
+pub ip_x::model::diagnosis::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::diagnosis::Diagnosis::rule: &'static str
+pub ip_x::model::diagnosis::Diagnosis::severity: ip_x::model::diagnosis::Severity
+pub ip_x::model::diagnosis::Diagnosis::summary: alloc::string::String
+pub struct ip_x::model::diagnosis::Evidence
+pub ip_x::model::diagnosis::Evidence::detail: alloc::string::String
+pub mod ip_x::model::dns
+pub enum ip_x::model::dns::DnsRecord
+pub ip_x::model::dns::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
+pub ip_x::model::dns::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
+pub ip_x::model::dns::DnsRecord::Caa
+pub ip_x::model::dns::DnsRecord::Caa::flags: u8
+pub ip_x::model::dns::DnsRecord::Caa::tag: alloc::string::String
+pub ip_x::model::dns::DnsRecord::Caa::value: alloc::string::String
+pub ip_x::model::dns::DnsRecord::Cname(alloc::string::String)
+pub ip_x::model::dns::DnsRecord::Mx
+pub ip_x::model::dns::DnsRecord::Mx::exchange: alloc::string::String
+pub ip_x::model::dns::DnsRecord::Mx::preference: u16
+pub ip_x::model::dns::DnsRecord::Ns(alloc::string::String)
+pub ip_x::model::dns::DnsRecord::Ptr(alloc::string::String)
+pub ip_x::model::dns::DnsRecord::Soa(alloc::string::String)
+pub ip_x::model::dns::DnsRecord::Srv
+pub ip_x::model::dns::DnsRecord::Srv::port: u16
+pub ip_x::model::dns::DnsRecord::Srv::priority: u16
+pub ip_x::model::dns::DnsRecord::Srv::target: alloc::string::String
+pub ip_x::model::dns::DnsRecord::Srv::weight: u16
+pub ip_x::model::dns::DnsRecord::Txt(alloc::string::String)
+impl ip_x::model::dns::DnsRecord
+pub const fn ip_x::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
+impl core::fmt::Display for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub enum ip_x::model::dns::DnsRecordType
+pub ip_x::model::dns::DnsRecordType::A
+pub ip_x::model::dns::DnsRecordType::Aaaa
+pub ip_x::model::dns::DnsRecordType::Caa
+pub ip_x::model::dns::DnsRecordType::Cname
+pub ip_x::model::dns::DnsRecordType::Mx
+pub ip_x::model::dns::DnsRecordType::Ns
+pub ip_x::model::dns::DnsRecordType::Ptr
+pub ip_x::model::dns::DnsRecordType::Soa
+pub ip_x::model::dns::DnsRecordType::Srv
+pub ip_x::model::dns::DnsRecordType::Txt
+impl core::fmt::Display for ip_x::model::dns::DnsRecordType
+pub fn ip_x::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for ip_x::model::dns::DnsRecordType
+pub type ip_x::model::dns::DnsRecordType::Err = alloc::string::String
+pub fn ip_x::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
+pub enum ip_x::model::dns::ResolverKind
+pub ip_x::model::dns::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
+pub ip_x::model::dns::ResolverKind::Doh(alloc::string::String)
+pub ip_x::model::dns::ResolverKind::Dot(alloc::string::String)
+pub ip_x::model::dns::ResolverKind::System
+impl ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::label(&self) -> alloc::string::String
+impl serde_core::ser::Serialize for ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub struct ip_x::model::dns::DnsObservation
+pub ip_x::model::dns::DnsObservation::error: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::dns::DnsObservation::hostname: alloc::string::String
+pub ip_x::model::dns::DnsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::dns::DnsObservation::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::model::dns::DnsObservation::records: alloc::vec::Vec<ip_x::model::dns::DnsRecord>
+pub ip_x::model::dns::DnsObservation::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::model::dns::DnsObservation::ttl: core::option::Option<u32>
+pub struct ip_x::model::dns::DnsRepeatResult
+pub ip_x::model::dns::DnsRepeatResult::attempts: usize
+pub ip_x::model::dns::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::model::dns::DnsRepeatResult::failures: usize
+pub ip_x::model::dns::DnsRepeatResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::model::dns::DnsRepeatResult::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::model::dns::DnsRepeatResult::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::model::dns::DnsRepeatResult::success_rate: f64
+pub ip_x::model::dns::DnsRepeatResult::successes: usize
+pub ip_x::model::dns::DnsRepeatResult::ttl: core::option::Option<u32>
+pub mod ip_x::model::http
+pub struct ip_x::model::http::HttpObservation
+pub ip_x::model::http::HttpObservation::body_bytes: core::option::Option<u64>
+pub ip_x::model::http::HttpObservation::body_capped: bool
+pub ip_x::model::http::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
+pub ip_x::model::http::HttpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::http::HttpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::http::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub ip_x::model::http::HttpObservation::host: alloc::string::String
+pub ip_x::model::http::HttpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::http::HttpObservation::location: core::option::Option<alloc::string::String>
+pub ip_x::model::http::HttpObservation::method: alloc::string::String
+pub ip_x::model::http::HttpObservation::path: alloc::string::String
+pub ip_x::model::http::HttpObservation::protocol: core::option::Option<alloc::string::String>
+pub ip_x::model::http::HttpObservation::status: core::option::Option<u16>
+pub ip_x::model::http::HttpObservation::tls: core::option::Option<ip_x::model::tls::TlsObservation>
+pub ip_x::model::http::HttpObservation::ttfb_ms: core::option::Option<u64>
+pub mod ip_x::model::latency
+pub struct ip_x::model::latency::LatencyStats
+impl ip_x::model::latency::LatencyStats
+pub const fn ip_x::model::latency::LatencyStats::count(&self) -> usize
+pub fn ip_x::model::latency::LatencyStats::push(&mut self, u64)
+pub fn ip_x::model::latency::LatencyStats::summarize(&self) -> ip_x::model::latency::LatencySummary
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub struct ip_x::model::latency::LatencySummary
+pub ip_x::model::latency::LatencySummary::count: usize
+pub ip_x::model::latency::LatencySummary::jitter: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::max: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::mean: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::min: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::p50: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::p90: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::p95: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::p99: core::option::Option<u64>
+pub ip_x::model::latency::LatencySummary::samples: alloc::vec::Vec<u64>
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub mod ip_x::model::probe
+pub struct ip_x::model::probe::FailureCount
+pub ip_x::model::probe::FailureCount::count: usize
+pub ip_x::model::probe::FailureCount::kind: ip_x::model::FailureKind
+pub struct ip_x::model::probe::ProbeResult
+pub ip_x::model::probe::ProbeResult::attempts: usize
+pub ip_x::model::probe::ProbeResult::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::probe::ProbeResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::model::probe::ProbeResult::failures: usize
+pub ip_x::model::probe::ProbeResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::model::probe::ProbeResult::status_counts: alloc::vec::Vec<ip_x::model::probe::StatusCount>
+pub ip_x::model::probe::ProbeResult::success_rate: f64
+pub ip_x::model::probe::ProbeResult::successes: usize
+pub ip_x::model::probe::ProbeResult::ttfb: ip_x::model::latency::LatencySummary
+pub struct ip_x::model::probe::StatusCount
+pub ip_x::model::probe::StatusCount::count: usize
+pub ip_x::model::probe::StatusCount::status: u16
+pub mod ip_x::model::tcp
+pub struct ip_x::model::tcp::TcpObservation
+pub ip_x::model::tcp::TcpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::tcp::TcpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::tcp::TcpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::tcp::TcpObservation::success: bool
+pub mod ip_x::model::tls
+pub struct ip_x::model::tls::CertificateSummary
+pub ip_x::model::tls::CertificateSummary::issuer: alloc::string::String
+pub ip_x::model::tls::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::subject: alloc::string::String
+pub struct ip_x::model::tls::TlsObservation
+pub ip_x::model::tls::TlsObservation::alpn: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::TlsObservation::certificate: core::option::Option<ip_x::model::tls::CertificateSummary>
+pub ip_x::model::tls::TlsObservation::cipher: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::TlsObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::tls::TlsObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::tls::TlsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::tls::TlsObservation::sni: alloc::string::String
+pub ip_x::model::tls::TlsObservation::success: bool
+pub ip_x::model::tls::TlsObservation::version: core::option::Option<alloc::string::String>
+pub enum ip_x::model::Confidence
+pub ip_x::model::Confidence::High
+pub ip_x::model::Confidence::Low
+pub ip_x::model::Confidence::Medium
+pub ip_x::model::Confidence::Unknown
+impl ip_x::model::diagnosis::Confidence
+pub const fn ip_x::model::diagnosis::Confidence::as_str(self) -> &'static str
+pub enum ip_x::model::DiagnosticCategory
+pub ip_x::model::DiagnosticCategory::AddressFamily
+pub ip_x::model::DiagnosticCategory::Certificate
+pub ip_x::model::DiagnosticCategory::Dns
+pub ip_x::model::DiagnosticCategory::Healthy
+pub ip_x::model::DiagnosticCategory::Http
+pub ip_x::model::DiagnosticCategory::Intermittent
+pub ip_x::model::DiagnosticCategory::PartialConnectivity
+pub ip_x::model::DiagnosticCategory::PossibleNetworkFiltering
+pub ip_x::model::DiagnosticCategory::Quic
+pub ip_x::model::DiagnosticCategory::Tls
+pub ip_x::model::DiagnosticCategory::TotalConnectivityLoss
+pub ip_x::model::DiagnosticCategory::Unknown
+impl ip_x::model::diagnosis::DiagnosticCategory
+pub const fn ip_x::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
+pub enum ip_x::model::DnsRecord
+pub ip_x::model::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
+pub ip_x::model::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
+pub ip_x::model::DnsRecord::Caa
+pub ip_x::model::DnsRecord::Caa::flags: u8
+pub ip_x::model::DnsRecord::Caa::tag: alloc::string::String
+pub ip_x::model::DnsRecord::Caa::value: alloc::string::String
+pub ip_x::model::DnsRecord::Cname(alloc::string::String)
+pub ip_x::model::DnsRecord::Mx
+pub ip_x::model::DnsRecord::Mx::exchange: alloc::string::String
+pub ip_x::model::DnsRecord::Mx::preference: u16
+pub ip_x::model::DnsRecord::Ns(alloc::string::String)
+pub ip_x::model::DnsRecord::Ptr(alloc::string::String)
+pub ip_x::model::DnsRecord::Soa(alloc::string::String)
+pub ip_x::model::DnsRecord::Srv
+pub ip_x::model::DnsRecord::Srv::port: u16
+pub ip_x::model::DnsRecord::Srv::priority: u16
+pub ip_x::model::DnsRecord::Srv::target: alloc::string::String
+pub ip_x::model::DnsRecord::Srv::weight: u16
+pub ip_x::model::DnsRecord::Txt(alloc::string::String)
+impl ip_x::model::dns::DnsRecord
+pub const fn ip_x::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
+impl core::fmt::Display for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub enum ip_x::model::DnsRecordType
+pub ip_x::model::DnsRecordType::A
+pub ip_x::model::DnsRecordType::Aaaa
+pub ip_x::model::DnsRecordType::Caa
+pub ip_x::model::DnsRecordType::Cname
+pub ip_x::model::DnsRecordType::Mx
+pub ip_x::model::DnsRecordType::Ns
+pub ip_x::model::DnsRecordType::Ptr
+pub ip_x::model::DnsRecordType::Soa
+pub ip_x::model::DnsRecordType::Srv
+pub ip_x::model::DnsRecordType::Txt
+impl core::fmt::Display for ip_x::model::dns::DnsRecordType
+pub fn ip_x::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for ip_x::model::dns::DnsRecordType
+pub type ip_x::model::dns::DnsRecordType::Err = alloc::string::String
+pub fn ip_x::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
+pub enum ip_x::model::FailureKind
+pub ip_x::model::FailureKind::Certificate
+pub ip_x::model::FailureKind::ConnectionRefused
+pub ip_x::model::FailureKind::ConnectionReset
+pub ip_x::model::FailureKind::Dns
+pub ip_x::model::FailureKind::HostUnreachable
+pub ip_x::model::FailureKind::Http
+pub ip_x::model::FailureKind::NetworkUnreachable
+pub ip_x::model::FailureKind::Other
+pub ip_x::model::FailureKind::Protocol
+pub ip_x::model::FailureKind::Quic
+pub ip_x::model::FailureKind::Timeout
+pub ip_x::model::FailureKind::TlsHandshake
+pub ip_x::model::FailureKind::Unknown
+impl ip_x::model::FailureKind
+pub const fn ip_x::model::FailureKind::as_str(self) -> &'static str
+impl core::fmt::Display for ip_x::model::FailureKind
+pub fn ip_x::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum ip_x::model::IpVersion
+pub ip_x::model::IpVersion::V4
+pub ip_x::model::IpVersion::V6
+pub enum ip_x::model::ProbeStage
+pub ip_x::model::ProbeStage::Dns
+pub ip_x::model::ProbeStage::Http
+pub ip_x::model::ProbeStage::Other
+pub ip_x::model::ProbeStage::Quic
+pub ip_x::model::ProbeStage::Tcp
+pub ip_x::model::ProbeStage::Tls
+pub enum ip_x::model::ResolverKind
+pub ip_x::model::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
+pub ip_x::model::ResolverKind::Doh(alloc::string::String)
+pub ip_x::model::ResolverKind::Dot(alloc::string::String)
+pub ip_x::model::ResolverKind::System
+impl ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::label(&self) -> alloc::string::String
+impl serde_core::ser::Serialize for ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub enum ip_x::model::Severity
+pub ip_x::model::Severity::High
+pub ip_x::model::Severity::Info
+pub ip_x::model::Severity::Low
+pub ip_x::model::Severity::Medium
+impl ip_x::model::diagnosis::Severity
+pub const fn ip_x::model::diagnosis::Severity::as_str(self) -> &'static str
+pub struct ip_x::model::CertificateSummary
+pub ip_x::model::CertificateSummary::issuer: alloc::string::String
+pub ip_x::model::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::CertificateSummary::subject: alloc::string::String
+pub struct ip_x::model::Diagnosis
+pub ip_x::model::Diagnosis::category: ip_x::model::diagnosis::DiagnosticCategory
+pub ip_x::model::Diagnosis::confidence: ip_x::model::diagnosis::Confidence
+pub ip_x::model::Diagnosis::evidence: alloc::vec::Vec<ip_x::model::diagnosis::Evidence>
+pub ip_x::model::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::Diagnosis::rule: &'static str
+pub ip_x::model::Diagnosis::severity: ip_x::model::diagnosis::Severity
+pub ip_x::model::Diagnosis::summary: alloc::string::String
+pub struct ip_x::model::DnsObservation
+pub ip_x::model::DnsObservation::error: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::DnsObservation::hostname: alloc::string::String
+pub ip_x::model::DnsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::DnsObservation::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::model::DnsObservation::records: alloc::vec::Vec<ip_x::model::dns::DnsRecord>
+pub ip_x::model::DnsObservation::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::model::DnsObservation::ttl: core::option::Option<u32>
+pub struct ip_x::model::DnsRepeatResult
+pub ip_x::model::DnsRepeatResult::attempts: usize
+pub ip_x::model::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::model::DnsRepeatResult::failures: usize
+pub ip_x::model::DnsRepeatResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::model::DnsRepeatResult::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::model::DnsRepeatResult::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::model::DnsRepeatResult::success_rate: f64
+pub ip_x::model::DnsRepeatResult::successes: usize
+pub ip_x::model::DnsRepeatResult::ttl: core::option::Option<u32>
+pub struct ip_x::model::Evidence
+pub ip_x::model::Evidence::detail: alloc::string::String
+pub struct ip_x::model::FailureCount
+pub ip_x::model::FailureCount::count: usize
+pub ip_x::model::FailureCount::kind: ip_x::model::FailureKind
+pub struct ip_x::model::HttpObservation
+pub ip_x::model::HttpObservation::body_bytes: core::option::Option<u64>
+pub ip_x::model::HttpObservation::body_capped: bool
+pub ip_x::model::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
+pub ip_x::model::HttpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::HttpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub ip_x::model::HttpObservation::host: alloc::string::String
+pub ip_x::model::HttpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::HttpObservation::location: core::option::Option<alloc::string::String>
+pub ip_x::model::HttpObservation::method: alloc::string::String
+pub ip_x::model::HttpObservation::path: alloc::string::String
+pub ip_x::model::HttpObservation::protocol: core::option::Option<alloc::string::String>
+pub ip_x::model::HttpObservation::status: core::option::Option<u16>
+pub ip_x::model::HttpObservation::tls: core::option::Option<ip_x::model::tls::TlsObservation>
+pub ip_x::model::HttpObservation::ttfb_ms: core::option::Option<u64>
+pub struct ip_x::model::LatencyStats
+impl ip_x::model::latency::LatencyStats
+pub const fn ip_x::model::latency::LatencyStats::count(&self) -> usize
+pub fn ip_x::model::latency::LatencyStats::push(&mut self, u64)
+pub fn ip_x::model::latency::LatencyStats::summarize(&self) -> ip_x::model::latency::LatencySummary
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub struct ip_x::model::LatencySummary
+pub ip_x::model::LatencySummary::count: usize
+pub ip_x::model::LatencySummary::jitter: core::option::Option<u64>
+pub ip_x::model::LatencySummary::max: core::option::Option<u64>
+pub ip_x::model::LatencySummary::mean: core::option::Option<u64>
+pub ip_x::model::LatencySummary::min: core::option::Option<u64>
+pub ip_x::model::LatencySummary::p50: core::option::Option<u64>
+pub ip_x::model::LatencySummary::p90: core::option::Option<u64>
+pub ip_x::model::LatencySummary::p95: core::option::Option<u64>
+pub ip_x::model::LatencySummary::p99: core::option::Option<u64>
+pub ip_x::model::LatencySummary::samples: alloc::vec::Vec<u64>
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub struct ip_x::model::ProbeError
+pub ip_x::model::ProbeError::kind: ip_x::model::FailureKind
+pub ip_x::model::ProbeError::message: alloc::string::String
+pub ip_x::model::ProbeError::stage: core::option::Option<ip_x::model::ProbeStage>
+pub struct ip_x::model::ProbeResult
+pub ip_x::model::ProbeResult::attempts: usize
+pub ip_x::model::ProbeResult::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::ProbeResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::model::ProbeResult::failures: usize
+pub ip_x::model::ProbeResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::model::ProbeResult::status_counts: alloc::vec::Vec<ip_x::model::probe::StatusCount>
+pub ip_x::model::ProbeResult::success_rate: f64
+pub ip_x::model::ProbeResult::successes: usize
+pub ip_x::model::ProbeResult::ttfb: ip_x::model::latency::LatencySummary
+pub struct ip_x::model::StatusCount
+pub ip_x::model::StatusCount::count: usize
+pub ip_x::model::StatusCount::status: u16
+pub struct ip_x::model::TcpObservation
+pub ip_x::model::TcpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::TcpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::TcpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::TcpObservation::success: bool
+pub struct ip_x::model::TlsObservation
+pub ip_x::model::TlsObservation::alpn: core::option::Option<alloc::string::String>
+pub ip_x::model::TlsObservation::certificate: core::option::Option<ip_x::model::tls::CertificateSummary>
+pub ip_x::model::TlsObservation::cipher: core::option::Option<alloc::string::String>
+pub ip_x::model::TlsObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::model::TlsObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::model::TlsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::model::TlsObservation::sni: alloc::string::String
+pub ip_x::model::TlsObservation::success: bool
+pub ip_x::model::TlsObservation::version: core::option::Option<alloc::string::String>
+pub mod ip_x::probe
+pub async fn ip_x::probe::http2_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http2_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http3_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http_repeat_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http_repeat_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::tcp_repeat(core::net::socket_addr::SocketAddr, usize, core::time::Duration) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::tls_repeat(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::tls_repeat_with_version(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
+pub mod ip_x::report
+pub fn ip_x::report::cert_covers_hostname(&str, &[alloc::string::String]) -> bool
+pub fn ip_x::report::render_diagnoses(&ip_x::style::Style, &[ip_x::model::diagnosis::Diagnosis]) -> alloc::string::String
+pub fn ip_x::report::render_dns(&ip_x::style::Style, &str, &[ip_x::model::dns::DnsObservation]) -> alloc::string::String
+pub fn ip_x::report::render_dns_repeat(&ip_x::style::Style, &str, &[ip_x::model::dns::DnsRepeatResult]) -> alloc::string::String
+pub fn ip_x::report::render_http(&ip_x::style::Style, &[ip_x::model::http::HttpObservation]) -> alloc::string::String
+pub fn ip_x::report::render_http_plain(&ip_x::style::Style, &[ip_x::model::http::HttpObservation]) -> alloc::string::String
+pub fn ip_x::report::render_probe(&ip_x::style::Style, &[ip_x::model::probe::ProbeResult]) -> alloc::string::String
+pub fn ip_x::report::render_route(&ip_x::style::Style, &[ip_x::route::RouteHop]) -> alloc::string::String
+pub fn ip_x::report::render_route_repeat(&ip_x::style::Style, &ip_x::route::RouteRepeat) -> alloc::string::String
+pub fn ip_x::report::render_tcp(&ip_x::style::Style, &[ip_x::model::tcp::TcpObservation]) -> alloc::string::String
+pub fn ip_x::report::render_tls(&ip_x::style::Style, &[ip_x::model::tls::TlsObservation]) -> alloc::string::String
+pub fn ip_x::report::to_json<T: serde_core::ser::Serialize>(&T) -> core::result::Result<alloc::string::String, serde_json::error::Error>
+pub mod ip_x::route
+pub struct ip_x::route::RouteHop
+pub ip_x::route::RouteHop::addr: core::option::Option<core::net::ip_addr::IpAddr>
+pub ip_x::route::RouteHop::hostname: core::option::Option<alloc::string::String>
+pub ip_x::route::RouteHop::lost: bool
+pub ip_x::route::RouteHop::rtt_ms: core::option::Option<u64>
+pub ip_x::route::RouteHop::ttl: u8
+pub struct ip_x::route::RouteHopStats
+pub ip_x::route::RouteHopStats::addrs: alloc::vec::Vec<core::net::ip_addr::IpAddr>
+pub ip_x::route::RouteHopStats::answered: u16
+pub ip_x::route::RouteHopStats::hostname: core::option::Option<alloc::string::String>
+pub ip_x::route::RouteHopStats::path_changed: bool
+pub ip_x::route::RouteHopStats::rtt: ip_x::model::latency::LatencySummary
+pub ip_x::route::RouteHopStats::ttl: u8
+pub struct ip_x::route::RouteRepeat
+pub ip_x::route::RouteRepeat::hops: alloc::vec::Vec<ip_x::route::RouteHopStats>
+pub ip_x::route::RouteRepeat::runs: usize
+pub struct ip_x::route::TracerouteConfig
+pub ip_x::route::TracerouteConfig::max_hops: u8
+pub ip_x::route::TracerouteConfig::probes_per_hop: u8
+pub ip_x::route::TracerouteConfig::timeout: core::time::Duration
+impl core::default::Default for ip_x::route::TracerouteConfig
+pub fn ip_x::route::TracerouteConfig::default() -> Self
+pub fn ip_x::route::aggregate_runs(&[alloc::vec::Vec<ip_x::route::RouteHop>]) -> ip_x::route::RouteRepeat
+pub fn ip_x::route::traceroute(core::net::ip_addr::IpAddr, &ip_x::route::TracerouteConfig) -> core::result::Result<alloc::vec::Vec<ip_x::route::RouteHop>, alloc::string::String>
+pub fn ip_x::route::traceroute_repeat(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<ip_x::route::RouteRepeat, alloc::string::String>
+pub mod ip_x::style
+pub struct ip_x::style::Style
+impl ip_x::style::Style
+pub fn ip_x::style::Style::auto(bool) -> Self
+pub const fn ip_x::style::Style::colored(self) -> bool
+pub fn ip_x::style::Style::fail(self, impl core::convert::AsRef<str>) -> alloc::string::String
+pub fn ip_x::style::Style::info(self, impl core::convert::AsRef<str>) -> alloc::string::String
+pub fn ip_x::style::Style::pass(self, impl core::convert::AsRef<str>) -> alloc::string::String
+pub const fn ip_x::style::Style::plain() -> Self
+pub fn ip_x::style::Style::warn(self, impl core::convert::AsRef<str>) -> alloc::string::String
+pub mod ip_x::target
+pub struct ip_x::target::Target
+pub ip_x::target::Target::host: alloc::string::String
+pub ip_x::target::Target::port: u16
+impl ip_x::target::Target
+pub fn ip_x::target::Target::parse(&str, u16) -> core::result::Result<Self, ip_x::error::DiagError>
+pub fn ip_x::target::strip_host_brackets(&str) -> &str
+pub mod ip_x::tcp
+pub async fn ip_x::tcp::probe(core::net::socket_addr::SocketAddr, core::time::Duration) -> ip_x::model::tcp::TcpObservation
+pub mod ip_x::text
+pub fn ip_x::text::escape_control_chars(&str) -> alloc::string::String
+pub const fn ip_x::text::is_unsafe_format_char(char) -> bool
+pub mod ip_x::tls
+pub enum ip_x::tls::TlsProtocol
+pub ip_x::tls::TlsProtocol::Auto
+pub ip_x::tls::TlsProtocol::Tls12
+pub ip_x::tls::TlsProtocol::Tls13
+pub const ip_x::tls::ALPN_GENERAL: &[&[u8]]
+pub const ip_x::tls::ALPN_H2: &[&[u8]]
+pub const ip_x::tls::ALPN_HTTP1: &[&[u8]]
+pub async fn ip_x::tls::probe(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_x::model::tls::TlsObservation
+pub async fn ip_x::tls::probe_insecure(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_x::model::tls::TlsObservation
+pub async fn ip_x::tls::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::tls::TlsObservation
+pub async fn ip_x::tls::probe_with_roots(core::net::socket_addr::SocketAddr, &str, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::tls::TlsObservation
+pub async fn ip_x::tls::probe_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::tls::TlsObservation
+pub enum ip_x::Confidence
+pub ip_x::Confidence::High
+pub ip_x::Confidence::Low
+pub ip_x::Confidence::Medium
+pub ip_x::Confidence::Unknown
+impl ip_x::model::diagnosis::Confidence
+pub const fn ip_x::model::diagnosis::Confidence::as_str(self) -> &'static str
+pub enum ip_x::DiagError
+pub ip_x::DiagError::InvalidTarget
+pub ip_x::DiagError::InvalidTarget::input: alloc::string::String
+pub ip_x::DiagError::InvalidTarget::reason: alloc::string::String
+pub enum ip_x::DiagnosticCategory
+pub ip_x::DiagnosticCategory::AddressFamily
+pub ip_x::DiagnosticCategory::Certificate
+pub ip_x::DiagnosticCategory::Dns
+pub ip_x::DiagnosticCategory::Healthy
+pub ip_x::DiagnosticCategory::Http
+pub ip_x::DiagnosticCategory::Intermittent
+pub ip_x::DiagnosticCategory::PartialConnectivity
+pub ip_x::DiagnosticCategory::PossibleNetworkFiltering
+pub ip_x::DiagnosticCategory::Quic
+pub ip_x::DiagnosticCategory::Tls
+pub ip_x::DiagnosticCategory::TotalConnectivityLoss
+pub ip_x::DiagnosticCategory::Unknown
+impl ip_x::model::diagnosis::DiagnosticCategory
+pub const fn ip_x::model::diagnosis::DiagnosticCategory::as_str(self) -> &'static str
+pub enum ip_x::DnsRecord
+pub ip_x::DnsRecord::A(core::net::ip_addr::Ipv4Addr)
+pub ip_x::DnsRecord::Aaaa(core::net::ip_addr::Ipv6Addr)
+pub ip_x::DnsRecord::Caa
+pub ip_x::DnsRecord::Caa::flags: u8
+pub ip_x::DnsRecord::Caa::tag: alloc::string::String
+pub ip_x::DnsRecord::Caa::value: alloc::string::String
+pub ip_x::DnsRecord::Cname(alloc::string::String)
+pub ip_x::DnsRecord::Mx
+pub ip_x::DnsRecord::Mx::exchange: alloc::string::String
+pub ip_x::DnsRecord::Mx::preference: u16
+pub ip_x::DnsRecord::Ns(alloc::string::String)
+pub ip_x::DnsRecord::Ptr(alloc::string::String)
+pub ip_x::DnsRecord::Soa(alloc::string::String)
+pub ip_x::DnsRecord::Srv
+pub ip_x::DnsRecord::Srv::port: u16
+pub ip_x::DnsRecord::Srv::priority: u16
+pub ip_x::DnsRecord::Srv::target: alloc::string::String
+pub ip_x::DnsRecord::Srv::weight: u16
+pub ip_x::DnsRecord::Txt(alloc::string::String)
+impl ip_x::model::dns::DnsRecord
+pub const fn ip_x::model::dns::DnsRecord::address(&self) -> core::option::Option<core::net::ip_addr::IpAddr>
+impl core::fmt::Display for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for ip_x::model::dns::DnsRecord
+pub fn ip_x::model::dns::DnsRecord::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub enum ip_x::DnsRecordType
+pub ip_x::DnsRecordType::A
+pub ip_x::DnsRecordType::Aaaa
+pub ip_x::DnsRecordType::Caa
+pub ip_x::DnsRecordType::Cname
+pub ip_x::DnsRecordType::Mx
+pub ip_x::DnsRecordType::Ns
+pub ip_x::DnsRecordType::Ptr
+pub ip_x::DnsRecordType::Soa
+pub ip_x::DnsRecordType::Srv
+pub ip_x::DnsRecordType::Txt
+impl core::fmt::Display for ip_x::model::dns::DnsRecordType
+pub fn ip_x::model::dns::DnsRecordType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for ip_x::model::dns::DnsRecordType
+pub type ip_x::model::dns::DnsRecordType::Err = alloc::string::String
+pub fn ip_x::model::dns::DnsRecordType::from_str(&str) -> core::result::Result<Self, Self::Err>
+pub enum ip_x::FailureKind
+pub ip_x::FailureKind::Certificate
+pub ip_x::FailureKind::ConnectionRefused
+pub ip_x::FailureKind::ConnectionReset
+pub ip_x::FailureKind::Dns
+pub ip_x::FailureKind::HostUnreachable
+pub ip_x::FailureKind::Http
+pub ip_x::FailureKind::NetworkUnreachable
+pub ip_x::FailureKind::Other
+pub ip_x::FailureKind::Protocol
+pub ip_x::FailureKind::Quic
+pub ip_x::FailureKind::Timeout
+pub ip_x::FailureKind::TlsHandshake
+pub ip_x::FailureKind::Unknown
+impl ip_x::model::FailureKind
+pub const fn ip_x::model::FailureKind::as_str(self) -> &'static str
+impl core::fmt::Display for ip_x::model::FailureKind
+pub fn ip_x::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum ip_x::IpVersion
+pub ip_x::IpVersion::V4
+pub ip_x::IpVersion::V6
+pub enum ip_x::IpXError
+pub ip_x::IpXError::ListInterfaces(local_ip_address::error::Error)
+pub ip_x::IpXError::LocalIp(local_ip_address::error::Error)
+pub enum ip_x::ResolverKind
+pub ip_x::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
+pub ip_x::ResolverKind::Doh(alloc::string::String)
+pub ip_x::ResolverKind::Dot(alloc::string::String)
+pub ip_x::ResolverKind::System
+impl ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::label(&self) -> alloc::string::String
+impl serde_core::ser::Serialize for ip_x::model::dns::ResolverKind
+pub fn ip_x::model::dns::ResolverKind::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub enum ip_x::Severity
+pub ip_x::Severity::High
+pub ip_x::Severity::Info
+pub ip_x::Severity::Low
+pub ip_x::Severity::Medium
+impl ip_x::model::diagnosis::Severity
+pub const fn ip_x::model::diagnosis::Severity::as_str(self) -> &'static str
+pub enum ip_x::TlsProtocol
+pub ip_x::TlsProtocol::Auto
+pub ip_x::TlsProtocol::Tls12
+pub ip_x::TlsProtocol::Tls13
+pub struct ip_x::CertificateSummary
+pub ip_x::CertificateSummary::issuer: alloc::string::String
+pub ip_x::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
+pub ip_x::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::CertificateSummary::subject: alloc::string::String
+pub struct ip_x::Diagnosis
+pub ip_x::Diagnosis::category: ip_x::model::diagnosis::DiagnosticCategory
+pub ip_x::Diagnosis::confidence: ip_x::model::diagnosis::Confidence
+pub ip_x::Diagnosis::evidence: alloc::vec::Vec<ip_x::model::diagnosis::Evidence>
+pub ip_x::Diagnosis::possible_causes: alloc::vec::Vec<alloc::string::String>
+pub ip_x::Diagnosis::rule: &'static str
+pub ip_x::Diagnosis::severity: ip_x::model::diagnosis::Severity
+pub ip_x::Diagnosis::summary: alloc::string::String
+pub struct ip_x::DiagnosticInput<'a>
+pub ip_x::DiagnosticInput::dns: &'a [ip_x::model::dns::DnsObservation]
+pub ip_x::DiagnosticInput::hostname: &'a str
+pub ip_x::DiagnosticInput::http: &'a [ip_x::model::http::HttpObservation]
+pub ip_x::DiagnosticInput::probes: &'a [ip_x::model::probe::ProbeResult]
+pub ip_x::DiagnosticInput::tcp: &'a [ip_x::model::tcp::TcpObservation]
+pub ip_x::DiagnosticInput::tls: &'a [ip_x::model::tls::TlsObservation]
+pub struct ip_x::DnsObservation
+pub ip_x::DnsObservation::error: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::DnsObservation::hostname: alloc::string::String
+pub ip_x::DnsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::DnsObservation::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::DnsObservation::records: alloc::vec::Vec<ip_x::model::dns::DnsRecord>
+pub ip_x::DnsObservation::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::DnsObservation::ttl: core::option::Option<u32>
+pub struct ip_x::DnsRepeatResult
+pub ip_x::DnsRepeatResult::attempts: usize
+pub ip_x::DnsRepeatResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::DnsRepeatResult::failures: usize
+pub ip_x::DnsRepeatResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::DnsRepeatResult::record_type: ip_x::model::dns::DnsRecordType
+pub ip_x::DnsRepeatResult::resolver: ip_x::model::dns::ResolverKind
+pub ip_x::DnsRepeatResult::success_rate: f64
+pub ip_x::DnsRepeatResult::successes: usize
+pub ip_x::DnsRepeatResult::ttl: core::option::Option<u32>
+pub struct ip_x::Evidence
+pub ip_x::Evidence::detail: alloc::string::String
+pub struct ip_x::FailureCount
+pub ip_x::FailureCount::count: usize
+pub ip_x::FailureCount::kind: ip_x::model::FailureKind
+pub struct ip_x::HttpObservation
+pub ip_x::HttpObservation::body_bytes: core::option::Option<u64>
+pub ip_x::HttpObservation::body_capped: bool
+pub ip_x::HttpObservation::body_snippet: core::option::Option<alloc::string::String>
+pub ip_x::HttpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::HttpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::HttpObservation::headers: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub ip_x::HttpObservation::host: alloc::string::String
+pub ip_x::HttpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::HttpObservation::location: core::option::Option<alloc::string::String>
+pub ip_x::HttpObservation::method: alloc::string::String
+pub ip_x::HttpObservation::path: alloc::string::String
+pub ip_x::HttpObservation::protocol: core::option::Option<alloc::string::String>
+pub ip_x::HttpObservation::status: core::option::Option<u16>
+pub ip_x::HttpObservation::tls: core::option::Option<ip_x::model::tls::TlsObservation>
+pub ip_x::HttpObservation::ttfb_ms: core::option::Option<u64>
+pub struct ip_x::LatencyStats
+impl ip_x::model::latency::LatencyStats
+pub const fn ip_x::model::latency::LatencyStats::count(&self) -> usize
+pub fn ip_x::model::latency::LatencyStats::push(&mut self, u64)
+pub fn ip_x::model::latency::LatencyStats::summarize(&self) -> ip_x::model::latency::LatencySummary
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub struct ip_x::LatencySummary
+pub ip_x::LatencySummary::count: usize
+pub ip_x::LatencySummary::jitter: core::option::Option<u64>
+pub ip_x::LatencySummary::max: core::option::Option<u64>
+pub ip_x::LatencySummary::mean: core::option::Option<u64>
+pub ip_x::LatencySummary::min: core::option::Option<u64>
+pub ip_x::LatencySummary::p50: core::option::Option<u64>
+pub ip_x::LatencySummary::p90: core::option::Option<u64>
+pub ip_x::LatencySummary::p95: core::option::Option<u64>
+pub ip_x::LatencySummary::p99: core::option::Option<u64>
+pub ip_x::LatencySummary::samples: alloc::vec::Vec<u64>
+impl core::convert::From<&ip_x::model::latency::LatencyStats> for ip_x::model::latency::LatencySummary
+pub fn ip_x::model::latency::LatencySummary::from(&ip_x::model::latency::LatencyStats) -> Self
+pub struct ip_x::ProbeError
+pub ip_x::ProbeError::kind: ip_x::model::FailureKind
+pub ip_x::ProbeError::message: alloc::string::String
+pub ip_x::ProbeError::stage: core::option::Option<ip_x::model::ProbeStage>
+pub struct ip_x::ProbeResult
+pub ip_x::ProbeResult::attempts: usize
+pub ip_x::ProbeResult::destination: core::net::socket_addr::SocketAddr
+pub ip_x::ProbeResult::failure_counts: alloc::vec::Vec<ip_x::model::probe::FailureCount>
+pub ip_x::ProbeResult::failures: usize
+pub ip_x::ProbeResult::latency: ip_x::model::latency::LatencySummary
+pub ip_x::ProbeResult::status_counts: alloc::vec::Vec<ip_x::model::probe::StatusCount>
+pub ip_x::ProbeResult::success_rate: f64
+pub ip_x::ProbeResult::successes: usize
+pub ip_x::ProbeResult::ttfb: ip_x::model::latency::LatencySummary
+pub struct ip_x::RouteHop
+pub ip_x::RouteHop::addr: core::option::Option<core::net::ip_addr::IpAddr>
+pub ip_x::RouteHop::hostname: core::option::Option<alloc::string::String>
+pub ip_x::RouteHop::lost: bool
+pub ip_x::RouteHop::rtt_ms: core::option::Option<u64>
+pub ip_x::RouteHop::ttl: u8
+pub struct ip_x::RouteHopStats
+pub ip_x::RouteHopStats::addrs: alloc::vec::Vec<core::net::ip_addr::IpAddr>
+pub ip_x::RouteHopStats::answered: u16
+pub ip_x::RouteHopStats::hostname: core::option::Option<alloc::string::String>
+pub ip_x::RouteHopStats::path_changed: bool
+pub ip_x::RouteHopStats::rtt: ip_x::model::latency::LatencySummary
+pub ip_x::RouteHopStats::ttl: u8
+pub struct ip_x::RouteRepeat
+pub ip_x::RouteRepeat::hops: alloc::vec::Vec<ip_x::route::RouteHopStats>
+pub ip_x::RouteRepeat::runs: usize
+pub struct ip_x::StatusCount
+pub ip_x::StatusCount::count: usize
+pub ip_x::StatusCount::status: u16
+pub struct ip_x::TcpObservation
+pub ip_x::TcpObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::TcpObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::TcpObservation::latency_ms: core::option::Option<u64>
+pub ip_x::TcpObservation::success: bool
+pub struct ip_x::TlsObservation
+pub ip_x::TlsObservation::alpn: core::option::Option<alloc::string::String>
+pub ip_x::TlsObservation::certificate: core::option::Option<ip_x::model::tls::CertificateSummary>
+pub ip_x::TlsObservation::cipher: core::option::Option<alloc::string::String>
+pub ip_x::TlsObservation::destination: core::net::socket_addr::SocketAddr
+pub ip_x::TlsObservation::failure: core::option::Option<ip_x::model::ProbeError>
+pub ip_x::TlsObservation::latency_ms: core::option::Option<u64>
+pub ip_x::TlsObservation::sni: alloc::string::String
+pub ip_x::TlsObservation::success: bool
+pub ip_x::TlsObservation::version: core::option::Option<alloc::string::String>
+pub struct ip_x::TracerouteConfig
+pub ip_x::TracerouteConfig::max_hops: u8
+pub ip_x::TracerouteConfig::probes_per_hop: u8
+pub ip_x::TracerouteConfig::timeout: core::time::Duration
+impl core::default::Default for ip_x::route::TracerouteConfig
+pub fn ip_x::route::TracerouteConfig::default() -> Self
+pub fn ip_x::aggregate_runs(&[alloc::vec::Vec<ip_x::route::RouteHop>]) -> ip_x::route::RouteRepeat
+pub fn ip_x::diagnose(&ip_x::diagnostics::DiagnosticInput<'_>) -> alloc::vec::Vec<ip_x::model::diagnosis::Diagnosis>
+pub fn ip_x::get_local_ip() -> core::result::Result<core::net::ip_addr::IpAddr, ip_x::IpXError>
+pub fn ip_x::list_net_ifs() -> core::result::Result<alloc::vec::Vec<(alloc::string::String, core::net::ip_addr::IpAddr)>, ip_x::IpXError>
+pub fn ip_x::traceroute_repeat(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<ip_x::route::RouteRepeat, alloc::string::String>

@@ -32,7 +32,7 @@ pub mod tls;
 
 pub use diagnostics::{DiagnosticInput, diagnose};
 pub use error::DiagError;
-pub use local_ip::{IpToolsError, get_local_ip, list_net_ifs};
+pub use local_ip::{IpXError, get_local_ip, list_net_ifs};
 pub use model::{
     CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType,
     DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, IpVersion, LatencyStats, LatencySummary,

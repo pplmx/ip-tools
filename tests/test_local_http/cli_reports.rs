@@ -10,8 +10,8 @@ fn tcp_cli_multiple_targets_produce_per_target_array() {
     let addr1 = fixture.tcp_addr().to_string();
     let addr2 = "127.0.0.2:443".to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["tcp", &addr1, &addr2, "--timeout", "1000"])
         .output()
         .expect("run tcp with two targets");
@@ -26,8 +26,8 @@ fn tcp_cli_multiple_targets_produce_per_target_array() {
         "each target block must be labeled: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["tcp", &addr1, &addr2, "--json", "--timeout", "1000"])
         .output()
         .expect("run multi-target tcp --json");
@@ -63,8 +63,8 @@ fn diagnose_cli_includes_doh_resolver_evidence() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             "host.example",
@@ -98,8 +98,8 @@ fn diagnose_cli_tls_version_forces_protocol() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,
@@ -134,8 +134,8 @@ fn diagnose_cli_includes_dot_resolver_evidence() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = fixture.dot_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             "host.example",
@@ -169,8 +169,8 @@ fn probe_cli_http2_repeats_fixture_via_protocol_flag() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -206,8 +206,8 @@ fn probe_cli_http3_repeats_fixture_via_protocol_flag() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.udp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -243,8 +243,8 @@ fn probe_http_repeat_surfaces_status_distribution() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -287,8 +287,8 @@ fn probe_cli_csv_export_renders_rows() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["probe", &addr, "--count", "3", "--csv", "--timeout", "2000"])
         .output()
         .expect("run probe --csv");
@@ -302,7 +302,7 @@ fn probe_cli_csv_export_renders_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses"
+            "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses,error"
         ),
         "CSV header: {stdout}"
     );
@@ -313,11 +313,12 @@ fn probe_cli_csv_export_renders_rows() {
     assert!(
         stdout.lines().any(|l| {
             let cols: Vec<&str> = l.split(',').collect();
-            cols.len() == 23
+            cols.len() == 24
                 && cols.get(12..20).is_some_and(|c| c.iter().all(|v| v.is_empty()))
                 && cols.get(20) == Some(&"0")
                 && cols.get(21) == Some(&"")
                 && cols.get(22) == Some(&"")
+                && cols.get(23) == Some(&"")
         }),
         "transport repeat row should leave the ttfb cells empty: {stdout}"
     );
@@ -332,8 +333,8 @@ fn probe_http_csv_export_includes_statuses() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -365,8 +366,9 @@ fn probe_http_csv_export_includes_statuses() {
     assert!(
         stdout.lines().any(|l| {
             let cols: Vec<&str> = l.split(',').collect();
-            cols.len() == 23
-                && cols.last() == Some(&"200x3")
+            cols.len() == 24
+                && cols.get(22) == Some(&"200x3")
+                && cols.get(23) == Some(&"")
                 && cols.get(20) == Some(&"0")
                 && cols.get(21) == Some(&"")
                 && cols.get(14).is_some_and(|c| !c.is_empty())
@@ -386,8 +388,8 @@ fn probe_cli_plain_repeats_cleartext_http() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.plain_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -416,8 +418,8 @@ fn probe_cli_plain_repeats_cleartext_http() {
         "the plaintext HTTP status distribution (200x3) must appear: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &addr,
@@ -475,8 +477,8 @@ fn diagnose_cli_plain_does_not_attempt_tls_http2_probes() {
         }
     });
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr.to_string(),
@@ -511,8 +513,8 @@ fn diagnose_cli_plain_probes_cleartext_http_end_to_end() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.plain_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["diagnose", &addr, "--plain", "--count", "2", "--timeout", "2000"])
         .output()
         .expect("run diagnose --plain");
@@ -527,12 +529,12 @@ fn diagnose_cli_plain_probes_cleartext_http_end_to_end() {
         "diagnose --plain should see the cleartext 200: {stdout}"
     );
     assert!(
-        stdout.contains("server: ip-tools-plain") || stdout.contains("body content"),
+        stdout.contains("server: ip-x-plain") || stdout.contains("body content"),
         "the cleartext response (headers/body) must surface: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["diagnose", &addr, "--insecure", "--timeout", "2000"])
         .output()
         .expect("run diagnose without --plain");
@@ -553,8 +555,8 @@ fn diagnose_cli_ipv4_and_ipv6_scope_the_pipeline_to_one_family() {
     let addr = fixture.plain_addr().to_string();
 
     let run = |extra: &[&str]| {
-        Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args(["diagnose", &addr, "--plain", "--timeout", "2000"])
             .args(extra)
             .output()
@@ -592,8 +594,8 @@ fn diagnose_cli_ipv4_and_ipv6_scope_the_pipeline_to_one_family() {
         "--ipv6 on a resolving target must not claim resolution failed: {stderr}"
     );
 
-    let failed = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let failed = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["diagnose", &addr, "--ipv4", "--ipv6"])
         .assert()
         .failure();
@@ -614,8 +616,8 @@ fn probe_json_status_counts_are_deterministic_on_tied_distributions() {
     let addr = fixture.tcp_addr().to_string();
 
     let run = |()| {
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([
                 "probe",
                 &addr,
@@ -656,8 +658,8 @@ fn probe_json_status_counts_are_deterministic_on_tied_distributions() {
 #[test]
 fn diagnose_json_probe_order_is_deterministic_across_runs() {
     let run = || {
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args(["diagnose", "localhost", "--json", "--count", "3", "--timeout", "2000"])
             .output()
             .expect("run diagnose --json against localhost");

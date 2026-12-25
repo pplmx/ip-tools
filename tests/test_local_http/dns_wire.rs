@@ -9,8 +9,8 @@ fn dns_cli_queries_doh_fixture_endpoint() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -49,8 +49,8 @@ fn dns_cli_doh_accepts_non_200_2xx_and_rejects_mismatched_id() {
     let fixture = rt.block_on(FixtureServer::start());
 
     let created = format!("https://{}/dns-created", fixture.tcp_addr());
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -73,8 +73,8 @@ fn dns_cli_doh_accepts_non_200_2xx_and_rejects_mismatched_id() {
     assert!(stdout.contains("192.0.2.77"), "DoH 203 record missing: {stdout}");
 
     let wrong_id = format!("https://{}/dns-wrong-id", fixture.tcp_addr());
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -106,8 +106,8 @@ fn dns_cli_csv_carries_record_ttl() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -154,8 +154,8 @@ fn dns_cli_ptr_reverse_lookup_uses_auto_built_reverse_zone() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-ptr-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "192.0.2.77",
@@ -198,8 +198,8 @@ fn dns_cli_ptr_repeat_honors_count() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-ptr-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "192.0.2.77",
@@ -242,12 +242,12 @@ fn dns_cli_ptr_repeat_honors_count() {
 #[test]
 fn dns_cli_reads_targets_from_file_and_stdin() {
     use std::io::Write;
-    let path = std::env::temp_dir().join(format!("ip-tools-targets-{}.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("ip-x-targets-{}.txt", std::process::id()));
     let mut f = std::fs::File::create(&path).expect("create target file");
     writeln!(f, "# fleet sweep\n1.1.1.1\n\n8.8.8.8\n").expect("write target file");
 
-    let from_file = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let from_file = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", &format!("@{}", path.display())])
         .output()
         .expect("run dns @file");
@@ -263,8 +263,8 @@ fn dns_cli_reads_targets_from_file_and_stdin() {
         "both file targets must resolve (comments/blanks skipped): {file_out}"
     );
 
-    let from_stdin = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let from_stdin = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "-"])
         .write_stdin("1.1.1.1\n8.8.8.8\n")
         .output()
@@ -290,8 +290,8 @@ fn diagnose_reverse_surfaces_ptr_evidence() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-ptr-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             "192.0.2.77",
@@ -331,8 +331,8 @@ fn diagnose_reverse_applies_to_hostname_targets() {
     let forward = format!("https://{addr}/dns-query");
     let rev = format!("https://{addr}/dns-ptr-query");
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             "host.example",
@@ -373,13 +373,13 @@ fn output_body_respects_raised_max_body_bytes() {
     let addr = fixture.tcp_addr().to_string();
 
     let dir = std::env::temp_dir();
-    let p_default = dir.join(format!("ip-tools-max-default-{}.bin", std::process::id()));
-    let p_raised = dir.join(format!("ip-tools-max-raised-{}.bin", std::process::id()));
+    let p_default = dir.join(format!("ip-x-max-default-{}.bin", std::process::id()));
+    let p_raised = dir.join(format!("ip-x-max-raised-{}.bin", std::process::id()));
     let _ = std::fs::remove_file(&p_default);
     let _ = std::fs::remove_file(&p_raised);
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &addr,
@@ -408,8 +408,8 @@ fn output_body_respects_raised_max_body_bytes() {
         "default cap should write ~1 MiB (truncated), got {def_len}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &addr,
@@ -467,8 +467,8 @@ fn diagnose_max_body_bytes_bounds_http_phase() {
             args.push("--max-body-bytes".to_string());
             args.push(m.to_string());
         }
-        Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args(&args)
             .output()
             .unwrap_or_else(|e| panic!("run diagnose big.invalid: {e}"))
@@ -513,9 +513,9 @@ fn diagnose_max_body_bytes_bounds_http_phase() {
 async fn doh_oversized_response_reports_a_body_cap_error() {
     let fixture = FixtureServer::start().await;
     let endpoint = format!("https://localhost:{}/dns-oversized", fixture.tcp_addr().port());
-    let obs = ip_tools::dns::doh_query(&endpoint, "host.example", ip_tools::DnsRecordType::A, timeout(), true).await;
+    let obs = ip_x::dns::doh_query(&endpoint, "host.example", ip_x::DnsRecordType::A, timeout(), true).await;
     let failure = obs.error.expect("oversized DoH body must fail");
-    assert_eq!(failure.kind, ip_tools::FailureKind::Dns);
+    assert_eq!(failure.kind, ip_x::FailureKind::Dns);
     assert!(
         failure.message.contains("wire-response cap"),
         "expected the explicit body-cap message, got: {}",

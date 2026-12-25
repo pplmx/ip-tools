@@ -103,13 +103,30 @@ pub async fn http_repeat_with_version(
     insecure: bool,
     protocol: crate::tls::TlsProtocol,
 ) -> ProbeResult {
-    repeat_impl(destination, attempts, || async {
-        let obs = if insecure {
-            crate::http::probe_insecure_with_version(destination, host, method, path, headers, body, timeout, protocol)
-                .await
-        } else {
-            crate::http::probe_with_version(destination, host, method, path, headers, body, timeout, protocol).await
-        };
+    let trust = if insecure {
+        crate::http::HttpTrust::Insecure
+    } else {
+        crate::http::HttpTrust::SystemRoots
+    };
+    let options = crate::http::HttpProbeOptions::new(host, method, path, timeout)
+        .headers(headers)
+        .body(body)
+        .protocol(protocol)
+        .trust(trust);
+    http_repeat_with_options(destination, options, attempts).await
+}
+
+/// Repeatedly probe HTTP/1.1 using shared [`crate::http::HttpProbeOptions`].
+///
+/// Each attempt runs [`crate::http::probe_with_options`] with `options`, so
+/// `max_body_bytes`, trust policy and capture path apply to every attempt.
+pub async fn http_repeat_with_options(
+    destination: SocketAddr,
+    options: crate::http::HttpProbeOptions<'_>,
+    attempts: usize,
+) -> ProbeResult {
+    repeat_impl(destination, attempts, || async move {
+        let obs = crate::http::probe_with_options(destination, options).await;
         http_outcome(obs)
     })
     .await
@@ -127,11 +144,11 @@ pub async fn http_repeat_plain(
     attempts: usize,
     timeout: Duration,
 ) -> ProbeResult {
-    repeat_impl(destination, attempts, || async {
-        let obs = crate::http::probe_plain(destination, host, method, path, headers, body, timeout).await;
-        http_outcome(obs)
-    })
-    .await
+    let options = crate::http::HttpProbeOptions::new(host, method, path, timeout)
+        .headers(headers)
+        .body(body)
+        .plain(true);
+    http_repeat_with_options(destination, options, attempts).await
 }
 
 #[allow(clippy::too_many_arguments)] // see `http_repeat`

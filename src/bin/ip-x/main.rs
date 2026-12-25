@@ -1,4 +1,4 @@
-//! ip-tools CLI entry point.
+//! ip-x CLI entry point.
 
 mod cli;
 

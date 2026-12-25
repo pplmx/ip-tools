@@ -25,7 +25,7 @@ fn tcp_cli_csv_export_renders_rows() {
     let mut lines = out.lines();
     assert_eq!(
         lines.next(),
-        Some("host,destination,success,latency_ms,failure_kind,failure_message")
+        Some("host,destination,success,latency_ms,failure_kind,failure_message,error")
     );
     assert!(
         lines.any(|l| l.starts_with(&format!("127.0.0.1,{addr},1,"))),
@@ -70,6 +70,40 @@ fn probe_flow_family_scope_empty_pool_fails_cleanly() {
         out.contains("192.0.2.77"),
         "unscoped run must still show the resolved address: {out}"
     );
+}
+
+#[test]
+fn probe_flow_unresolved_csv_emits_an_error_row() {
+    let server = local_dns_server(&["192.0.2.77"], &[]);
+    let assert = cmd()
+        .args([
+            "tcp",
+            "host.example",
+            "--server",
+            &server.to_string(),
+            "--ipv6",
+            "--csv",
+            "--timeout",
+            "1200",
+        ])
+        .assert()
+        .failure();
+    let out = stdout(&assert);
+    let mut lines = out.lines();
+    assert_eq!(
+        lines.next(),
+        Some("host,destination,success,latency_ms,failure_kind,failure_message,error")
+    );
+    let row = lines.next().expect("unresolved CSV row");
+    assert!(
+        row.starts_with("host.example,,,,,,"),
+        "unresolved row must keep host first and observation columns empty: {row}"
+    );
+    assert!(
+        row.contains("scope leaves no IPv6"),
+        "the error column must carry the resolution/scope failure: {row}"
+    );
+    assert!(lines.next().is_none(), "only one unresolved row expected: {out}");
 }
 
 #[test]
@@ -359,7 +393,7 @@ fn probe_cli_rejects_zero_timeout() {
 
 #[test]
 fn http_cli_output_body_does_not_truncate_an_artifact_on_a_doomed_run() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-doomed-output-{}.html", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-doomed-output-{}.html", std::process::id()));
     std::fs::write(&tmp, "PREVIOUS CAPTURE").expect("write prior artifact");
     cmd()
         .args([
@@ -385,7 +419,7 @@ fn http_cli_output_body_does_not_truncate_an_artifact_on_a_doomed_run() {
 
 #[test]
 fn http_cli_output_body_preserves_existing_capture_when_probe_fails() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-failed-output-{}.html", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-failed-output-{}.html", std::process::id()));
     std::fs::write(&tmp, "PREVIOUS CAPTURE").expect("write prior artifact");
     cmd()
         .args([
@@ -409,7 +443,7 @@ fn http_cli_output_body_preserves_existing_capture_when_probe_fails() {
 
 #[test]
 fn http_cli_output_body_creates_no_empty_artifact_when_probe_fails() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-new-failed-output-{}.html", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-new-failed-output-{}.html", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     cmd()
         .args([
@@ -479,7 +513,7 @@ fn probe_cli_surfaces_a_failed_configured_resolver_when_another_answers() {
 
 #[test]
 fn http_cli_rejects_output_body_across_a_multi_target_sweep() {
-    let tmp = std::env::temp_dir().join(format!("ip-tools-multi-output-{}.html", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-multi-output-{}.html", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     cmd()
         .args([
@@ -500,7 +534,7 @@ fn http_cli_rejects_output_body_across_a_multi_target_sweep() {
 #[test]
 fn http_cli_rejects_output_body_for_a_single_dual_address_target() {
     let dns = local_dns_server(&["127.0.0.1"], &["::1"]);
-    let tmp = std::env::temp_dir().join(format!("ip-tools-race-{}.bin", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("ip-x-race-{}.bin", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     cmd()
         .args([
@@ -523,7 +557,7 @@ fn http_cli_rejects_output_body_for_a_single_dual_address_target() {
 fn http_cli_rejects_unwritable_output_body_before_probing() {
     let addr = local_tcp_listener();
     let bad = std::env::temp_dir()
-        .join(format!("ip-tools-nowhere-{}.bin", std::process::id()))
+        .join(format!("ip-x-nowhere-{}.bin", std::process::id()))
         .join("body.bin");
     cmd()
         .args([

@@ -29,7 +29,7 @@ async fn plain_probe_gets_200_from_cleartext_fixture() {
     assert!(
         obs.headers
             .iter()
-            .any(|(n, v)| n.eq_ignore_ascii_case("server") && v == "ip-tools-plain"),
+            .any(|(n, v)| n.eq_ignore_ascii_case("server") && v == "ip-x-plain"),
         "expected the cleartext server header: {obs:?}"
     );
 }
@@ -211,7 +211,7 @@ async fn default_verification_rejects_self_signed_but_insecure_accepts() {
         rejected
             .failure
             .as_ref()
-            .is_some_and(|e| matches!(e.kind, ip_tools::FailureKind::Certificate)),
+            .is_some_and(|e| matches!(e.kind, ip_x::FailureKind::Certificate)),
         "expected a certificate failure: {rejected:?}"
     );
     let rejected_cert = rejected
@@ -235,7 +235,7 @@ async fn validating_mode_captures_certificate_for_wrong_hostname() {
     assert!(!obs.success, "name mismatch must fail validation: {obs:?}");
     assert_eq!(
         obs.failure.as_ref().map(|e| e.kind),
-        Some(ip_tools::FailureKind::Certificate)
+        Some(ip_x::FailureKind::Certificate)
     );
     let cert = obs
         .certificate
@@ -254,7 +254,7 @@ async fn validating_mode_captures_certificate_for_wrong_hostname() {
     let out = diagnose(&input);
     assert!(
         out.iter()
-            .any(|d| d.category == ip_tools::DiagnosticCategory::Certificate && d.summary.contains("does not cover")),
+            .any(|d| d.category == ip_x::DiagnosticCategory::Certificate && d.summary.contains("does not cover")),
         "certificate coverage rule must see the captured cert: {out:?}"
     );
 }
@@ -266,7 +266,7 @@ async fn http3_default_verification_reports_certificate_failure() {
     let failure = obs.failure.as_ref().expect("self-signed cert must be rejected");
     assert_eq!(
         failure.kind,
-        ip_tools::FailureKind::Certificate,
+        ip_x::FailureKind::Certificate,
         "HTTP/3 certificate rejection must be classified as Certificate: {failure:?}"
     );
     assert_eq!(obs.protocol.as_deref(), Some("HTTP/3"));
@@ -299,7 +299,7 @@ async fn http3_invalid_server_name_is_protocol_error_before_network() {
     let fixture = FixtureServer::start().await;
     let obs = http3::probe_insecure(fixture.udp_addr(), "not a host name", "GET", "/", &[], None, timeout()).await;
     let failure = obs.failure.as_ref().expect("invalid server name must fail");
-    assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{failure:?}");
+    assert_eq!(failure.kind, ip_x::FailureKind::Protocol, "{failure:?}");
     assert!(failure.message.contains("server name"), "{failure:?}");
 }
 
@@ -604,8 +604,8 @@ fn probe_repeat_counts_a_stalled_body_as_a_failure() {
     let fixture = rt.block_on(FixtureServer::start());
     let tls = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &tls,

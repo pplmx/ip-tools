@@ -1,6 +1,6 @@
 use crate::http::shared::{
-    BodyCollector, MAX_BODY_BYTES, build_tls_observation, collect_response_headers, http_error, response_has_no_body,
-    validate_probe_inputs, validate_request_authority, write_body_file_async,
+    BodyCollector, MAX_BODY_BYTES, build_failed_tls_observation, build_tls_observation, collect_response_headers,
+    http_error, response_has_no_body, validate_probe_inputs, validate_request_authority, write_body_file_async,
 };
 use crate::http::{HttpProbeOptions, HttpTrust};
 use crate::model::http::HttpObservation;
@@ -287,7 +287,18 @@ async fn probe_impl(
     let conn =
         match crate::tls::connect_to(destination, host, crate::tls::ALPN_H2, connect_budget, mode, protocol).await {
             Ok(c) => c,
-            Err(err) => return base.with_failure(err.failure),
+            Err(err) => {
+                let crate::tls::TlsConnectError { failure, certificate } = err;
+                let tls_failure = failure.clone();
+                let mut obs = base.with_failure(failure);
+                obs.tls = Some(build_failed_tls_observation(
+                    destination,
+                    host,
+                    tls_failure,
+                    certificate.map(|cert| *cert),
+                ));
+                return obs;
+            }
         };
     let tls_obs = build_tls_observation(&conn, destination, host);
     base.tls = Some(tls_obs);
@@ -319,7 +330,7 @@ async fn probe_impl(
     let has_custom = |name: &str| headers.iter().any(|(header, _)| header.eq_ignore_ascii_case(name));
     let mut builder = hyper::Request::builder().method(method).uri(uri);
     if !has_custom("user-agent") {
-        builder = builder.header("user-agent", "ip-tools");
+        builder = builder.header("user-agent", "ip-x");
     }
     if !has_custom("accept") {
         builder = builder.header("accept", "*/*");
@@ -427,7 +438,7 @@ async fn probe_impl(
     let ended = collector.ended();
     let body_bytes = ended.then_some(collector.bytes_read());
     let body_snippet = collector.snippet_string();
-    let body_capped = collector.body_capped();
+    let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     if ended
         && !header_only

@@ -1,8 +1,8 @@
 use crate::common::*;
 
 fn run_http_probe(fixture: &FixtureServer, sub: &str, extra: &[&str]) -> (bool, String, String) {
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([sub, &fixture.tcp_addr().to_string(), "--insecure", "--timeout", "1500"])
         .args(extra)
         .output()
@@ -147,8 +147,8 @@ fn http2_and_http3_cli_expect_status_gate_exit_code() {
         ("http2", fixture.tcp_addr().to_string()),
         ("http3", fixture.udp_addr().to_string()),
     ] {
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([sub, &addr, "--insecure", "--timeout", "1500", "--expect-status", "200"])
             .output()
             .expect("run http-family probe with expectation");
@@ -158,8 +158,8 @@ fn http2_and_http3_cli_expect_status_gate_exit_code() {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([sub, &addr, "--insecure", "--timeout", "1500", "--expect-status", "403"])
             .output()
             .expect("run http-family probe with expectation");
@@ -173,8 +173,8 @@ fn http2_and_http3_cli_expect_status_gate_exit_code() {
 }
 
 fn run_probe_expect(fixture: &FixtureServer, extra: &[&str]) -> (bool, String, String) {
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             &fixture.tcp_addr().to_string(),
@@ -341,14 +341,14 @@ async fn library_rejects_non_origin_path_and_bad_authority_before_network() {
     ] {
         assert_eq!(
             obs.failure.as_ref().map(|e| e.kind),
-            Some(ip_tools::FailureKind::Protocol),
+            Some(ip_x::FailureKind::Protocol),
             "non-origin path/bad authority must fail as Protocol: {obs:?}"
         );
     }
     let h3 = http3::probe_insecure(addr, "localhost", "GET", "healthz", &[], None, timeout()).await;
     assert_eq!(
         h3.failure.as_ref().map(|e| e.kind),
-        Some(ip_tools::FailureKind::Protocol),
+        Some(ip_x::FailureKind::Protocol),
         "h3 must reject a non-origin path before QUIC setup: {h3:?}"
     );
     assert!(
@@ -373,7 +373,7 @@ async fn http3_lowercase_head_is_not_treated_as_head() {
 #[tokio::test(flavor = "multi_thread")]
 async fn zero_body_cap_skips_body_and_preserves_output_capture() {
     let fixture = FixtureServer::start().await;
-    let dir = std::env::temp_dir().join(format!("ip-tools-zero-cap-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ip-x-zero-cap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let out_path = dir.join("capture.bin");
     std::fs::write(&out_path, b"PREVIOUS CAPTURE").expect("seed capture");
@@ -420,7 +420,14 @@ async fn zero_body_cap_skips_body_and_preserves_output_capture() {
         assert!(obs.failure.is_none(), "zero cap is headers-only success: {obs:?}");
         assert_eq!(obs.status, Some(200), "{obs:?}");
         assert_eq!(obs.body_bytes, Some(0), "{obs:?}");
-        assert!(!obs.body_capped, "headers-only must not claim a capped body: {obs:?}");
+        assert!(
+            obs.body_capped,
+            "headers-only on a body-bearing response is capped at zero: {obs:?}"
+        );
+        assert!(
+            obs.body_snippet.is_none(),
+            "headers-only must not capture a body snippet: {obs:?}"
+        );
     }
     assert_eq!(
         std::fs::read(&out_path).expect("read capture"),
@@ -428,6 +435,41 @@ async fn zero_body_cap_skips_body_and_preserves_output_capture() {
         "a zero body cap must not replace the capture"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probe_cli_expect_status_rejects_incomplete_attempts_even_with_200_headers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+
+    let (ok, stdout, stderr) = run_probe_expect(
+        &fixture,
+        &[
+            "--protocol",
+            "http",
+            "--header",
+            "host: stall.invalid",
+            "--count",
+            "1",
+            "--expect-status",
+            "2xx",
+        ],
+    );
+    assert!(
+        !ok,
+        "incomplete attempts must violate --expect-status even when headers say 200: {stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("expectation violated:") && stderr.contains("1 of 1 attempt(s) failed to complete"),
+        "violation must name the incomplete attempt count: {stderr}"
+    );
+    assert!(
+        stdout.contains("failure:  1"),
+        "aggregate must show the failure: {stdout}"
+    );
 }
 
 #[test]

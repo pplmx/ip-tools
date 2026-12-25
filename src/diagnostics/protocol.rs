@@ -35,7 +35,7 @@ pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>)
         }
     }
     let mut quic_failing: Vec<String> = Vec::new();
-    for h in input.http.iter().filter(|o| o.tls.is_none()) {
+    for h in input.http {
         if h.failure.as_ref().is_some_and(is_tls_handshake_failure) {
             let dest = h.destination.to_string();
             if h.protocol.as_deref() == Some("HTTP/3") {
@@ -420,15 +420,20 @@ pub(super) fn certificate_lifetime_rules(input: &DiagnosticInput, out: &mut Vec<
         };
         if let Some(not_before) = cert.not_before_utc.as_deref()
             && let Some(days) = crate::time::days_until_from_rfc3339(not_before)
-            && days > 0
+            && (days > 0 || (days == 0 && !crate::time::rfc3339_is_in_past(not_before)))
         {
+            let starts = if days == 0 {
+                "starts later today".to_string()
+            } else {
+                format!("starts in {days} day(s)")
+            };
             push(Diagnosis {
                 severity: Severity::Medium,
                 category: DiagnosticCategory::Certificate,
                 rule: "certificate_not_yet_valid",
                 confidence: Confidence::Medium,
                 summary: format!(
-                    "Certificate for {} is not yet valid (starts in {days} day(s), subject {})",
+                    "Certificate for {} is not yet valid ({starts}, subject {})",
                     t.sni, cert.subject
                 ),
                 evidence: vec![Evidence {

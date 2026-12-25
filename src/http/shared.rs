@@ -1,4 +1,4 @@
-use crate::model::{FailureKind, HttpObservation, ProbeError, TlsObservation};
+use crate::model::{CertificateSummary, FailureKind, HttpObservation, ProbeError, TlsObservation};
 use crate::tls;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,12 +86,17 @@ pub fn validate_probe_inputs(
 ) -> Result<(), String> {
     validate_request_target(method, path)?;
     validate_max_body_bytes(max_body_bytes)?;
+    let mut host_headers = 0usize;
     for (name, value) in headers {
         hyper::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| format!("invalid request header name {name:?}: {e}"))?;
         hyper::header::HeaderValue::from_str(value)
             .map_err(|e| format!("invalid request header value for {name:?}: {e}"))?;
         if name.eq_ignore_ascii_case("host") {
+            host_headers += 1;
+            if host_headers > 1 {
+                return Err("multiple 'host' headers are not allowed (a request has one Host authority)".to_string());
+            }
             validate_request_authority(value, 0)
                 .map_err(|reason| format!("invalid request header host {value:?}: {reason}"))?;
         }
@@ -262,6 +267,25 @@ pub fn build_tls_observation(conn: &tls::TlsConnection, destination: SocketAddr,
         certificate: conn.certificate.clone(),
         latency_ms: Some(conn.latency_ms),
         failure: None,
+    }
+}
+
+pub fn build_failed_tls_observation(
+    destination: SocketAddr,
+    host: &str,
+    failure: ProbeError,
+    certificate: Option<CertificateSummary>,
+) -> TlsObservation {
+    TlsObservation {
+        destination,
+        sni: wire_host(host).to_string(),
+        success: false,
+        version: None,
+        cipher: None,
+        alpn: None,
+        certificate,
+        latency_ms: None,
+        failure: Some(failure),
     }
 }
 

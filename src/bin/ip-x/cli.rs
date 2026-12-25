@@ -17,11 +17,11 @@ use args::{
     parse_status_spec, parse_tls_protocol,
 };
 use clap::ArgMatches;
-use ip_tools::dns::DnsClient;
-use ip_tools::model::DnsRecordType;
-use ip_tools::style::Style;
-use ip_tools::target::{Target, strip_host_brackets};
-use ip_tools::text::escape_control_chars;
+use ip_x::dns::DnsClient;
+use ip_x::model::DnsRecordType;
+use ip_x::style::Style;
+use ip_x::target::{Target, strip_host_brackets};
+use ip_x::text::escape_control_chars;
 use local::{handle_get, handle_list};
 use output::{JsonEnvelope, JsonTarget, print_json, print_stdout};
 use parallel::{note_concurrency_cap, parallel_map_with_limit, shared_semaphore};
@@ -36,9 +36,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
-const SNIPPET_BODY_BYTES: u64 = ip_tools::http::BODY_SNIPPET_BYTES as u64;
-pub const DEFAULT_PORT: u16 = ip_tools::http::HTTPS_DEFAULT_PORT;
-pub const DEFAULT_PLAIN_HTTP_PORT: u16 = ip_tools::http::HTTP_DEFAULT_PORT;
+const SNIPPET_BODY_BYTES: u64 = ip_x::http::BODY_SNIPPET_BYTES as u64;
+pub const DEFAULT_PORT: u16 = ip_x::http::HTTPS_DEFAULT_PORT;
+pub const DEFAULT_PLAIN_HTTP_PORT: u16 = ip_x::http::HTTP_DEFAULT_PORT;
 
 pub fn usage_error(message: impl std::fmt::Display) -> ExitCode {
     eprintln!("Error: {message}");
@@ -102,7 +102,7 @@ where
     handler(&rt)
 }
 
-type CsvRenderer<O> = fn(&[(String, Vec<O>)]) -> String;
+type CsvRenderer<O> = fn(&[(String, Vec<O>)], &[(String, String)]) -> String;
 
 pub struct ProbeFlowConfig<O, P> {
     pub style: Style,
@@ -121,8 +121,13 @@ where
     Fut: Future<Output = O> + Send + 'static,
     P: Fn(String, SocketAddr, Duration) -> Fut + Send + Sync + Clone + 'static,
 {
-    type IndexedTarget<O> = (usize, Option<(String, Vec<O>)>);
-    type ResolvedTarget = (usize, Option<(String, Vec<SocketAddr>)>, Vec<String>);
+    type ResolvedTarget = (
+        usize,
+        String,
+        Option<(String, Vec<SocketAddr>)>,
+        Option<String>,
+        Vec<String>,
+    );
 
     let ProbeFlowConfig {
         style,
@@ -226,7 +231,7 @@ where
                     timeout,
                 )
                 .await;
-                let (output, warnings) = match result {
+                let (output, error, warnings) = match result {
                     Ok(resolution) => {
                         let warnings = resolution.warnings;
                         let destinations: Vec<SocketAddr> = resolution
@@ -241,38 +246,43 @@ where
                             .collect();
                         if destinations.is_empty() && (ipv4_only || ipv6_only) {
                             let fam = if ipv4_only { "IPv4" } else { "IPv6" };
-                            eprintln!(
-                                "Error: target {} resolves, but the --ipv4/--ipv6 scope leaves no {fam} addresses to probe",
-                                target.host
-                            );
-                            (None, warnings)
+                            (
+                                None,
+                                Some(format!(
+                                    "target {} resolves, but the --ipv4/--ipv6 scope leaves no {fam} addresses to probe",
+                                    target.host
+                                )),
+                                warnings,
+                            )
                         } else {
-                            (Some((target.host.clone(), destinations)), warnings)
+                            (Some((target.host.clone(), destinations)), None, warnings)
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        (None, Vec::new())
-                    }
+                    Err(err) => (None, Some(err), Vec::new()),
                 };
                 progress.step(&target.host);
-                (idx, output, warnings)
+                (idx, target.host, output, error, warnings)
             }
         })
         .await;
-    resolved.sort_by_key(|(idx, _, _)| *idx);
+    resolved.sort_by_key(|(idx, _, _, _, _)| *idx);
     let resolver_warnings: Vec<String> = resolved
         .iter()
-        .flat_map(|(_, _, warnings)| warnings.iter().cloned())
+        .flat_map(|(_, _, _, _, warnings)| warnings.iter().cloned())
         .collect();
     for warning in &resolver_warnings {
         eprintln!("Warning: {warning}");
+    }
+    for (_, _, _, error, _) in &resolved {
+        if let Some(error) = error {
+            eprintln!("Error: {error}");
+        }
     }
     let resolver_failure_count = resolver_warnings.len();
     if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten() {
         let dest_count: usize = resolved
             .iter()
-            .filter_map(|(_, r, _)| r.as_ref().map(|(_, dests)| dests.len()))
+            .filter_map(|(_, _, r, _, _)| r.as_ref().map(|(_, dests)| dests.len()))
             .sum();
         if dest_count > 1 {
             return usage_error(format!(
@@ -289,7 +299,7 @@ where
     progress.finish();
     let probe_items: Vec<(usize, String, SocketAddr)> = resolved
         .iter()
-        .flat_map(|(idx, output, _)| {
+        .flat_map(|(idx, _, output, _, _)| {
             output
                 .as_ref()
                 .map(|(host, dests)| dests.iter().map(move |d| (*idx, host.clone(), *d)))
@@ -315,42 +325,70 @@ where
         })
         .await;
     probe_progress.finish();
-    let mut per_target: Vec<Option<Vec<O>>> = (0..target_count).map(|_| None).collect();
+    let mut results_per_target: Vec<Option<Vec<O>>> = (0..target_count).map(|_| None).collect();
     for (idx, _host, _dest, result) in probed {
-        per_target[idx].get_or_insert_with(Vec::new).push(result);
+        results_per_target[idx].get_or_insert_with(Vec::new).push(result);
     }
-    let mut indexed: Vec<IndexedTarget<O>> = Vec::with_capacity(probe_tasks);
-    for (idx, output, _) in resolved {
+    let mut per_target: Vec<(String, Vec<O>)> = Vec::with_capacity(probe_tasks);
+    let mut resolved_indices: Vec<usize> = Vec::with_capacity(probe_tasks);
+    let mut unresolved_targets: Vec<(usize, String, String)> = Vec::new();
+    for (idx, target_host, output, error, _) in resolved {
         match output {
-            Some((target_host, _)) => {
-                let mut results = per_target[idx].take().unwrap_or_default();
+            Some((resolved_host, _)) => {
+                let mut results = results_per_target[idx].take().unwrap_or_default();
                 results.sort_by_key(sort_key);
-                indexed.push((idx, Some((target_host, results))));
+                per_target.push((resolved_host, results));
+                resolved_indices.push(idx);
             }
-            None => indexed.push((idx, None)),
+            None => unresolved_targets.push((
+                idx,
+                target_host,
+                error.unwrap_or_else(|| "target produced no address to probe".to_string()),
+            )),
         }
     }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    let mut per_target: Vec<(String, Vec<O>)> = Vec::with_capacity(indexed.len());
-    let mut unresolved = 0usize;
-    for (_, result) in indexed {
-        match result {
-            Some(rt) => per_target.push(rt),
-            None => unresolved += 1,
-        }
-    }
+    // `per_target` and `resolved_indices` are built in input order; merge the
+    // unresolved targets back in for JSON so every requested target is visible.
+    let unresolved = unresolved_targets.len();
 
     let out_ok = if csv {
         if let Some(renderer) = csv_render {
-            print_stdout(&renderer(&per_target))
+            let unresolved_errors: Vec<(String, String)> = unresolved_targets
+                .iter()
+                .map(|(_, host, error)| (host.clone(), error.clone()))
+                .collect();
+            print_stdout(&renderer(&per_target, &unresolved_errors))
         } else {
             return usage_error("--csv is not supported for this subcommand");
         }
     } else if json {
-        let targets: Vec<JsonTarget<'_, O>> = per_target
-            .iter()
-            .map(|(host, results)| JsonTarget { target: host, results })
-            .collect();
+        let mut targets: Vec<JsonTarget<'_, O>> = Vec::with_capacity(per_target.len() + unresolved_targets.len());
+        let (mut ri, mut ui) = (0usize, 0usize);
+        while ri < per_target.len() || ui < unresolved_targets.len() {
+            let take_resolved = match (resolved_indices.get(ri), unresolved_targets.get(ui)) {
+                (Some(&resolved_idx), Some((unresolved_idx, _, _))) => resolved_idx < *unresolved_idx,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_resolved {
+                let (host, results) = &per_target[ri];
+                targets.push(JsonTarget {
+                    target: host.as_str(),
+                    results: results.as_slice(),
+                    error: None,
+                });
+                ri += 1;
+            } else {
+                let (_, host, error) = &unresolved_targets[ui];
+                targets.push(JsonTarget {
+                    target: host.as_str(),
+                    results: &[],
+                    error: Some(error.as_str()),
+                });
+                ui += 1;
+            }
+        }
         print_json(&JsonEnvelope::new(&targets))
     } else {
         let mut text = String::new();

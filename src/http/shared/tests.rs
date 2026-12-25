@@ -1,7 +1,7 @@
 use super::{
     BodyCollector, authority_has_explicit_port, collect_response_headers, parse_content_length, push_bounded_body,
-    response_has_no_body, uri_authority, uri_authority_at, validate_h2_h3_request_headers, validate_request_authority,
-    validate_request_target, wire_authority, wire_host,
+    response_has_no_body, uri_authority, uri_authority_at, validate_h2_h3_request_headers, validate_probe_inputs,
+    validate_request_authority, validate_request_target, wire_authority, wire_host,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -138,6 +138,23 @@ fn header_cap_is_applied_after_filtering() {
 }
 
 #[test]
+fn validate_probe_inputs_rejects_duplicate_host_headers() {
+    let err = validate_probe_inputs(
+        "GET",
+        "/",
+        &[("Host", "one.example"), ("host", "two.example")],
+        None,
+        1024,
+    )
+    .expect_err("duplicate Host headers must be rejected");
+    assert!(err.contains("multiple 'host' headers"), "{err}");
+    assert!(
+        validate_probe_inputs("GET", "/", &[("host", "one.example")], None, 1024).is_ok(),
+        "a single valid Host header must remain accepted"
+    );
+}
+
+#[test]
 fn h2_h3_request_header_validation_rejects_connection_specific_fields() {
     assert!(validate_h2_h3_request_headers::<&str, &str>(&[]).is_ok());
     assert!(validate_h2_h3_request_headers(&[("x-custom", "1")]).is_ok());
@@ -242,7 +259,7 @@ fn request_target_validation_rejects_authority_rewriting_paths() {
 #[test]
 fn body_write_replaces_atomically_and_cleans_up_on_failure() {
     let dir = std::env::temp_dir().join(format!(
-        "ip-tools-atomic-write-{}-{}",
+        "ip-x-atomic-write-{}-{}",
         std::process::id(),
         TEMP_TEST_ID.fetch_add(1, Ordering::Relaxed)
     ));

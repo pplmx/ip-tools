@@ -1,23 +1,24 @@
 use super::output::{JsonEnvelope, csv_field, print_json, print_stdout};
 use super::parallel::{note_concurrency_cap, parallel_map, parallel_map_with_limit, shared_semaphore};
 use clap::ArgMatches;
-use ip_tools::diagnostics::{DiagnosticInput, diagnose};
-use ip_tools::dns::DnsClient;
-use ip_tools::http as ip_http;
-use ip_tools::http2 as ip_http2;
-use ip_tools::http3 as ip_http3;
-use ip_tools::model::{
+use ip_x::diagnostics::{DiagnosticInput, diagnose};
+use ip_x::dns::DnsClient;
+use ip_x::http as ip_http;
+use ip_x::http::{HttpProbeOptions, HttpTrust};
+use ip_x::http2 as ip_http2;
+use ip_x::http3 as ip_http3;
+use ip_x::model::{
     Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType, HttpObservation, ProbeResult, Severity,
     TcpObservation, TlsObservation,
 };
-use ip_tools::probe as ip_probe;
-use ip_tools::report::{
+use ip_x::probe as ip_probe;
+use ip_x::report::{
     render_diagnoses, render_dns, render_http, render_http_plain, render_probe, render_tcp, render_tls,
 };
-use ip_tools::style::Style;
-use ip_tools::target::{Target, strip_host_brackets};
-use ip_tools::tcp as ip_tcp;
-use ip_tools::tls as ip_tls;
+use ip_x::style::Style;
+use ip_x::target::{Target, strip_host_brackets};
+use ip_x::tcp as ip_tcp;
+use ip_x::tls as ip_tls;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
@@ -97,7 +98,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     });
-    if !plain && let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers) {
+    if !plain && let Err(e) = ip_x::http::validate_h2_h3_request_headers(&headers) {
         return super::usage_error(e);
     }
     let body = Arc::new(match super::parse_body(sub_m) {
@@ -131,7 +132,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let probe_limit = shared_semaphore(concurrency);
     let dns_client = Arc::new(DnsClient::new(&custom_servers, timeout, 1));
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
-    let mut indexed: Vec<(usize, Option<DiagnoseReport>)> =
+    let mut indexed: Vec<(usize, DiagnoseReport)> =
         parallel_map(targets_with_index, concurrency, move |(idx, target)| {
             let presented = sni.clone().unwrap_or_else(|| target.host.clone());
             let reported_target = reported_target(&target, default_port);
@@ -175,11 +176,14 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         .await;
     progress.finish();
     indexed.sort_by_key(|(idx, _)| *idx);
-    let unresolved = indexed.iter().filter(|(_, r)| r.is_none()).count();
+    let unresolved = indexed.iter().filter(|(_, r)| r.error.is_some()).count();
     let mut reports: Vec<DiagnoseReport> = Vec::with_capacity(indexed.len());
     for (_, report) in indexed {
-        if let Some(report) = report {
-            reports.push(report);
+        reports.push(report);
+    }
+    for report in &reports {
+        if let Some(error) = &report.error {
+            eprintln!("Error: {error}");
         }
     }
 
@@ -198,12 +202,14 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let anomalies = if let Some((threshold, _)) = fail_on {
         reports
             .iter()
+            .filter(|r| r.error.is_none())
             .flat_map(|r| &r.diagnoses)
             .filter(|d| d.category != DiagnosticCategory::Healthy && d.severity >= threshold)
             .count()
     } else if strict {
         reports
             .iter()
+            .filter(|r| r.error.is_none())
             .flat_map(|r| &r.diagnoses)
             .filter(|d| d.category != DiagnosticCategory::Healthy)
             .count()
@@ -217,7 +223,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         print_json(&JsonEnvelope::new(&reports))
     } else {
         let mut text = String::new();
-        for report in &reports {
+        for report in reports.iter().filter(|r| r.error.is_none()) {
             text.push_str(&report.render_human(style, plain));
         }
         print_stdout(&text)
@@ -265,7 +271,7 @@ struct DiagnoseRequest<'a> {
     probe_limit: std::sync::Arc<tokio::sync::Semaphore>,
     insecure: bool,
     plain: bool,
-    tls_protocol: ip_tools::tls::TlsProtocol,
+    tls_protocol: ip_x::tls::TlsProtocol,
     max_body_bytes: u64,
     reverse: bool,
     count: usize,
@@ -273,7 +279,7 @@ struct DiagnoseRequest<'a> {
 }
 
 #[allow(clippy::too_many_lines)] // sequential pipeline steps are clearer inline
-async fn diagnose_one(request: DiagnoseRequest<'_>) -> Option<DiagnoseReport> {
+async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
     let DiagnoseRequest {
         target,
         reported_target,
@@ -323,23 +329,66 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> Option<DiagnoseReport> {
     let resolved_any = !addresses.is_empty();
     addresses.retain(|a| family.keeps(a));
     if addresses.is_empty() {
-        if resolved_any {
+        let error = if resolved_any {
             let fam = match family {
                 FamilyScope::V4 => "IPv4",
                 FamilyScope::V6 => "IPv6",
                 FamilyScope::Both => "",
             };
-            eprintln!(
-                "Error: target {} resolves, but the --ipv4/--ipv6 scope leaves no {fam} addresses to probe",
+            format!(
+                "target {} resolves, but the --ipv4/--ipv6 scope leaves no {fam} addresses to probe",
                 target.host
-            );
+            )
         } else {
-            eprintln!(
-                "Error: hostname {} did not resolve to any address via the system resolver, --server, --doh, or --dot resolvers",
+            let details: Vec<String> = dns_obs
+                .iter()
+                .filter_map(|observation| {
+                    observation.error.as_ref().map(|error| {
+                        format!(
+                            "{} ({}): {}",
+                            observation.resolver.label(),
+                            observation.record_type,
+                            error.message
+                        )
+                    })
+                })
+                .collect();
+            let detail = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join("; "))
+            };
+            format!(
+                "hostname {} did not resolve to any address via the system resolver, --server, --doh, or --dot resolvers{detail}",
                 target.host
-            );
-        }
-        return None;
+            )
+        };
+        let diagnoses: Vec<Diagnosis> = if resolved_any {
+            Vec::new()
+        } else {
+            let input = DiagnosticInput {
+                hostname: &target.host,
+                dns: &dns_obs,
+                tcp: &[],
+                tls: &[],
+                http: &[],
+                probes: &[],
+            };
+            diagnose(&input)
+                .into_iter()
+                .filter(|d| d.category != DiagnosticCategory::Healthy && d.rule != "unknown_no_observations")
+                .collect()
+        };
+        return DiagnoseReport {
+            target: reported_target.to_string(),
+            error: Some(error),
+            diagnoses,
+            dns: dns_obs,
+            tcp: Vec::new(),
+            tls: Vec::new(),
+            http: Vec::new(),
+            probes: Vec::new(),
+        };
     }
     addresses.sort();
 
@@ -434,33 +483,18 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> Option<DiagnoseReport> {
             let request = Arc::clone(&repeat_request);
             async move {
                 let header_refs = request.header_refs();
-                let http = if plain {
-                    ip_probe::http_repeat_plain(
-                        d,
-                        &request.host,
-                        &request.method,
-                        &request.path,
-                        &header_refs,
-                        request.body.as_deref(),
-                        count,
-                        timeout,
-                    )
-                    .await
-                } else {
-                    ip_probe::http_repeat_with_version(
-                        d,
-                        &request.host,
-                        &request.method,
-                        &request.path,
-                        &header_refs,
-                        request.body.as_deref(),
-                        count,
-                        timeout,
-                        insecure,
-                        tls_protocol,
-                    )
-                    .await
-                };
+                let options = HttpProbeOptions::new(&request.host, &request.method, &request.path, timeout)
+                    .headers(&header_refs)
+                    .body(request.body.as_deref())
+                    .plain(plain)
+                    .protocol(tls_protocol)
+                    .trust(if insecure {
+                        HttpTrust::Insecure
+                    } else {
+                        HttpTrust::SystemRoots
+                    })
+                    .max_body_bytes(max_body_bytes);
+                let http = ip_probe::http_repeat_with_options(d, options, count).await;
                 [ip_probe::tcp_repeat(d, count, timeout).await, http]
             }
         })
@@ -480,20 +514,23 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> Option<DiagnoseReport> {
     };
     let diagnoses = diagnose(&input);
 
-    Some(DiagnoseReport {
+    DiagnoseReport {
         target: reported_target.to_string(),
+        error: None,
         diagnoses,
         dns: dns_obs,
         tcp: tcp_obs,
         tls: tls_obs,
         http: http_obs,
         probes: probe_obs,
-    })
+    }
 }
 
 #[derive(Serialize)]
 struct DiagnoseReport {
     target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     diagnoses: Vec<Diagnosis>,
     dns: Vec<DnsObservation>,
     tcp: Vec<TcpObservation>,
@@ -522,8 +559,19 @@ impl DiagnoseReport {
 }
 
 fn render_csv(reports: &[DiagnoseReport]) -> String {
-    let mut out = String::from("host,severity,category,confidence,summary,evidence,possible_causes\n");
+    let mut out = String::from("host,severity,category,confidence,rule,summary,evidence,possible_causes,error\n");
     for report in reports {
+        let error = report.error.as_deref().unwrap_or("");
+        if report.diagnoses.is_empty() && !error.is_empty() {
+            out.push_str(&csv_field(&report.target));
+            out.push(',');
+            for _ in 0..7 {
+                out.push(',');
+            }
+            out.push_str(&csv_field(error));
+            out.push('\n');
+            continue;
+        }
         for d in &report.diagnoses {
             out.push_str(&csv_field(&report.target));
             out.push(',');
@@ -533,11 +581,15 @@ fn render_csv(reports: &[DiagnoseReport]) -> String {
             out.push(',');
             out.push_str(&csv_field(d.confidence.as_str()));
             out.push(',');
+            out.push_str(&csv_field(d.rule));
+            out.push(',');
             out.push_str(&csv_field(&d.summary));
             out.push(',');
             out.push_str(&csv_field(&join_semis(d.evidence.iter().map(|e| e.detail.as_str()))));
             out.push(',');
             out.push_str(&csv_field(&join_semis(d.possible_causes.iter().map(String::as_str))));
+            out.push(',');
+            out.push_str(&csv_field(error));
             out.push('\n');
         }
     }
@@ -588,7 +640,7 @@ struct HttpProbeRequest {
     timeout: Duration,
     insecure: bool,
     plain: bool,
-    tls_protocol: ip_tools::tls::TlsProtocol,
+    tls_protocol: ip_x::tls::TlsProtocol,
     max_body_bytes: u64,
 }
 
@@ -763,7 +815,7 @@ async fn collect_http_probes(request: HttpProbeRequest) -> Vec<HttpObservation> 
 #[cfg(test)]
 mod tests {
     use super::reported_target;
-    use ip_tools::target::Target;
+    use ip_x::target::Target;
 
     #[test]
     fn reported_target_keeps_non_default_port_and_default_spelling() {

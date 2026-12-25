@@ -1,4 +1,4 @@
-# cargo-deny configuration for ip-tools
+# cargo-deny configuration for ip-x
 [graph]
 all-features = true
 

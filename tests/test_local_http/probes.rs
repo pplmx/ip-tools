@@ -24,7 +24,7 @@ async fn tls_probe_handshakes_local_fixture() {
         "expected 127.0.0.1 SAN on fixture cert: {cert:?}"
     );
     assert!(
-        ip_tools::report::render_tls(&ip_tools::style::Style::plain(), std::slice::from_ref(&obs))
+        ip_x::report::render_tls(&ip_x::style::Style::plain(), std::slice::from_ref(&obs))
             .contains("covers localhost: yes"),
         "fixture cert should be reported as covering the presented SNI"
     );
@@ -127,8 +127,8 @@ fn probe_cli_tls_version_forces_protocol() {
     let addr = fixture.tcp_addr().to_string();
 
     for protocol in ["tls", "http", "http2"] {
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([
                 "probe",
                 &addr,
@@ -168,8 +168,8 @@ fn http_cli_tls_version_forces_protocol() {
     let addr = fixture.tcp_addr().to_string();
 
     for cmd in ["http", "http2"] {
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([cmd, &addr, "--insecure", "--tls-version", "1.3", "--timeout", "2000"])
             .output()
             .unwrap_or_else(|e| panic!("run {cmd} --tls-version 1.3: {e}"));
@@ -192,8 +192,8 @@ fn tls_cli_tls_version_forces_protocol() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["tls", &addr, "--insecure", "--tls-version", "1.3", "--timeout", "2000"])
         .output()
         .expect("run tls --tls-version 1.3");

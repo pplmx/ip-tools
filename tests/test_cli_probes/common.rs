@@ -209,7 +209,7 @@ pub fn cname_response(query: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn cmd() -> Command {
-    Command::cargo_bin("ip-tools").expect("ip-tools binary")
+    Command::cargo_bin("ip-x").expect("ip-x binary")
 }
 
 pub fn stdout(assert: &assert_cmd::assert::Assert) -> String {

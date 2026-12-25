@@ -1,6 +1,6 @@
 //! Integration tests for TCP probes using local fixtures (no external network).
 
-use ip_tools::tcp;
+use ip_x::tcp;
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 

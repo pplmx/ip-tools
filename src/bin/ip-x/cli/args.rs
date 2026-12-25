@@ -147,7 +147,7 @@ pub(super) fn build_command() -> Command {
         ))
         .subcommand(
             Command::new("route")
-                .about("trace the network path (hops) to a host (Linux, requires root)")
+                .about("trace the network path (hops) to a host (Linux, requires root; uses the system resolver)")
                 .arg(positional_target("host to trace"))
                 .arg(
                     Arg::new("max-hops")
@@ -221,7 +221,7 @@ pub(super) fn handle_completions(sub_m: &ArgMatches) -> ExitCode {
     };
     let mut cmd = build_command();
     let mut buf = Vec::new();
-    clap_complete::generate(shell, &mut cmd, "ip-tools", &mut buf);
+    clap_complete::generate(shell, &mut cmd, "ip-x", &mut buf);
     if print_stdout(&String::from_utf8_lossy(&buf)) {
         ExitCode::SUCCESS
     } else {
@@ -302,7 +302,7 @@ pub(super) fn count_usize(s: &str) -> Result<usize, String> {
 
 pub(super) fn max_body_bytes_value(s: &str) -> Result<u64, String> {
     let n: u64 = s.parse().map_err(|_| format!("'{s}' is not a valid number"))?;
-    ip_tools::http::validate_max_body_bytes(n)?;
+    ip_x::http::validate_max_body_bytes(n)?;
     Ok(n)
 }
 
@@ -439,17 +439,17 @@ pub(super) fn sni_arg() -> Arg {
 }
 
 pub(super) fn doh_arg_value(s: &str) -> Result<String, String> {
-    ip_tools::dns::validate_doh_endpoint(s)?;
+    ip_x::dns::validate_doh_endpoint(s)?;
     Ok(s.to_string())
 }
 
 pub(super) fn dot_arg_value(s: &str) -> Result<String, String> {
-    ip_tools::dns::validate_dot_endpoint(s)?;
+    ip_x::dns::validate_dot_endpoint(s)?;
     Ok(s.to_string())
 }
 
 pub(super) fn server_arg_value(s: &str) -> Result<String, String> {
-    ip_tools::dns::parse_server_addr(s)?;
+    ip_x::dns::parse_server_addr(s)?;
     Ok(s.to_string())
 }
 
@@ -486,16 +486,16 @@ pub(super) fn tls_version_arg() -> Arg {
         .help("offer only this TLS protocol version (auto = rustls defaults)")
 }
 
-pub fn parse_tls_protocol(sub_m: &ArgMatches) -> ip_tools::tls::TlsProtocol {
+pub fn parse_tls_protocol(sub_m: &ArgMatches) -> ip_x::tls::TlsProtocol {
     match sub_m
         .try_get_one::<String>("tls-version")
         .ok()
         .flatten()
         .map(String::as_str)
     {
-        Some("1.2") => ip_tools::tls::TlsProtocol::Tls12,
-        Some("1.3") => ip_tools::tls::TlsProtocol::Tls13,
-        _ => ip_tools::tls::TlsProtocol::Auto,
+        Some("1.2") => ip_x::tls::TlsProtocol::Tls12,
+        Some("1.3") => ip_x::tls::TlsProtocol::Tls13,
+        _ => ip_x::tls::TlsProtocol::Auto,
     }
 }
 
@@ -648,7 +648,7 @@ pub(super) fn expect_status_repeat_arg() -> Arg {
         .long("expect-status")
         .value_name("SPEC")
         .value_parser(status_spec_arg)
-        .help("assert that every observed HTTP status across the repeated attempts is in this set (e.g. 200) or class (e.g. 2xx); the run exits non-zero when any address violates it (--protocol http/http2/http3)")
+        .help("assert that every repeated attempt completes with an HTTP status in this set (e.g. 200) or class (e.g. 2xx); the run exits non-zero when any attempt fails or returns another status (--protocol http/http2/http3)")
 }
 
 pub(super) fn expect_rate_arg() -> Arg {

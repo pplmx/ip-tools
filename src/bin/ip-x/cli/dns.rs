@@ -2,11 +2,11 @@ use super::output::{JsonEnvelope, csv_field, failure_counts_csv, print_json, pri
 use super::parallel::{note_concurrency_cap, parallel_map};
 use super::parse_custom_servers;
 use clap::ArgMatches;
-use ip_tools::dns::{DnsClient, aggregate_repeat};
-use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, LatencyStats, ResolverKind};
-use ip_tools::report::{render_dns, render_dns_repeat};
-use ip_tools::style::Style;
-use ip_tools::target::{Target, strip_host_brackets};
+use ip_x::dns::{DnsClient, aggregate_repeat};
+use ip_x::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, LatencyStats, ResolverKind};
+use ip_x::report::{render_dns, render_dns_repeat};
+use ip_x::style::Style;
+use ip_x::target::{Target, strip_host_brackets};
 use serde::Serialize;
 use std::net::IpAddr;
 use std::process::ExitCode;
@@ -75,6 +75,20 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     } else {
         vec![DnsRecordType::A, DnsRecordType::Aaaa]
     };
+    for target in &targets {
+        if strip_host_brackets(&target.host).parse::<IpAddr>().is_err() {
+            continue;
+        }
+        if let Some(rt) = record_types
+            .iter()
+            .find(|rt| !matches!(rt, DnsRecordType::A | DnsRecordType::Aaaa | DnsRecordType::Ptr))
+        {
+            return super::usage_error(format!(
+                "--record-type {rt} cannot be used with IP-literal target {} (use a hostname for forward records or PTR for reverse lookup)",
+                target.host
+            ));
+        }
+    }
     let has_custom_resolvers = !custom.is_empty();
     let dns_client = std::sync::Arc::new(DnsClient::new(&custom, timeout, 1));
 
@@ -341,14 +355,14 @@ async fn encrypted_repeat_lookup(
     for endpoint in https_endpoints {
         let mut bucket: Vec<DnsObservation> = Vec::with_capacity(count);
         for _ in 0..count {
-            bucket.push(ip_tools::dns::doh_query(endpoint, host, rt, timeout, insecure).await);
+            bucket.push(ip_x::dns::doh_query(endpoint, host, rt, timeout, insecure).await);
         }
         out.push(aggregate_repeat(&bucket, rt, count));
     }
     for endpoint in tls_endpoints {
         let mut bucket: Vec<DnsObservation> = Vec::with_capacity(count);
         for _ in 0..count {
-            bucket.push(ip_tools::dns::dot_query(endpoint, host, rt, timeout, insecure).await);
+            bucket.push(ip_x::dns::dot_query(endpoint, host, rt, timeout, insecure).await);
         }
         out.push(aggregate_repeat(&bucket, rt, count));
     }
@@ -429,6 +443,7 @@ fn render_dns_csv(outputs: &[DnsTarget]) -> String {
 fn literal_observations(host: &str, literal: IpAddr, record_types: &[DnsRecordType]) -> Vec<DnsObservation> {
     record_types
         .iter()
+        .filter(|rt| matches!(rt, DnsRecordType::A | DnsRecordType::Aaaa))
         .map(|&rt| DnsObservation {
             hostname: host.to_string(),
             resolver: ResolverKind::System,
@@ -468,7 +483,7 @@ pub(super) fn reverse_zone(ip: IpAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ip_tools::report::to_json;
+    use ip_x::report::to_json;
 
     fn rec_from_ip(ip: IpAddr) -> DnsRecord {
         match ip {
@@ -543,8 +558,8 @@ mod tests {
             records: Vec::new(),
             ttl: None,
             latency_ms: (!failed).then_some(1),
-            error: failed.then(|| ip_tools::model::ProbeError {
-                kind: ip_tools::model::FailureKind::Timeout,
+            error: failed.then(|| ip_x::model::ProbeError {
+                kind: ip_x::model::FailureKind::Timeout,
                 message: "timed out".into(),
                 stage: None,
             }),
@@ -608,8 +623,8 @@ mod tests {
             failure_counts: if failures == 0 {
                 Vec::new()
             } else {
-                vec![ip_tools::model::FailureCount {
-                    kind: ip_tools::model::FailureKind::Timeout,
+                vec![ip_x::model::FailureCount {
+                    kind: ip_x::model::FailureKind::Timeout,
                     count: failures,
                 }]
             },

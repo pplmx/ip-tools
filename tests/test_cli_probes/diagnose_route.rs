@@ -21,6 +21,85 @@ fn diagnose_cli_uses_custom_resolver_dns_observations() {
 }
 
 #[test]
+fn diagnose_unresolved_json_keeps_target_error_and_resolver_detail() {
+    let closed = {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind closed udp port");
+        socket.local_addr().expect("closed udp addr")
+    };
+    let assert = cmd()
+        .args([
+            "diagnose",
+            "host.example",
+            "--server",
+            &closed.to_string(),
+            "--timeout",
+            "300",
+            "--json",
+        ])
+        .assert()
+        .failure();
+    let stdout = stdout(&assert);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("diagnose JSON");
+    let reports = parsed["targets"].as_array().expect("targets array");
+    assert_eq!(reports.len(), 1, "unresolved target must remain in JSON: {parsed}");
+    assert_eq!(reports[0]["target"], "host.example");
+    let error = reports[0]["error"].as_str().expect("structured error");
+    assert!(
+        error.contains("did not resolve") && error.contains(&closed.to_string()),
+        "error must preserve resolver detail: {error}"
+    );
+    assert!(
+        reports[0]["diagnoses"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["rule"] == "dns_total_failure")),
+        "unresolved DNS failure must carry its diagnosis: {parsed}"
+    );
+}
+
+#[test]
+fn diagnose_unresolved_csv_includes_rule_and_error_columns() {
+    let out = cmd()
+        .args(["diagnose", "127.0.0.1", "--ipv6", "--csv", "--timeout", "300"])
+        .assert()
+        .failure();
+    let stdout = stdout(&out);
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next(),
+        Some("host,severity,category,confidence,rule,summary,evidence,possible_causes,error"),
+        "diagnose CSV header: {stdout}"
+    );
+    let row = lines.next().expect("unresolved CSV row");
+    assert!(row.starts_with("127.0.0.1,,,,,,,,"), "row: {row:?}");
+    assert!(row.contains("scope leaves no IPv6 addresses"), "row: {row:?}");
+}
+
+#[test]
+fn probe_flow_unresolved_target_is_kept_in_json() {
+    let assert = cmd()
+        .args(["tcp", "127.0.0.1", "--ipv6", "--json", "--timeout", "300"])
+        .assert()
+        .failure();
+    let stdout = stdout(&assert);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("tcp JSON");
+    let targets = parsed["targets"].as_array().expect("targets array");
+    assert_eq!(targets.len(), 1, "unresolved target must remain in JSON: {parsed}");
+    assert_eq!(targets[0]["target"], "127.0.0.1");
+    assert_eq!(targets[0]["results"].as_array().map(Vec::len), Some(0));
+    assert!(
+        targets[0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("scope leaves no IPv6 addresses")),
+        "unresolved target must carry its error: {parsed}"
+    );
+    let err = stderr(&assert);
+    assert!(
+        err.contains("scope leaves no IPv6 addresses") && err.contains("produced no address"),
+        "stderr must keep the detailed and summary errors: {err}"
+    );
+}
+
+#[test]
 fn diagnose_cli_runs_full_pipeline_against_listener() {
     let addr = local_tcp_listener();
     let out = stdout(

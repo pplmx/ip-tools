@@ -9,7 +9,7 @@ use std::net::IpAddr;
 
 /// Error type for the legacy local-IP helpers.
 #[derive(Debug, thiserror::Error)]
-pub enum IpToolsError {
+pub enum IpXError {
     /// Failed to determine the local IP address.
     #[error("failed to get local IP address: {0}")]
     LocalIp(#[from] local_ip_address::Error),
@@ -22,8 +22,8 @@ pub enum IpToolsError {
 ///
 /// # Errors
 ///
-/// Returns an [`IpToolsError`] when no interface provides an IP.
-pub fn get_local_ip() -> Result<IpAddr, IpToolsError> {
+/// Returns an [`IpXError`] when no interface provides an IP.
+pub fn get_local_ip() -> Result<IpAddr, IpXError> {
     Ok(local_ip()?)
 }
 
@@ -31,7 +31,7 @@ pub fn get_local_ip() -> Result<IpAddr, IpToolsError> {
 ///
 /// # Errors
 ///
-/// Returns an [`IpToolsError`] when the interface list cannot be read.
-pub fn list_net_ifs() -> Result<Vec<(String, IpAddr)>, IpToolsError> {
-    list_afinet_netifas().map_err(IpToolsError::ListInterfaces)
+/// Returns an [`IpXError`] when the interface list cannot be read.
+pub fn list_net_ifs() -> Result<Vec<(String, IpAddr)>, IpXError> {
+    list_afinet_netifas().map_err(IpXError::ListInterfaces)
 }

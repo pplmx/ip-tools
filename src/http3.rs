@@ -199,6 +199,10 @@ pub async fn probe_insecure_output(
 }
 
 /// Probe one destination over HTTP/3/QUIC using shared options.
+///
+/// QUIC always uses TLS 1.3; `plain` and `TlsProtocol::Tls12` are rejected
+/// before any network I/O. `TlsProtocol::Auto` and `TlsProtocol::Tls13` are
+/// accepted.
 pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptions<'_>) -> HttpObservation {
     if options.plain {
         return crate::http::shared::unsupported_plain(
@@ -208,6 +212,17 @@ pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptio
             options.path,
             "HTTP/3",
         );
+    }
+    if matches!(options.protocol, crate::tls::TlsProtocol::Tls12) {
+        let base = HttpObservation {
+            protocol: Some("HTTP/3".to_string()),
+            ..HttpObservation::base(destination, options.host, options.method, options.path)
+        };
+        return base.with_failure(ProbeError {
+            kind: FailureKind::Protocol,
+            message: "TLS 1.2 is not supported for HTTP/3 (QUIC always uses TLS 1.3)".to_string(),
+            stage: Some(ProbeStage::Http),
+        });
     }
     let mode = match options.trust {
         HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
@@ -345,7 +360,7 @@ async fn probe_impl(
         crate::http::shared::wire_authority(effective_host, destination.port(), true),
     );
     if !has_custom("user-agent") {
-        builder = builder.header("user-agent", "ip-tools");
+        builder = builder.header("user-agent", "ip-x");
     }
     if !has_custom("accept") {
         builder = builder.header("accept", "*/*");
@@ -583,7 +598,7 @@ async fn probe_impl(
     let ended = collector.ended();
     let body_bytes = ended.then_some(collector.bytes_read());
     let body_snippet = collector.snippet_string();
-    let body_capped = collector.body_capped();
+    let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     if ended
         && !header_only

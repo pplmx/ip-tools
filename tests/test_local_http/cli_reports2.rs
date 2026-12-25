@@ -9,8 +9,8 @@ fn http_cli_report_shows_certificate_and_covers_verdict() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http", &addr, "--sni", "localhost", "--insecure", "--timeout", "2000"])
         .output()
         .expect("run http --sni localhost");
@@ -40,8 +40,8 @@ fn http3_cli_report_shows_certificate_and_covers_verdict() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.udp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http3", &addr, "--sni", "localhost", "--insecure", "--timeout", "2000"])
         .output()
         .expect("run http3 --sni localhost");
@@ -71,8 +71,8 @@ fn http_cli_csv_export_renders_status_rows() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http", &addr, "--insecure", "--csv", "--timeout", "2000"])
         .output()
         .expect("run http --csv");
@@ -86,7 +86,7 @@ fn http_cli_csv_export_renders_status_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped"
+            "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped,error"
         ),
         "CSV header: {stdout}"
     );
@@ -95,8 +95,8 @@ fn http_cli_csv_export_renders_status_rows() {
         "expected a row with status 200: {stdout}"
     );
     assert!(
-        stdout.contains("server: ip-tools-fixture"),
-        "the http --csv row should carry the observed response headers (the fixture sets `server: ip-tools-fixture`): {stdout}"
+        stdout.contains("server: ip-x-fixture"),
+        "the http --csv row should carry the observed response headers (the fixture sets `server: ip-x-fixture`): {stdout}"
     );
     assert!(
         stdout.contains("body content") || stdout.contains(",ok,") || stdout.contains("body_snippet"),
@@ -119,8 +119,8 @@ fn http_cli_csv_exposes_negotiated_tls_details() {
         } else {
             addr.clone()
         };
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([cmd, &dest, "--insecure", "--csv", "--timeout", "2000"])
             .output()
             .unwrap_or_else(|e| panic!("run {cmd} --csv: {e}"));
@@ -157,8 +157,8 @@ fn http_cli_insecure_probes_self_signed_fixture() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http2", &addr.to_string(), "--insecure", "--timeout", "2000"])
         .output()
         .expect("run http2 --insecure");
@@ -171,8 +171,8 @@ fn http_cli_insecure_probes_self_signed_fixture() {
     assert!(stdout.contains("200"), "expected a 200 response: {stdout}");
     assert!(stdout.contains("HTTP/2"), "expected HTTP/2: {stdout}");
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http2", &addr.to_string(), "--timeout", "2000"])
         .output()
         .expect("run http2 without --insecure");
@@ -192,8 +192,8 @@ fn http_cli_plain_probes_cleartext_http() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.plain_addr();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http", &addr.to_string(), "--plain", "--timeout", "2000"])
         .output()
         .expect("run http --plain");
@@ -209,7 +209,7 @@ fn http_cli_plain_probes_cleartext_http() {
         "expected HTTP/1.1 over plaintext: {stdout}"
     );
     assert!(
-        stdout.contains("server: ip-tools-plain") || stdout.contains("body content"),
+        stdout.contains("server: ip-x-plain") || stdout.contains("body content"),
         "expected the cleartext response (headers/body) to surface: {stdout}"
     );
 }
@@ -223,8 +223,8 @@ fn http_cli_includes_body_content_snippet() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http2", &addr, "--insecure", "--timeout", "2000"])
         .output()
         .expect("run http2 --insecure");
@@ -239,8 +239,8 @@ fn http_cli_includes_body_content_snippet() {
         "small body snippet must be captured: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http2", &addr, "--insecure", "--json", "--timeout", "2000"])
         .output()
         .expect("run http2 --insecure --json");
@@ -265,10 +265,10 @@ fn http_output_body_writes_full_body_to_file() {
         ("http3", fixture.udp_addr().to_string()),
     ] {
         let dir = std::env::temp_dir();
-        let out_path = dir.join(format!("ip-tools-output-body-{cmd}-{}.txt", std::process::id()));
+        let out_path = dir.join(format!("ip-x-output-body-{cmd}-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out_path);
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([
                 cmd,
                 &dest_addr,
@@ -307,10 +307,10 @@ fn http_output_body_does_not_replace_a_capture_with_an_incomplete_body() {
         ("http3", fixture.udp_addr().to_string()),
     ] {
         let dir = std::env::temp_dir();
-        let out_path = dir.join(format!("ip-tools-output-body-stalled-{cmd}-{}.txt", std::process::id()));
+        let out_path = dir.join(format!("ip-x-output-body-stalled-{cmd}-{}.txt", std::process::id()));
         std::fs::write(&out_path, b"previous capture").expect("seed capture");
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([
                 cmd,
                 &dest_addr,
@@ -348,8 +348,8 @@ fn http_cli_truncates_large_body_snippet() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["http", &addr, "--sni", "big.invalid", "--insecure", "--timeout", "2000"])
         .output()
         .expect("run http --sni big.invalid");
@@ -378,8 +378,8 @@ fn http_cli_sends_request_body_through_echo() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &addr,
@@ -414,11 +414,11 @@ fn http_cli_body_reads_from_file_and_stdin() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let path = std::env::temp_dir().join(format!("ip-tools-body-test-{}.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("ip-x-body-test-{}.txt", std::process::id()));
     std::fs::write(&path, b"file-body-9d2c").expect("write body file");
     let file_arg = format!("@{}", path.display());
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &addr,
@@ -444,8 +444,8 @@ fn http_cli_body_reads_from_file_and_stdin() {
     );
     let _ = std::fs::remove_file(&path);
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &addr,
@@ -481,8 +481,8 @@ fn diagnose_cli_sends_request_body_through_echo() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,
@@ -518,8 +518,8 @@ fn diagnose_cli_csv_export_renders_diagnosis_rows() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["diagnose", &addr, "--insecure", "--csv", "--timeout", "1500"])
         .output()
         .expect("run diagnose --csv");
@@ -532,7 +532,7 @@ fn diagnose_cli_csv_export_renders_diagnosis_rows() {
     let mut lines = stdout.lines();
     assert_eq!(
         lines.next(),
-        Some("host,severity,category,confidence,summary,evidence,possible_causes"),
+        Some("host,severity,category,confidence,rule,summary,evidence,possible_causes,error"),
         "CSV header: {stdout}"
     );
     let some_row = lines.any(|l| l.starts_with(&format!("{addr},")));
@@ -542,6 +542,10 @@ fn diagnose_cli_csv_export_renders_diagnosis_rows() {
             && stdout.contains("TCP path OK; UDP/QUIC path failed")
             && stdout.contains("QUIC disabled / not offered by server"),
         "expected the diagnosis row to carry its evidence and possible causes: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.contains(",quic_path_failure,")),
+        "CSV rows must carry the stable rule identifier: {stdout}"
     );
     assert!(
         !stdout.contains("TotalConnectivityLoss") && !stdout.contains(",High,") && !stdout.contains(",Medium,"),
@@ -558,8 +562,8 @@ fn diagnose_flags_http_status_flapping_on_transport_healthy_path() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,
@@ -592,8 +596,8 @@ fn diagnose_count_controls_the_stability_repeat() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,
@@ -618,8 +622,8 @@ fn diagnose_count_controls_the_stability_repeat() {
         "a single attempt cannot observe status flapping, so --count 1 must suppress the verdict: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,
@@ -649,8 +653,8 @@ fn diagnose_flags_latency_instability_on_stable_transport() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "diagnose",
             &addr,

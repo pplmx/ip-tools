@@ -10,7 +10,7 @@
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities privately via GitHub Security Advisories
-at https://github.com/pplmx/ip-tools/security/advisories/new rather than in a
+at https://github.com/pplmx/ip-x/security/advisories/new rather than in a
 public issue.
 
 ## Audit

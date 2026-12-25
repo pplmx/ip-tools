@@ -3,11 +3,11 @@
 All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Added
 
-- CLI and async `ip_tools` library covering DNS (system, custom, DoH, DoT),
+- CLI and async `ip_x` library covering DNS (system, custom, DoH, DoT),
   TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, repeated probes, and Linux
   traceroute.
 - Deterministic `diagnose` engine with typed diagnoses, severity/confidence,
@@ -23,6 +23,9 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
+- Renamed the crate, library crate, CLI binary, and repository from
+  `ip-tools` to `ip-x`; the library import path is now `ip_x`, the CLI command
+  is `ip-x`, and the public `IpToolsError` type is now `IpXError`.
 - Rust 2024 / MSRV 1.100; dependency, lint, CI, CD, and API-baseline tooling
   updated and centralized in `Cargo.toml` and `justfile`.
 - CLI argument tree, report renderers, protocol rules, and shared HTTP helpers
@@ -33,6 +36,15 @@ All notable changes are documented here. The format follows
 
 ### Fixed
 
+- HTTP: `--max-body-bytes` applies to diagnose repeat probes, header-only
+  responses set `body_capped`, failed HTTP/1.1 and HTTP/2 TLS validation keeps
+  the failed TLS observation and captured certificate, and HTTP/3 rejects
+  TLS 1.2 before network I/O.
+- Input/reporting: duplicate `Host` headers, URL delimiters in targets,
+  IP-literal forward DNS record types, and incomplete `--expect-status`
+  attempts are rejected consistently; unresolved targets remain in JSON/CSV
+  with resolver details, diagnose CSV carries `rule`/`error`, and route JSON
+  normalizes targets and deduplicates PTR lookups.
 - DNS: NODATA/NXDOMAIN/SERVFAIL semantics, hickory wire validation, UDP-to-TCP
   fallback, DoH/DoT endpoint validation and caching, timeouts, and safe
   rendering of control bytes.
@@ -41,8 +53,8 @@ All notable changes are documented here. The format follows
   status, and certificate evidence on failures, and typed DoH body-limit
   detection.
 - Diagnostics: local-no-route and certificate/TLS-only false positives,
-  duplicate intermittent verdicts, deterministic evidence ordering, and
-  unclassified-failure accounting.
+  same-day `notBefore` classification, duplicate intermittent verdicts,
+  deterministic evidence ordering, and unclassified-failure accounting.
 - CLI/reporting: snake_case CSV failure kinds, EPIPE-safe output, strict port
   parsing, bracketed IPv6 handling, and certificate coverage in CSV.
 - Route: bounded ICMP timeouts, descriptor hygiene, reply validation, and

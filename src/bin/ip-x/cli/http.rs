@@ -1,15 +1,15 @@
-use super::output::{csv_field, opt_u64};
+use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
-use ip_tools::http as ip_http;
-use ip_tools::http::{HttpProbeOptions, HttpTrust};
-use ip_tools::http2 as ip_http2;
-use ip_tools::http3 as ip_http3;
-use ip_tools::model::HttpObservation;
-use ip_tools::report::{cert_covers_hostname, render_http, render_http_plain};
-use ip_tools::style::Style;
-use ip_tools::target::strip_host_brackets;
-use ip_tools::tls::TlsProtocol;
+use ip_x::http as ip_http;
+use ip_x::http::{HttpProbeOptions, HttpTrust};
+use ip_x::http2 as ip_http2;
+use ip_x::http3 as ip_http3;
+use ip_x::model::HttpObservation;
+use ip_x::report::{cert_covers_hostname, render_http, render_http_plain};
+use ip_x::style::Style;
+use ip_x::target::strip_host_brackets;
+use ip_x::tls::TlsProtocol;
 use std::process::ExitCode;
 
 struct HttpProbeArgs {
@@ -34,13 +34,13 @@ fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<Htt
     let max_body_bytes = *sub_m
         .get_one::<u64>("max-body-bytes")
         .expect("max-body-bytes has default");
-    ip_tools::http::validate_max_body_bytes(max_body_bytes)?;
+    ip_x::http::validate_max_body_bytes(max_body_bytes)?;
     if output_body.is_some() && max_body_bytes == 0 {
         return Err("--output-body cannot be combined with --max-body-bytes 0 (no response body is read)".to_string());
     }
     let headers = super::parse_custom_headers(sub_m)?;
     if validate_h2_h3 {
-        ip_tools::http::validate_h2_h3_request_headers(&headers)?;
+        ip_x::http::validate_h2_h3_request_headers(&headers)?;
     }
     let body = super::parse_body(sub_m)?;
     Ok(HttpProbeArgs {
@@ -172,9 +172,12 @@ pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<su
     }) as super::ExpectCheck<HttpObservation>)
 }
 
-pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> String {
+pub(super) fn render_http_csv(
+    per_target: &[(String, Vec<HttpObservation>)],
+    unresolved: &[(String, String)],
+) -> String {
     let mut out = String::from(
-        "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped\n",
+        "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped,error\n",
     );
     for (host, results) in per_target {
         for o in results {
@@ -234,8 +237,12 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
             out.push(',');
             out.push_str(if o.body_capped { "1" } else { "0" });
+            push_csv_error(&mut out, None);
             out.push('\n');
         }
+    }
+    for (host, error) in unresolved {
+        push_csv_unresolved_row(&mut out, host, 24, error);
     }
     out
 }
@@ -271,7 +278,7 @@ fn curated_headers_csv(headers: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ip_tools::model::{CertificateSummary, TlsObservation};
+    use ip_x::model::{CertificateSummary, TlsObservation};
 
     fn obs(destination: &str, cert: Option<CertificateSummary>) -> HttpObservation {
         HttpObservation {
@@ -329,12 +336,12 @@ mod tests {
                 obs("192.0.2.3:443", None),
             ],
         )];
-        let out = render_http_csv(&per_target);
+        let out = render_http_csv(&per_target, &[]);
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
             Some(
-                "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped"
+                "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped,error"
             )
         );
         assert!(
@@ -352,7 +359,7 @@ mod tests {
         assert_eq!(
             lines.next(),
             Some(
-                "example.com,192.0.2.3:443,HTTP/1.1,GET,/,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,,,,,,,server: fixture,ok,,,0"
+                "example.com,192.0.2.3:443,HTTP/1.1,GET,/,200,/moved,2,3,7,example.com,TLSv1.3,AES_256_GCM,h2,,,,,,,server: fixture,ok,,,0,"
             ),
             "cert-less row renders blank sans and covers: {out}"
         );
@@ -363,14 +370,14 @@ mod tests {
     fn render_http_csv_marks_a_capped_body() {
         let mut capped = obs("192.0.2.5:443", None);
         capped.body_capped = true;
-        let out = render_http_csv(&[("example.com".to_string(), vec![capped])]);
+        let out = render_http_csv(&[("example.com".to_string(), vec![capped])], &[]);
         let row = out.lines().nth(1).expect("data row");
-        assert!(row.ends_with(",1"), "capped body must set body_capped=1: {row}");
+        assert!(row.ends_with(",1,"), "capped body must set body_capped=1: {row}");
 
         let normal = obs("192.0.2.6:443", None);
-        let out = render_http_csv(&[("example.com".to_string(), vec![normal])]);
+        let out = render_http_csv(&[("example.com".to_string(), vec![normal])], &[]);
         let row = out.lines().nth(1).expect("data row");
-        assert!(row.ends_with(",0"), "complete body must set body_capped=0: {row}");
+        assert!(row.ends_with(",0,"), "complete body must set body_capped=0: {row}");
     }
 
     #[test]
@@ -378,7 +385,7 @@ mod tests {
         let mut plain = obs("192.0.2.4:80", None);
         plain.tls = None;
         plain.protocol = Some("HTTP/1.1".into());
-        let out = render_http_csv(&[("example.com".to_string(), vec![plain])]);
+        let out = render_http_csv(&[("example.com".to_string(), vec![plain])], &[]);
         let row = out.lines().nth(1).expect("data row");
         let columns: Vec<&str> = row.split(',').collect();
         assert_eq!(columns.get(10).copied(), Some("example.com"), "sni column: {row}");
@@ -386,7 +393,7 @@ mod tests {
         let mut v6_plain = obs("[::1]:80", None);
         v6_plain.host = "[::1]".into();
         v6_plain.tls = None;
-        let out = render_http_csv(&[("example.com".to_string(), vec![v6_plain])]);
+        let out = render_http_csv(&[("example.com".to_string(), vec![v6_plain])], &[]);
         let row = out.lines().nth(1).expect("data row");
         let columns: Vec<&str> = row.split(',').collect();
         assert_eq!(

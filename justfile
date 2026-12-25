@@ -1,4 +1,4 @@
-# ip-tools justfile — network tool with library + binary
+# ip-x justfile — network tool with library + binary
 default:
     @just --list
 

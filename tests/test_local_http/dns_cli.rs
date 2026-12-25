@@ -9,8 +9,8 @@ fn probe_command_resolves_through_doh_fixture_endpoint() {
     let fixture = rt.block_on(FixtureServer::start());
     let doh = format!("https://{}/dns-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             "host.example",
@@ -47,8 +47,8 @@ fn probe_command_resolves_through_dot_fixture_endpoint() {
     let fixture = rt.block_on(FixtureServer::start());
     let dot = fixture.dot_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "probe",
             "host.example",
@@ -85,8 +85,8 @@ fn dns_cli_doh_reports_error_from_a_non_dns_endpoint() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -119,8 +119,8 @@ fn dns_cli_doh_reports_nodata_as_an_empty_success() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-empty", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -145,8 +145,8 @@ fn dns_cli_doh_reports_nodata_as_an_empty_success() {
         "a NODATA answer must report the empty answer: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -184,8 +184,8 @@ fn dns_cli_doh_distinguishes_a_cname_only_answer_from_nodata() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-cname", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -211,8 +211,8 @@ fn dns_cli_doh_distinguishes_a_cname_only_answer_from_nodata() {
         ),
         "a CNAME-only answer must be named as an unfollowed alias, not NODATA: {stdout}"
     );
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -252,8 +252,8 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-nxdomain", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -272,8 +272,8 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
         stdout.contains("answered NXDomain"),
         "an NXDOMAIN DoH answer must name the rcode, not report success: {stdout}"
     );
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -328,8 +328,8 @@ fn dns_cli_doh_escapes_control_bytes_in_wire_decoded_names() {
         if !fmt.is_empty() {
             args.push(fmt);
         }
-        let out = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let out = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args(args)
             .output()
             .expect("run dns --doh against the ESC-laden CNAME endpoint");
@@ -359,8 +359,8 @@ fn dns_cli_queries_dot_fixture_endpoint() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = fixture.dot_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -395,8 +395,8 @@ fn dns_cli_dot_repeat_aggregates() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = fixture.dot_addr().to_string();
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",
@@ -424,8 +424,8 @@ fn dns_cli_dot_repeat_aggregates() {
 
 #[test]
 fn dns_cli_multiple_targets_render_each_and_emit_json_array() {
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "1.1.1.1", "8.8.8.8"])
         .output()
         .expect("run dns with two targets");
@@ -440,8 +440,8 @@ fn dns_cli_multiple_targets_render_each_and_emit_json_array() {
         "each target's report must render: {stdout}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "1.1.1.1", "8.8.8.8", "--json"])
         .output()
         .expect("run multi-target dns --json");
@@ -464,8 +464,8 @@ fn dns_cli_multiple_targets_render_each_and_emit_json_array() {
 
 #[test]
 fn dns_cli_concurrency_parallelizes_and_preserves_target_order() {
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "1.1.1.1", "8.8.8.8", "--concurrency", "2", "--json"])
         .output()
         .expect("run dns --concurrency 2 --json");
@@ -489,8 +489,8 @@ fn dns_cli_concurrency_parallelizes_and_preserves_target_order() {
         "concurrent dns must preserve input target order: {targets:?}"
     );
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "1.1.1.1", "8.8.8.8", "--concurrency", "0", "--json"])
         .output()
         .expect("run dns --concurrency 0");
@@ -508,8 +508,8 @@ fn dns_cli_concurrency_parallelizes_and_preserves_target_order() {
 
 #[test]
 fn dns_cli_csv_export_renders_rows() {
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args(["dns", "1.1.1.1", "8.8.8.8", "--csv"])
         .output()
         .expect("run multi-target dns --csv");
@@ -546,8 +546,8 @@ fn dns_cli_repeat_csv_carries_min_ttl() {
     let fixture = rt.block_on(FixtureServer::start());
     let endpoint = format!("https://{}/dns-query", fixture.tcp_addr());
 
-    let out = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "dns",
             "host.example",

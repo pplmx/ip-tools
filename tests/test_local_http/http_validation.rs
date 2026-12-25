@@ -19,7 +19,7 @@ async fn http3_probe_times_out_when_server_never_responds() {
     );
     assert_eq!(
         obs.failure.as_ref().expect("failure").kind,
-        ip_tools::FailureKind::Timeout,
+        ip_x::FailureKind::Timeout,
         "expected a clean Timeout, got {obs:?}"
     );
     assert!(
@@ -36,7 +36,7 @@ async fn http2_and_http3_reject_plain_options_before_network_io() {
             "HTTP/2",
             http2::probe_with_options(
                 destination,
-                ip_tools::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
+                ip_x::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
             )
             .await,
         ),
@@ -44,7 +44,7 @@ async fn http2_and_http3_reject_plain_options_before_network_io() {
             "HTTP/3",
             http3::probe_with_options(
                 destination,
-                ip_tools::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
+                ip_x::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
             )
             .await,
         ),
@@ -52,8 +52,52 @@ async fn http2_and_http3_reject_plain_options_before_network_io() {
         assert_eq!(observation.destination, destination);
         assert_eq!(observation.protocol.as_deref(), Some(protocol));
         let failure = observation.failure.expect("plain mode must be rejected");
-        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol);
+        assert_eq!(failure.kind, ip_x::FailureKind::Protocol);
         assert_eq!(failure.message, "cleartext HTTP is only supported for HTTP/1.1");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_rejects_tls12_option_before_network_io() {
+    let destination = "127.0.0.1:1".parse().expect("destination");
+    let observation = http3::probe_with_options(
+        destination,
+        ip_x::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).protocol(ip_x::tls::TlsProtocol::Tls12),
+    )
+    .await;
+    let failure = observation.failure.expect("TLS 1.2 must be rejected for HTTP/3");
+    assert_eq!(failure.kind, ip_x::FailureKind::Protocol);
+    assert!(
+        failure.message.contains("TLS 1.2") && failure.message.contains("TLS 1.3"),
+        "failure must explain the QUIC TLS version constraint: {failure:?}"
+    );
+    assert!(observation.status.is_none() && observation.tls.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_h1_h2_tls_validation_failure_retains_certificate() {
+    let fixture = FixtureServer::start().await;
+    let h1 = http::probe(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let h2 = http2::probe(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    for (label, obs) in [("h1", &h1), ("h2", &h2)] {
+        assert_eq!(
+            obs.failure.as_ref().map(|f| f.kind),
+            Some(ip_x::FailureKind::Certificate),
+            "{label} self-signed cert must fail validation: {obs:?}"
+        );
+        let tls = obs
+            .tls
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} must retain failed TLS evidence"));
+        assert!(!tls.success, "{label}: {tls:?}");
+        assert!(
+            tls.certificate.is_some(),
+            "{label} must retain the captured leaf certificate: {tls:?}"
+        );
+        assert_eq!(
+            tls.failure.as_ref().map(|f| f.kind),
+            obs.failure.as_ref().map(|f| f.kind)
+        );
     }
 }
 
@@ -62,7 +106,7 @@ async fn http_plain_invalid_host_fails_before_network_io() {
     let fixture = FixtureServer::start().await;
     let obs = http::probe_plain(fixture.plain_addr(), "bad host", "GET", "/", &[], None, timeout()).await;
     let failure = obs.failure.as_ref().expect("invalid host authority must fail");
-    assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{obs:?}");
+    assert_eq!(failure.kind, ip_x::FailureKind::Protocol, "{obs:?}");
     assert!(
         obs.status.is_none() && obs.body_bytes.is_none(),
         "no request may be sent: {obs:?}"
@@ -90,7 +134,7 @@ async fn http_invalid_request_targets_fail_before_network_io() {
             .failure
             .as_ref()
             .unwrap_or_else(|| panic!("{label} must fail: {obs:?}"));
-        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{label}: {obs:?}");
+        assert_eq!(failure.kind, ip_x::FailureKind::Protocol, "{label}: {obs:?}");
         assert!(
             obs.tls.is_none(),
             "{label} must fail before opening a connection: {obs:?}"
@@ -141,7 +185,7 @@ async fn http_invalid_request_targets_fail_before_network_io() {
             .failure
             .as_ref()
             .unwrap_or_else(|| panic!("{label} must fail: {obs:?}"));
-        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{label}: {obs:?}");
+        assert_eq!(failure.kind, ip_x::FailureKind::Protocol, "{label}: {obs:?}");
         assert!(
             obs.tls.is_none(),
             "{label} invalid Host must fail before network I/O: {obs:?}"
@@ -202,10 +246,7 @@ async fn http2_and_http3_reject_connection_specific_headers() {
     )
     .await;
     assert!(h2.failure.is_some(), "h2 connection header must be rejected: {h2:?}");
-    assert_eq!(
-        h2.failure.as_ref().expect("failure").kind,
-        ip_tools::FailureKind::Protocol
-    );
+    assert_eq!(h2.failure.as_ref().expect("failure").kind, ip_x::FailureKind::Protocol);
     let h3 = http3::probe_insecure(
         fixture.udp_addr(),
         "localhost",
@@ -217,10 +258,7 @@ async fn http2_and_http3_reject_connection_specific_headers() {
     )
     .await;
     assert!(h3.failure.is_some(), "h3 connection header must be rejected: {h3:?}");
-    assert_eq!(
-        h3.failure.as_ref().expect("failure").kind,
-        ip_tools::FailureKind::Protocol
-    );
+    assert_eq!(h3.failure.as_ref().expect("failure").kind, ip_x::FailureKind::Protocol);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -331,7 +369,7 @@ async fn http3_probe_times_out_when_quic_handshake_never_reaches_h3() {
     );
     assert_eq!(
         obs.failure.as_ref().expect("failure").kind,
-        ip_tools::FailureKind::Timeout,
+        ip_x::FailureKind::Timeout,
         "expected a clean Timeout, got {obs:?}"
     );
     assert_eq!(
@@ -385,7 +423,7 @@ async fn http_repeat_against_fixture_aggregates_all_protocols() {
     .await;
     assert_eq!(h3.successes, c, "http3 repeat should be all-success: {h3:?}");
     assert_eq!(h3.latency.count, c, "http3 repeat should yield latency samples");
-    assert_eq!(h3.failure_counts, Vec::<ip_tools::model::FailureCount>::new());
+    assert_eq!(h3.failure_counts, Vec::<ip_x::model::FailureCount>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -412,11 +450,7 @@ async fn http3_probe_times_out_against_silent_udp_socket() {
     let obs = http3::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(600)).await;
     assert!(obs.failure.is_some(), "silent UDP must not report success: {obs:?}");
     let failure = obs.failure.as_ref().expect("expected a timeout failure");
-    assert_eq!(
-        failure.kind,
-        ip_tools::FailureKind::Timeout,
-        "unexpected kind: {failure:?}"
-    );
+    assert_eq!(failure.kind, ip_x::FailureKind::Timeout, "unexpected kind: {failure:?}");
     assert_eq!(
         obs.protocol.as_deref(),
         Some("HTTP/3"),

@@ -1,10 +1,10 @@
-use super::output::{csv_field, opt_u64};
+use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
-use ip_tools::model::TlsObservation;
-use ip_tools::report::{cert_covers_hostname, render_tls};
-use ip_tools::style::Style;
-use ip_tools::tls as ip_tls;
+use ip_x::model::TlsObservation;
+use ip_x::report::{cert_covers_hostname, render_tls};
+use ip_x::style::Style;
+use ip_x::tls as ip_tls;
 use std::process::ExitCode;
 
 pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
@@ -31,9 +31,9 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
+fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)], unresolved: &[(String, String)]) -> String {
     let mut out = String::from(
-        "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message\n",
+        "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message,error\n",
     );
     for (host, results) in per_target {
         for o in results {
@@ -73,8 +73,12 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
             out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
             out.push(',');
             out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
+            push_csv_error(&mut out, None);
             out.push('\n');
         }
+    }
+    for (host, error) in unresolved {
+        push_csv_unresolved_row(&mut out, host, 15, error);
     }
     out
 }
@@ -82,7 +86,7 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ip_tools::model::{CertificateSummary, FailureKind, ProbeError, TlsObservation};
+    use ip_x::model::{CertificateSummary, FailureKind, ProbeError, TlsObservation};
 
     fn obs(destination: &str, success: bool, version: Option<&str>) -> TlsObservation {
         TlsObservation {
@@ -117,24 +121,24 @@ mod tests {
                 obs("192.0.2.2:443", false, None),
             ],
         )];
-        let out = render_tls_csv(&per_target);
+        let out = render_tls_csv(&per_target, &[]);
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
             Some(
-                "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message"
+                "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message,error"
             )
         );
         assert_eq!(
             lines.next(),
             Some(
-                "example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,,2027-01-01T00:00:00Z,example.com,yes,7,,"
+                "example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,,2027-01-01T00:00:00Z,example.com,yes,7,,,"
             )
         );
         assert_eq!(
             lines.next(),
             Some(
-                "example.com,192.0.2.2:443,example.com,0,,AES_256_GCM,h2,,,,,,,,connection_refused,connection refused"
+                "example.com,192.0.2.2:443,example.com,0,,AES_256_GCM,h2,,,,,,,,connection_refused,connection refused,"
             )
         );
         assert!(lines.next().is_none());

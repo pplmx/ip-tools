@@ -22,6 +22,6 @@ just quick        # fmt, clippy, Markdown, docs, doctests, tests
 just ci           # full gate
 ```
 
-Layout: `src/` is the library; `src/bin/ip-tools/` is the CLI; `tests/` holds
+Layout: `src/` is the library; `src/bin/ip-x/` is the CLI; `tests/` holds
 integration tests; `benches/` holds Criterion benchmarks. Module files use
 `foo.rs` + `foo/` layout, and `Cargo.toml` owns lint configuration.

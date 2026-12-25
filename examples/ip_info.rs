@@ -1,7 +1,7 @@
 //! Print the local IP address and network interfaces.
 
-use ip_tools::text::escape_control_chars;
-use ip_tools::{get_local_ip, list_net_ifs};
+use ip_x::text::escape_control_chars;
+use ip_x::{get_local_ip, list_net_ifs};
 
 fn main() {
     match get_local_ip() {

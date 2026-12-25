@@ -1,10 +1,10 @@
-use super::output::{csv_field, opt_u64};
+use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
-use ip_tools::model::TcpObservation;
-use ip_tools::report::render_tcp;
-use ip_tools::style::Style;
-use ip_tools::tcp as ip_tcp;
+use ip_x::model::TcpObservation;
+use ip_x::report::render_tcp;
+use ip_x::style::Style;
+use ip_x::tcp as ip_tcp;
 use std::process::ExitCode;
 
 pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
@@ -32,8 +32,8 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)]) -> String {
-    let mut out = String::from("host,destination,success,latency_ms,failure_kind,failure_message\n");
+fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)], unresolved: &[(String, String)]) -> String {
+    let mut out = String::from("host,destination,success,latency_ms,failure_kind,failure_message,error\n");
     for (host, results) in per_target {
         for o in results {
             out.push_str(&csv_field(host));
@@ -47,8 +47,12 @@ fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)]) -> String {
             out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
             out.push(',');
             out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
+            push_csv_error(&mut out, None);
             out.push('\n');
         }
+    }
+    for (host, error) in unresolved {
+        push_csv_unresolved_row(&mut out, host, 5, error);
     }
     out
 }
@@ -56,7 +60,7 @@ fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::render_tcp_csv;
-    use ip_tools::model::{FailureKind, ProbeError, TcpObservation};
+    use ip_x::model::{FailureKind, ProbeError, TcpObservation};
 
     #[test]
     fn render_tcp_csv_uses_machine_failure_kind() {
@@ -70,10 +74,10 @@ mod tests {
                 stage: None,
             }),
         };
-        let out = render_tcp_csv(&[("example.com".into(), vec![obs])]);
+        let out = render_tcp_csv(&[("example.com".into(), vec![obs])], &[]);
         assert_eq!(
             out.lines().nth(1),
-            Some("example.com,192.0.2.1:443,0,,connection_refused,connection refused")
+            Some("example.com,192.0.2.1:443,0,,connection_refused,connection refused,")
         );
     }
 }

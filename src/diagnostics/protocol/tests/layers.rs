@@ -646,3 +646,57 @@ fn tls_layer_requires_tcp_connected_on_same_address() {
     );
     assert!(out.iter().any(|d| d.category == DiagnosticCategory::Tls));
 }
+
+#[test]
+fn tls_layer_recognizes_failed_certificate_embedded_in_http_observation() {
+    let failed_tls = TlsObservation {
+        destination: "1.1.1.1:443".parse().unwrap(),
+        sni: "example.com".into(),
+        success: false,
+        version: None,
+        cipher: None,
+        alpn: None,
+        certificate: Some(crate::model::CertificateSummary {
+            subject: "CN=example.com".into(),
+            issuer: "CN=CA".into(),
+            not_before_utc: None,
+            not_after_utc: Some("2030-01-01T00:00:00Z".into()),
+            sans: vec!["example.com".into()],
+        }),
+        latency_ms: None,
+        failure: Some(ProbeError {
+            kind: FailureKind::Certificate,
+            message: "unknown issuer".into(),
+            stage: None,
+        }),
+    };
+    let mut http_obs = http("1.1.1.1:443", "HTTP/1.1", None, Some("certificate failed"));
+    http_obs.failure = Some(ProbeError {
+        kind: FailureKind::Certificate,
+        message: "unknown issuer".into(),
+        stage: None,
+    });
+    http_obs.tls = Some(failed_tls);
+    let tcp_ok = [TcpObservation {
+        destination: "1.1.1.1:443".parse().unwrap(),
+        success: true,
+        latency_ms: Some(5),
+        failure: None,
+    }];
+    let mut out = Vec::new();
+    tls_layer_rules(
+        &DiagnosticInput {
+            hostname: "example.com",
+            dns: &[],
+            tcp: &tcp_ok,
+            tls: &[],
+            http: &[http_obs],
+            probes: &[],
+        },
+        &mut out,
+    );
+    assert!(
+        out.iter().any(|d| d.category == DiagnosticCategory::Tls),
+        "embedded failed TLS evidence must raise a TLS diagnosis: {out:?}"
+    );
+}

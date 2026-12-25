@@ -1,14 +1,14 @@
 #![allow(dead_code)]
 
 pub use assert_cmd::Command;
-pub use ip_tools::diagnostics::{DiagnosticInput, diagnose};
-pub use ip_tools::http;
-pub use ip_tools::http2;
-pub use ip_tools::http3;
-pub use ip_tools::probe;
-pub use ip_tools::tcp;
-pub use ip_tools::test_support::FixtureServer;
-pub use ip_tools::tls;
+pub use ip_x::diagnostics::{DiagnosticInput, diagnose};
+pub use ip_x::http;
+pub use ip_x::http2;
+pub use ip_x::http3;
+pub use ip_x::probe;
+pub use ip_x::tcp;
+pub use ip_x::test_support::FixtureServer;
+pub use ip_x::tls;
 pub use std::net::SocketAddr;
 pub use std::time::Duration;
 

@@ -50,6 +50,16 @@ impl Target {
                 return Err(invalid(input, &reason));
             }
         }
+        if let Some(delimiter) = input.chars().find(|c| matches!(c, '/' | '?' | '#' | '\\' | '%')) {
+            let reason = match delimiter {
+                '/' | '?' => "looks like a URL with a path or query (pass the path via --path, not the target)",
+                '#' => "contains '#' (a URL fragment is not part of a target)",
+                '\\' => "contains a backslash (not a valid target host)",
+                '%' => "contains '%' (percent-encoding is not accepted in a target host)",
+                _ => unreachable!("delimiter matched above"),
+            };
+            return Err(invalid(input, reason));
+        }
         if let Some(rest) = input.strip_prefix('[') {
             return match rest.split_once(']') {
                 Some(("", _port_part)) => Err(invalid(input, "empty address in brackets")),
@@ -296,6 +306,23 @@ mod tests {
             err.contains("user@host") && err.contains("user@"),
             "userinfo hint missing: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_url_delimiters_in_targets() {
+        for (input, expected) in [
+            ("example.com/path", "--path"),
+            ("example.com?x=1", "--path"),
+            ("example.com#frag", "fragment"),
+            ("example.com%20host", "percent-encoding"),
+            ("example.com\\path", "backslash"),
+        ] {
+            let err = Target::parse(input, 443).unwrap_err().to_string();
+            assert!(
+                err.contains(expected),
+                "{input:?} must be rejected with a hint containing {expected:?}: {err}"
+            );
+        }
     }
 
     #[test]

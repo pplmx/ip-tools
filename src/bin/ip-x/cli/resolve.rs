@@ -1,8 +1,8 @@
 use super::DEFAULT_PORT;
 use clap::ArgMatches;
-use ip_tools::dns::DnsClient;
-use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
-use ip_tools::target::{Target, strip_host_brackets};
+use ip_x::dns::DnsClient;
+use ip_x::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
+use ip_x::target::{Target, strip_host_brackets};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -64,7 +64,7 @@ pub(super) async fn resolve_dns_sources(
             tasks.spawn(async move {
                 (
                     current,
-                    vec![ip_tools::dns::doh_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                    vec![ip_x::dns::doh_query(&endpoint, &task_host, record_type, timeout, insecure).await],
                 )
             });
         }
@@ -76,7 +76,7 @@ pub(super) async fn resolve_dns_sources(
             tasks.spawn(async move {
                 (
                     current,
-                    vec![ip_tools::dns::dot_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                    vec![ip_x::dns::dot_query(&endpoint, &task_host, record_type, timeout, insecure).await],
                 )
             });
         }
@@ -125,11 +125,11 @@ pub(super) async fn resolve_target_with_client(
     }
     let warnings: Vec<String> = explicit
         .into_iter()
-        .filter_map(|((label, _record_type), (had_success, error))| {
+        .filter_map(|((label, record_type), (had_success, error))| {
             (!had_success)
                 .then_some(error)
                 .flatten()
-                .map(|error| format!("resolver {label} failed for {host}: {error}"))
+                .map(|error| format!("resolver {label} failed for {host} ({record_type}): {error}"))
         })
         .collect();
     let mut seen = std::collections::HashSet::new();
@@ -181,7 +181,7 @@ pub(super) fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>
     let mut servers = Vec::new();
     if let Some(values) = sub_m.get_many::<String>("server") {
         for raw in values {
-            servers.push(ip_tools::dns::parse_server_addr(raw)?);
+            servers.push(ip_x::dns::parse_server_addr(raw)?);
         }
     }
     Ok(servers)
@@ -276,11 +276,19 @@ pub(super) fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, St
 }
 
 pub(super) fn validate_host_header(headers: &[(String, String)]) -> Result<(), String> {
-    let Some((_, value)) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host")) else {
-        return Ok(());
-    };
-    ip_tools::http::validate_request_authority(value, 0)
-        .map_err(|reason| format!("invalid 'host' header {value:?}: {reason}"))
+    let mut seen = false;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        if seen {
+            return Err("multiple 'host' headers are not allowed (a request has one Host authority)".to_string());
+        }
+        seen = true;
+        ip_x::http::validate_request_authority(value, 0)
+            .map_err(|reason| format!("invalid 'host' header {value:?}: {reason}"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn ipv6_port_hint(input: &str) -> Option<String> {
@@ -368,7 +376,7 @@ pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> 
 pub(super) fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> {
     fn read_bounded(mut reader: impl std::io::Read, what: &str) -> Result<Vec<u8>, String> {
         use std::io::Read as _;
-        let limit = ip_tools::http::MAX_REQUEST_BODY_BYTES;
+        let limit = ip_x::http::MAX_REQUEST_BODY_BYTES;
         let mut buf = Vec::new();
         reader
             .by_ref()
@@ -393,10 +401,10 @@ pub(super) fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> 
         let file = std::fs::File::open(path).map_err(|e| format!("could not read request body file {path:?}: {e}"))?;
         return read_bounded(file, &format!("file {path:?}")).map(Some);
     }
-    if raw.len() > ip_tools::http::MAX_REQUEST_BODY_BYTES {
+    if raw.len() > ip_x::http::MAX_REQUEST_BODY_BYTES {
         return Err(format!(
             "request body exceeds the maximum of {} bytes",
-            ip_tools::http::MAX_REQUEST_BODY_BYTES
+            ip_x::http::MAX_REQUEST_BODY_BYTES
         ));
     }
     Ok(Some(raw.as_bytes().to_vec()))

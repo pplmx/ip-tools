@@ -210,6 +210,12 @@ fn host_header_override_must_be_a_valid_authority() {
         );
     }
     assert!(validate_host_header(&[("accept".into(), "*/*".into())]).is_ok());
+    let duplicate = vec![
+        ("Host".to_string(), "good.example".to_string()),
+        ("host".to_string(), "bad host".to_string()),
+    ];
+    let err = validate_host_header(&duplicate).expect_err("duplicate Host headers must be rejected");
+    assert!(err.contains("multiple 'host' headers"), "{err}");
 }
 
 #[test]

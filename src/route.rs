@@ -113,10 +113,14 @@ pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
 ///
 /// # Errors
 ///
-/// Returns a platform or socket error from the trace.
+/// Returns an error when `count` is zero, or a platform or socket error from
+/// the trace.
 pub fn traceroute_repeat(target: IpAddr, cfg: TracerouteConfig, count: usize) -> Result<RouteRepeat, String> {
-    let mut runs = Vec::with_capacity(count.max(1));
-    for _ in 0..count.max(1) {
+    if count == 0 {
+        return Err("traceroute repeat count must be at least 1".to_string());
+    }
+    let mut runs = Vec::with_capacity(count);
+    for _ in 0..count {
         runs.push(traceroute(target, &cfg)?);
     }
     Ok(aggregate_runs(&runs))

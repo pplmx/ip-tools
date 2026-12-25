@@ -124,7 +124,7 @@ pub async fn doh_query(
         .uri(uri)
         .header("host", crate::http::shared::wire_authority(&ehost, eport, true))
         .header("accept", "application/dns-message")
-        .header("user-agent", "ip-tools")
+        .header("user-agent", "ip-x")
         .body(Empty::<hyper::body::Bytes>::new())
     {
         Ok(r) => r,

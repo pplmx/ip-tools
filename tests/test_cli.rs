@@ -6,7 +6,7 @@ use predicates::str::contains;
 
 #[test]
 fn test_get_subcommand_outputs_ip() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.arg("get")
         .assert()
         .success()
@@ -15,7 +15,7 @@ fn test_get_subcommand_outputs_ip() {
 
 #[test]
 fn test_list_subcommand_outputs_interfaces() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.arg("list")
         .assert()
         .success()
@@ -24,13 +24,13 @@ fn test_list_subcommand_outputs_interfaces() {
 
 #[test]
 fn test_no_subcommand_exits_with_error() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.assert().failure();
 }
 
 #[test]
 fn test_rejected_old_flag_get_ip() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["get", "--ip"])
         .assert()
         .failure()
@@ -39,7 +39,7 @@ fn test_rejected_old_flag_get_ip() {
 
 #[test]
 fn test_rejected_old_flag_list_all() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["list", "--all"])
         .assert()
         .failure()
@@ -48,7 +48,7 @@ fn test_rejected_old_flag_list_all() {
 
 #[test]
 fn test_get_json_output() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     let output = cmd.arg("get").arg("--json").assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -58,7 +58,7 @@ fn test_get_json_output() {
 
 #[test]
 fn test_list_json_output() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     let output = cmd.arg("list").arg("--json").assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -74,7 +74,7 @@ fn test_list_json_output() {
 #[test]
 fn test_get_json_global_flag() {
     // --json as a global flag before the subcommand should also work
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     let output = cmd.args(["--json", "get"]).assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -84,7 +84,7 @@ fn test_get_json_global_flag() {
 
 #[test]
 fn test_help_flag_shows_usage() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.arg("--help")
         .assert()
         .success()
@@ -93,7 +93,7 @@ fn test_help_flag_shows_usage() {
 
 #[test]
 fn diagnose_help_documents_reverse_for_hostnames() {
-    Command::cargo_bin("ip-tools")
+    Command::cargo_bin("ip-x")
         .unwrap()
         .args(["diagnose", "--help"])
         .assert()
@@ -103,7 +103,7 @@ fn diagnose_help_documents_reverse_for_hostnames() {
 
 #[test]
 fn test_help_lists_diagnostic_subcommands() {
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.arg("--help").assert().success().stdout(
         contains("dns")
             .and(contains("tcp"))
@@ -122,7 +122,7 @@ fn test_each_diagnostic_subcommand_rejects_missing_target() {
     for sub in [
         "dns", "tcp", "tls", "http", "http2", "http3", "probe", "route", "diagnose",
     ] {
-        let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+        let mut cmd = Command::cargo_bin("ip-x").unwrap();
         cmd.arg(sub).assert().failure();
     }
 }
@@ -132,7 +132,7 @@ fn test_dns_literal_target_reports_the_address_itself() {
     // `dns 1.1.1.1` must not ask the resolver to look up a *name* "1.1.1.1."
     // (which answers "no records found"): an IP literal is already an address,
     // so its identity is reported directly and deterministically (no network).
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["dns", "1.1.1.1"])
         .assert()
         .success()
@@ -143,7 +143,7 @@ fn test_dns_literal_target_reports_the_address_itself() {
 fn test_dns_literal_target_with_strict_exits_zero() {
     // A literal target is trivially "resolved" (it is its own address), so
     // `--strict` must not treat it as a failed lookup.
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["dns", "1.1.1.1", "--strict"]).assert().success();
 }
 
@@ -151,7 +151,7 @@ fn test_dns_literal_target_with_strict_exits_zero() {
 fn test_dns_bracketed_ipv6_literal_reports_the_address_itself() {
     // Bracket-form IPv6 literals (`[::1]`, as accepted by target parsing) are
     // addresses too, not names to resolve.
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["dns", "[::1]"])
         .assert()
         .success()
@@ -163,7 +163,7 @@ fn test_targets_with_control_characters_are_rejected() {
     // `Target::parse` checks raw input before trimming, so a trailing tab must
     // not be silently normalized away by the CLI target list parser either.
     for target in ["127.0.0.1:1\t", "127.0.0.1:1\n", "exa\x1bmple.com"] {
-        let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+        let mut cmd = Command::cargo_bin("ip-x").unwrap();
         let output = cmd.args(["tcp", target, "--timeout", "100"]).assert().code(2);
         let stderr = String::from_utf8_lossy(&output.get_output().stderr);
         assert!(
@@ -181,7 +181,7 @@ fn test_dns_literal_forward_lookup_notes_an_ignored_resolver() {
     // (mirroring the `--count`-literal and `host:port`-port notes) must
     // surface on stderr while the forward lookup still succeeds, and stay
     // absent when no resolver is configured.
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["dns", "1.1.1.1", "--server", "127.0.0.1:53"])
         .assert()
         .success()
@@ -189,7 +189,7 @@ fn test_dns_literal_forward_lookup_notes_an_ignored_resolver() {
         .stderr(contains(
             "--server/--doh/--dot are ignored for an IP-literal forward lookup",
         ));
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.args(["dns", "1.1.1.1"])
         .assert()
         .success()
@@ -201,7 +201,7 @@ fn test_piped_human_output_has_no_ansi_escapes() {
     // assert_cmd pipes stdout, so this exercises the non-TTY gate: the human
     // renderer must color only for a terminal and never leak escapes into a
     // pipe (a failure token like "connection refused" would be red on a TTY).
-    let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+    let mut cmd = Command::cargo_bin("ip-x").unwrap();
     let output = cmd.args(["tcp", "127.0.0.1:1"]).assert().success();
     let stdout = String::from_utf8_lossy(&output.get_output().stdout);
     assert!(
@@ -222,7 +222,7 @@ fn test_json_and_csv_output_never_carry_ansi_escapes() {
         ("--json", vec!["tcp", "--json", "127.0.0.1:1"]),
         ("--csv", vec!["probe", "--csv", "--count", "1", "127.0.0.1:1"]),
     ] {
-        let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+        let mut cmd = Command::cargo_bin("ip-x").unwrap();
         let output = cmd.args(&args).assert().success();
         let stdout = String::from_utf8_lossy(&output.get_output().stdout);
         assert!(
@@ -239,7 +239,7 @@ fn completions_subcommand_generates_for_each_supported_shell() {
     // is driven off the live clap tree so a new flag/subcommand shows up
     // automatically. Missing or unknown shells are clean errors.
     for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
-        let out = Command::cargo_bin("ip-tools")
+        let out = Command::cargo_bin("ip-x")
             .unwrap()
             .args(["completions", shell])
             .output()
@@ -259,12 +259,12 @@ fn completions_subcommand_generates_for_each_supported_shell() {
             assert!(text.contains(sub), "{shell} completions must name the {sub} subcommand");
         }
     }
-    Command::cargo_bin("ip-tools")
+    Command::cargo_bin("ip-x")
         .unwrap()
         .arg("completions")
         .assert()
         .failure();
-    Command::cargo_bin("ip-tools")
+    Command::cargo_bin("ip-x")
         .unwrap()
         .args(["completions", "tcsh"])
         .assert()
@@ -277,7 +277,7 @@ fn completions_rejects_json_output_flag() {
         vec!["completions", "bash", "--json"],
         vec!["--json", "completions", "bash"],
     ] {
-        Command::cargo_bin("ip-tools")
+        Command::cargo_bin("ip-x")
             .unwrap()
             .args(args)
             .assert()
@@ -295,7 +295,7 @@ fn completions_output_survives_an_early_closing_pipe() {
     use std::io::Read;
     // powershell generates the largest script (~38 KiB), keeping the child
     // likely to still be writing when the read end is closed.
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ip-tools"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ip-x"));
     command
         .args(["completions", "powershell"])
         .stdout(std::process::Stdio::piped())

@@ -11,8 +11,8 @@ fn http_cli_strict_counts_an_incomplete_body_as_failure() {
     let udp = fixture.udp_addr().to_string();
 
     for (cmd, addr) in [("http", &tcp), ("http2", &tcp), ("http3", &udp)] {
-        let output = Command::cargo_bin("ip-tools")
-            .expect("ip-tools binary")
+        let output = Command::cargo_bin("ip-x")
+            .expect("ip-x binary")
             .args([
                 cmd,
                 addr,
@@ -36,8 +36,8 @@ fn http_cli_strict_counts_an_incomplete_body_as_failure() {
         );
     }
 
-    let output = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let output = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &tcp,
@@ -54,8 +54,8 @@ fn http_cli_strict_counts_an_incomplete_body_as_failure() {
         "an incomplete body is still an exit-0 observation without --strict"
     );
 
-    let output = Command::cargo_bin("ip-tools")
-        .expect("ip-tools binary")
+    let output = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
         .args([
             "http",
             &tcp,
@@ -415,7 +415,7 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
     assert!(!obs.success, "black-holed TLS must not succeed: {obs:?}");
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::Timeout),
+        Some(ip_x::FailureKind::Timeout),
         "expected a TLS handshake timeout: {obs:?}"
     );
     assert!(
@@ -426,14 +426,14 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
     let obs = http::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::Timeout),
+        Some(ip_x::FailureKind::Timeout),
         "an h1-over-TLS handshake stall is a Timeout attributable to the TLS stage: {obs:?}"
     );
 
     let obs = http2::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::Timeout),
+        Some(ip_x::FailureKind::Timeout),
         "an h2-over-TLS handshake stall is a Timeout attributable to the TLS stage: {obs:?}"
     );
     assert!(
@@ -442,6 +442,84 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
     );
 
     held.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn diagnose_repeat_phase_honors_zero_body_cap_on_stalled_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _peer)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 1024];
+                let Ok(n) = stream.read(&mut request).await else {
+                    return;
+                };
+                if n == 0 || !request[..n].starts_with(b"GET ") {
+                    return;
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nabc")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+        }
+    });
+
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
+        .args([
+            "diagnose",
+            &addr.to_string(),
+            "--plain",
+            "--max-body-bytes",
+            "0",
+            "--count",
+            "2",
+            "--timeout",
+            "300",
+            "--json",
+        ])
+        .output()
+        .expect("run diagnose");
+    assert!(
+        out.status.success(),
+        "header-only diagnose should succeed: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("diagnose JSON");
+    let report = &parsed["targets"][0];
+    assert!(report["error"].is_null(), "target must resolve: {report}");
+    let http = report["http"].as_array().expect("http observations");
+    assert_eq!(http.len(), 1, "plain diagnose probes HTTP/1.1 only: {http:?}");
+    assert_eq!(http[0]["status"], 200);
+    assert_eq!(http[0]["body_bytes"], 0);
+    assert_eq!(
+        http[0]["body_capped"], true,
+        "header-only on a body-bearing response is capped at zero"
+    );
+    let probes = report["probes"].as_array().expect("repeat probes");
+    assert_eq!(probes.len(), 2, "TCP and HTTP repeat probes: {probes:?}");
+    for probe in probes {
+        assert_eq!(probe["attempts"], 2, "{probe}");
+        assert_eq!(
+            probe["successes"], 2,
+            "repeat phase must honor header-only cap: {probe}"
+        );
+        assert_eq!(probe["failures"], 0, "{probe}");
+    }
+    assert!(
+        report["diagnoses"]
+            .as_array()
+            .is_some_and(|diagnoses| diagnoses.iter().all(|d| d["category"] == "healthy")),
+        "no repeat anomaly should be fabricated: {}",
+        report["diagnoses"]
+    );
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,7 +546,7 @@ async fn tls_probe_against_a_cleartext_http_port_names_the_plaintext_hint() {
     );
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::TlsHandshake),
+        Some(ip_x::FailureKind::TlsHandshake),
         "a cleartext peer is a TLS-layer failure: {obs:?}"
     );
     server.abort();

@@ -1,4 +1,4 @@
-use super::aggregate_runs;
+use super::{TracerouteConfig, aggregate_runs, traceroute_repeat};
 use crate::RouteHop;
 
 fn hop(ttl: u8, addr: Option<&str>, rtt_ms: Option<u64>, lost: bool) -> RouteHop {
@@ -82,4 +82,11 @@ fn runs_with_different_hop_sets_union_by_ttl() {
     assert_eq!(rep.hops.len(), 2, "both hops are in the union");
     assert_eq!(rep.hops[0].answered, 2);
     assert_eq!(rep.hops[1].answered, 1, "hop 2 only answered in the first run");
+}
+
+#[test]
+fn traceroute_repeat_rejects_zero_runs() {
+    let err = traceroute_repeat("127.0.0.1".parse().unwrap(), TracerouteConfig::default(), 0)
+        .expect_err("zero runs must be rejected");
+    assert!(err.contains("at least 1"), "{err}");
 }

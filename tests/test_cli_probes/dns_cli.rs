@@ -1,6 +1,28 @@
 use crate::common::*;
 
 #[test]
+fn dns_cli_rejects_unusable_record_types_for_ip_literals() {
+    for rt in ["MX", "CNAME", "TXT", "SOA"] {
+        cmd()
+            .args(["dns", "127.0.0.1", "--record-type", rt])
+            .assert()
+            .failure()
+            .code(2)
+            .stderr(contains("cannot be used with IP-literal"));
+    }
+    let out = stdout(
+        &cmd()
+            .args(["dns", "127.0.0.1", "--record-type", "A"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.contains("127.0.0.1"),
+        "literal A record must remain available: {out}"
+    );
+}
+
+#[test]
 fn dns_cli_runs_a_and_aaaa_lookups_concurrently() {
     let server = barrier_dns_server(&["192.0.2.53"], &["2001:db8::53"]);
     let out = stdout(

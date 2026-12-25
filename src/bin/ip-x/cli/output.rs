@@ -1,4 +1,4 @@
-use ip_tools::model::{FailureCount, LatencySummary};
+use ip_x::model::{FailureCount, LatencySummary};
 
 pub(super) const JSON_SCHEMA_VERSION: u32 = 1;
 
@@ -21,6 +21,8 @@ impl<'a, T> JsonEnvelope<'a, T> {
 pub(super) struct JsonTarget<'a, T> {
     pub target: &'a str,
     pub results: &'a [T],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
 }
 
 struct PipeTolerant(std::io::Stdout);
@@ -41,7 +43,7 @@ impl std::io::Write for PipeTolerant {
 }
 
 pub(super) fn print_json<T: serde::Serialize>(value: &T) -> bool {
-    match ip_tools::report::to_json(value) {
+    match ip_x::report::to_json(value) {
         Ok(json) => print_stdout(&format!("{json}\n")),
         Err(e) => {
             eprintln!("Error: failed to serialize JSON report: {e}");
@@ -64,6 +66,25 @@ pub(super) fn print_stdout(s: &str) -> bool {
 
 pub(super) fn opt_u64(value: Option<u64>) -> String {
     value.map_or_else(String::new, |n| n.to_string())
+}
+
+/// Append the trailing `error` column to a rendered observation row.
+pub(super) fn push_csv_error(out: &mut String, error: Option<&str>) {
+    out.push(',');
+    if let Some(error) = error {
+        out.push_str(&csv_field(error));
+    }
+}
+
+/// Emit a row for a target that produced no address, leaving observation
+/// columns empty and placing the resolution/scope failure in `error`.
+pub(super) fn push_csv_unresolved_row(out: &mut String, host: &str, empty_columns: usize, error: &str) {
+    out.push_str(&csv_field(host));
+    for _ in 0..=empty_columns {
+        out.push(',');
+    }
+    out.push_str(&csv_field(error));
+    out.push('\n');
 }
 
 pub(super) fn push_latency_csv(out: &mut String, latency: &LatencySummary) {
@@ -91,7 +112,7 @@ pub(super) fn failure_counts_csv(counts: &[FailureCount]) -> String {
 }
 
 pub(super) fn csv_field(value: &str) -> String {
-    use ip_tools::text::is_unsafe_format_char;
+    use ip_x::text::is_unsafe_format_char;
     use std::fmt::Write as _;
     let mut cleaned = String::with_capacity(value.len() + 1);
     if value
@@ -153,7 +174,7 @@ mod tests {
 
     #[test]
     fn latency_and_failure_helpers_keep_csv_columns_aligned() {
-        use ip_tools::model::{FailureCount, FailureKind, LatencyStats};
+        use ip_x::model::{FailureCount, FailureKind, LatencyStats};
         let mut stats = LatencyStats::default();
         stats.push(3);
         stats.push(9);
