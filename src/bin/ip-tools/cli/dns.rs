@@ -1,6 +1,8 @@
 //! `dns` subcommand handler.
 
-use super::{parallel_map, parse_custom_servers, print_stdout};
+use super::output::{csv_field, opt_u64, print_stdout};
+use super::parallel::{note_concurrency_cap, parallel_map};
+use super::parse_custom_servers;
 use clap::ArgMatches;
 use ip_tools::dns::{DnsClient, aggregate_repeat};
 use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, ResolverKind};
@@ -74,7 +76,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // `--concurrency` parallelizes a multi-target DNS health sweep (default 1
     // preserves the original sequential ordering/semantics).
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
-    super::note_concurrency_cap(sub_m);
+    note_concurrency_cap(sub_m);
 
     // `--record-type` requests one specific type; `--ipv4`/`--ipv6` restrict
     // to A-only / AAAA-only; else both A and AAAA (the historical default).
@@ -447,11 +449,11 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
                 out.push(',');
                 let _ = write!(out, "{:.4}", r.success_rate);
                 out.push(',');
-                out.push_str(&opt64(r.latency.p50));
+                out.push_str(&opt_u64(r.latency.p50));
                 out.push(',');
-                out.push_str(&opt64(r.latency.p95));
+                out.push_str(&opt_u64(r.latency.p95));
                 out.push(',');
-                out.push_str(&opt64(r.latency.max));
+                out.push_str(&opt_u64(r.latency.max));
                 out.push(',');
                 out.push_str(&r.failures.to_string());
                 out.push(',');
@@ -471,11 +473,11 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
                 out.push(',');
                 out.push_str(if obs.error.is_none() { "1.0000" } else { "0.0000" });
                 out.push(',');
-                out.push_str(&opt64(obs.latency_ms));
+                out.push_str(&opt_u64(obs.latency_ms));
                 out.push(',');
-                out.push_str(&opt64(obs.latency_ms));
+                out.push_str(&opt_u64(obs.latency_ms));
                 out.push(',');
-                out.push_str(&opt64(obs.latency_ms));
+                out.push_str(&opt_u64(obs.latency_ms));
                 out.push(',');
                 out.push(if obs.error.is_some() { '1' } else { '0' });
                 out.push(',');
@@ -489,14 +491,6 @@ fn render_dns_csv(outputs: &[TargetDns]) -> String {
     }
     out
 }
-
-/// Format an optional millisecond value as an empty field or its value.
-fn opt64(v: Option<u64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// Quote a CSV field when it contains a comma, quote, or newline (RFC 4180).
-use super::csv_field;
 
 /// Observations for an IP-literal target: the literal is its own record for
 /// the matching address family and an empty (no-records) observation for the

@@ -71,9 +71,12 @@ pub(super) fn filtering_rules(input: &DiagnosticInput, dns_disagreement: bool, o
     let has_quic_only = input.http.iter().any(|h| {
         h.protocol.as_deref() == Some("HTTP/3")
             && h.tls.is_none()
-            && h.failure
-                .as_ref()
-                .is_some_and(|e| !matches!(e.kind, FailureKind::Protocol | FailureKind::Other))
+            && h.failure.as_ref().is_some_and(|e| {
+                !matches!(
+                    e.kind,
+                    FailureKind::Protocol | FailureKind::Other | FailureKind::TlsHandshake | FailureKind::Certificate
+                )
+            })
     }) && !input
         .http
         .iter()
@@ -296,6 +299,30 @@ mod tests {
         let lows = filtering(false, &tcp, &[], &http, &[]);
         assert_eq!(lows.len(), 1);
         assert_eq!(lows[0], Confidence::Low);
+    }
+
+    #[test]
+    fn quic_tls_and_certificate_rejections_are_not_quic_only_signals() {
+        // A pre-handshake TLS/certificate failure on HTTP/3 is a TLS-layer
+        // problem, not evidence that UDP/QUIC is filtered. It must not stack
+        // with an unrelated reset to cross the two-signal filtering bar.
+        for (label, kind) in [
+            ("certificate", FailureKind::Certificate),
+            ("tls handshake", FailureKind::TlsHandshake),
+        ] {
+            let tcp = [tcp("1.1.1.1:443", false, FailureKind::ConnectionReset)];
+            let mut h3 = http("1.1.1.1:443", "HTTP/3", true);
+            h3.failure = Some(ProbeError {
+                kind,
+                message: format!("{label} rejected"),
+            });
+            let http = [http("1.1.1.1:443", "HTTP/1.1", false), h3];
+            let lows = filtering(false, &tcp, &[], &http, &[]);
+            assert!(
+                lows.is_empty(),
+                "a {label} failure must not count as QUIC-only filtering: {lows:?}"
+            );
+        }
     }
 
     #[test]

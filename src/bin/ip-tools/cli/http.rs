@@ -1,5 +1,7 @@
 //! `http` subcommand handler (HTTP/1.1).
 
+use super::http_args::{HttpProbeArgs, parse_http_probe_args};
+use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::http as ip_http;
@@ -21,27 +23,21 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
     if let Some(code) = super::check_plain_insecure(sub_m) {
         return code;
     }
-    let method = sub_m.get_one::<String>("method").expect("method has default").clone();
-    let path = sub_m.get_one::<String>("path").expect("path has default").clone();
     let plain = sub_m.get_flag("plain");
-    let insecure = sub_m.get_flag("insecure");
-    let protocol = super::parse_tls_protocol(sub_m);
-    let expect_check = match super::parse_expectation(sub_m) {
-        Ok(e) => expect_check(e),
+    let HttpProbeArgs {
+        method,
+        path,
+        headers,
+        body,
+        output_body,
+        max_body_bytes,
+        expect_check,
+        insecure,
+        tls_protocol,
+    } = match parse_http_probe_args(sub_m, false) {
+        Ok(args) => args,
         Err(e) => return super::usage_error(e),
     };
-    let headers = match super::parse_custom_headers(sub_m) {
-        Ok(v) => v,
-        Err(e) => return super::usage_error(e),
-    };
-    let body = match super::parse_body(sub_m) {
-        Ok(b) => b,
-        Err(e) => return super::usage_error(e),
-    };
-    let output_body = sub_m.try_get_one::<String>("output-body").ok().flatten().cloned();
-    let max_body_bytes = *sub_m
-        .get_one::<u64>("max-body-bytes")
-        .expect("max-body-bytes has default");
     // A cleartext run has no TLS layer at all, so its block is headed `HTTP`
     // rather than `HTTPS` — the observations alone cannot signal this (a
     // failed TLS handshake also leaves `tls: None`), so the renderer is
@@ -88,7 +84,7 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
                             &header_refs,
                             body.as_deref(),
                             timeout,
-                            protocol,
+                            tls_protocol,
                             max_body_bytes,
                             output,
                         )
@@ -102,7 +98,7 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
                             &header_refs,
                             body.as_deref(),
                             timeout,
-                            protocol,
+                            tls_protocol,
                             max_body_bytes,
                             output,
                         )
@@ -164,15 +160,15 @@ pub(super) fn render_http_csv(per_target: &[(String, Vec<HttpObservation>)]) -> 
             out.push(',');
             out.push_str(&csv_field(o.protocol.as_deref().unwrap_or("")));
             out.push(',');
-            out.push_str(&csv_field(&opt(o.status.map(u64::from))));
+            out.push_str(&csv_field(&opt_u64(o.status.map(u64::from))));
             out.push(',');
             out.push_str(&csv_field(o.location.as_deref().unwrap_or("")));
             out.push(',');
-            out.push_str(&csv_field(&opt(o.body_bytes)));
+            out.push_str(&csv_field(&opt_u64(o.body_bytes)));
             out.push(',');
-            out.push_str(&csv_field(&opt(o.ttfb_ms)));
+            out.push_str(&csv_field(&opt_u64(o.ttfb_ms)));
             out.push(',');
-            out.push_str(&csv_field(&opt(o.latency_ms)));
+            out.push_str(&csv_field(&opt_u64(o.latency_ms)));
             out.push(',');
             out.push_str(&csv_field(presented_sni));
             out.push(',');
@@ -263,13 +259,6 @@ fn curated_headers_csv(headers: &[(String, String)]) -> String {
     }
     parts.join("; ")
 }
-
-fn opt(v: Option<u64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// Quote a CSV field when it contains a comma, quote, or newline (RFC 4180).
-use super::csv_field;
 
 #[cfg(test)]
 mod tests {

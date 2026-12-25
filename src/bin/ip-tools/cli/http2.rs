@@ -1,5 +1,6 @@
 //! `http2` subcommand handler.
 
+use super::http_args::{HttpProbeArgs, parse_http_probe_args};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::http2 as ip_http2;
@@ -17,29 +18,20 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
     if let Err(e) = super::check_stdin_conflict(sub_m) {
         return super::usage_error(e);
     }
-    let method = sub_m.get_one::<String>("method").expect("method has default").clone();
-    let path = sub_m.get_one::<String>("path").expect("path has default").clone();
-    let insecure = sub_m.get_flag("insecure");
-    let protocol = super::parse_tls_protocol(sub_m);
-    let expect_check = match super::parse_expectation(sub_m) {
-        Ok(e) => super::http::expect_check(e),
+    let HttpProbeArgs {
+        method,
+        path,
+        headers,
+        body,
+        output_body,
+        max_body_bytes,
+        expect_check,
+        insecure,
+        tls_protocol,
+    } = match parse_http_probe_args(sub_m, true) {
+        Ok(args) => args,
         Err(e) => return super::usage_error(e),
     };
-    let headers = match super::parse_custom_headers(sub_m) {
-        Ok(v) => v,
-        Err(e) => return super::usage_error(e),
-    };
-    if let Err(e) = ip_tools::http::validate_h2_h3_request_headers(&headers) {
-        return super::usage_error(e);
-    }
-    let body = match super::parse_body(sub_m) {
-        Ok(b) => b,
-        Err(e) => return super::usage_error(e),
-    };
-    let output_body = sub_m.try_get_one::<String>("output-body").ok().flatten().cloned();
-    let max_body_bytes = *sub_m
-        .get_one::<u64>("max-body-bytes")
-        .expect("max-body-bytes has default");
     run_probe_flow(
         sub_m,
         ProbeFlowConfig {
@@ -68,7 +60,7 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
                             &header_refs,
                             body.as_deref(),
                             timeout,
-                            protocol,
+                            tls_protocol,
                             max_body_bytes,
                             output,
                         )
@@ -82,7 +74,7 @@ pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
                             &header_refs,
                             body.as_deref(),
                             timeout,
-                            protocol,
+                            tls_protocol,
                             max_body_bytes,
                             output,
                         )

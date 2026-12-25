@@ -1,6 +1,7 @@
 //! `diagnose` subcommand handler.
 
-use super::{parallel_map, parallel_map_with_limit, print_stdout};
+use super::output::{csv_field, print_stdout};
+use super::parallel::{note_concurrency_cap, parallel_map, parallel_map_with_limit, shared_semaphore};
 use clap::ArgMatches;
 use ip_tools::diagnostics::{DiagnosticInput, diagnose};
 use ip_tools::dns::DnsClient;
@@ -89,7 +90,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         .expect("max-body-bytes has default");
     let timeout_ms = *sub_m.get_one::<u64>("timeout").expect("timeout has default");
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
-    super::note_concurrency_cap(sub_m);
+    note_concurrency_cap(sub_m);
     let timeout = Duration::from_millis(timeout_ms);
 
     // `--ipv4`/`--ipv6` scope the whole pipeline to one address family (parity
@@ -170,7 +171,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // phase across all targets draws from this shared pool; a target task
     // never holds an inner permit across its own inner phases, so there is no
     // nested-permit deadlock.
-    let probe_limit = super::shared_semaphore(concurrency);
+    let probe_limit = shared_semaphore(concurrency);
     // Build the resolver pools once for the whole sweep (same rationale as
     // the probe commands): system config and custom resolvers are shared by
     // every target instead of being rebuilt per host.
@@ -619,10 +620,6 @@ impl DiagnoseReport {
         out
     }
 }
-
-/// Escape a single CSV field: quote it when it contains a comma, quote, or
-/// newline, doubling embedded quotes (RFC 4180).
-use super::csv_field;
 
 /// Render every diagnosis across every report as CSV rows: a header line then
 /// one `host,severity,category,confidence,summary,evidence,possible_causes`

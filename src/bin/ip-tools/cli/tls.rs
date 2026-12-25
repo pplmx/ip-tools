@@ -1,5 +1,6 @@
 //! `tls` subcommand handler.
 
+use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::model::TlsObservation;
@@ -80,7 +81,7 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
                 None => "",
             });
             out.push(',');
-            out.push_str(&csv_field(&opt(o.latency_ms)));
+            out.push_str(&csv_field(&opt_u64(o.latency_ms)));
             out.push(',');
             out.push_str(&csv_field(
                 &o.failure.as_ref().map_or_else(String::new, |e| e.kind.to_string()),
@@ -90,13 +91,6 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
     }
     out
 }
-
-fn opt(v: Option<u64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// Quote a CSV field when it contains a comma, quote, or newline (RFC 4180).
-use super::csv_field;
 
 #[cfg(test)]
 mod tests {

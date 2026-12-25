@@ -570,9 +570,6 @@ const DOH_MAX_BODY: usize = 64 * 1024;
 /// `endpoint` is an `https://` URL like `https://cloudflare-dns.com/dns-query`;
 /// `insecure` skips certificate validation (needed for `IP`-literal endpoints
 /// whose cert is issued to the hostname, e.g. `https://1.1.1.1/dns-query`).
-#[must_use]
-// Sequential probe pipeline (TLS -> HTTP -> body -> parse) is clearer inline.
-#[allow(clippy::too_many_lines)]
 ///
 /// # Examples
 ///
@@ -593,6 +590,9 @@ const DOH_MAX_BODY: usize = 64 * 1024;
 /// println!("addresses: {:?}", obs.records);
 /// # });
 /// ```
+// Sequential probe pipeline (TLS -> HTTP -> body -> parse) is clearer inline.
+#[allow(clippy::too_many_lines)]
+#[must_use]
 pub async fn doh_query(
     endpoint: &str,
     host: &str,
@@ -809,8 +809,6 @@ pub async fn doh_query(
 ///
 /// `endpoint` is a `host[:port]` like `1.1.1.1` (port defaults to 853);
 /// `insecure` skips certificate validation.
-#[must_use]
-#[allow(clippy::too_many_lines)]
 ///
 /// # Examples
 ///
@@ -831,6 +829,8 @@ pub async fn doh_query(
 /// println!("addresses: {:?}", obs.records);
 /// # });
 /// ```
+#[allow(clippy::too_many_lines)]
+#[must_use]
 pub async fn dot_query(
     endpoint: &str,
     host: &str,

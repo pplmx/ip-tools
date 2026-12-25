@@ -1,6 +1,7 @@
 //! `route` subcommand handler.
 
-use super::{DEFAULT_PORT, print_stdout, resolve_for_tcp_servers};
+use super::output::{csv_field, opt_u64, print_stdout};
+use super::{DEFAULT_PORT, resolve_for_tcp_servers};
 use clap::ArgMatches;
 use ip_tools::RouteHop;
 use ip_tools::RouteRepeat;
@@ -265,7 +266,7 @@ fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
         out.push_str(&csv_field(&hop_addrs(h)));
         out.push(',');
         for rtt in [h.rtt.min, h.rtt.p50, h.rtt.max] {
-            out.push_str(&csv_field(&rtt.map_or_else(String::new, |ms| ms.to_string())));
+            out.push_str(&csv_field(&opt_u64(rtt)));
             out.push(',');
         }
         out.push_str(&h.answered.to_string());
@@ -294,9 +295,7 @@ fn render_route_csv(hops: &[RouteHop]) -> String {
         out.push(',');
         out.push_str(&csv_field(h.addr.map_or_else(String::new, |a| a.to_string()).as_str()));
         out.push(',');
-        out.push_str(&csv_field(
-            h.rtt_ms.map_or_else(String::new, |ms| ms.to_string()).as_str(),
-        ));
+        out.push_str(&csv_field(&opt_u64(h.rtt_ms)));
         out.push(',');
         out.push_str(if h.lost { "1" } else { "0" });
         out.push('\n');
@@ -304,11 +303,8 @@ fn render_route_csv(hops: &[RouteHop]) -> String {
     out
 }
 
-use super::csv_field;
-
 #[cfg(test)]
 mod tests {
-    use super::csv_field;
     use super::*;
     use ip_tools::LatencyStats;
 

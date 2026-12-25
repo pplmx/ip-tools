@@ -1,5 +1,6 @@
 //! `probe` subcommand handler (repeated TCP/HTTP probing).
 
+use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::model::ProbeResult;
@@ -361,21 +362,21 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
             out.push(',');
             let _ = write!(out, "{:.4}", r.success_rate);
             out.push(',');
-            out.push_str(&opt64(r.latency.p50));
+            out.push_str(&opt_u64(r.latency.p50));
             out.push(',');
-            out.push_str(&opt64(r.latency.p95));
+            out.push_str(&opt_u64(r.latency.p95));
             out.push(',');
-            out.push_str(&opt64(r.latency.max));
+            out.push_str(&opt_u64(r.latency.max));
             out.push(',');
-            out.push_str(&opt64(r.latency.jitter));
+            out.push_str(&opt_u64(r.latency.jitter));
             out.push(',');
             // Server-response latency (HTTP repeats only): TTFB percentiles,
             // empty for the tcp/tls transport repeats.
-            out.push_str(&opt64(r.ttfb.p50));
+            out.push_str(&opt_u64(r.ttfb.p50));
             out.push(',');
-            out.push_str(&opt64(r.ttfb.p95));
+            out.push_str(&opt_u64(r.ttfb.p95));
             out.push(',');
-            out.push_str(&opt64(r.ttfb.max));
+            out.push_str(&opt_u64(r.ttfb.max));
             out.push(',');
             out.push_str(&r.failures.to_string());
             out.push(',');
@@ -397,14 +398,6 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
     }
     out
 }
-
-/// Format an optional millisecond value as an empty field or its value.
-fn opt64(v: Option<u64>) -> String {
-    v.map_or_else(String::new, |x| x.to_string())
-}
-
-/// Quote a CSV field when it contains a comma, quote, or newline (RFC 4180).
-use super::csv_field;
 
 #[cfg(test)]
 mod tests {

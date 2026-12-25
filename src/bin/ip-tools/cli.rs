@@ -9,6 +9,9 @@ mod dns;
 mod http;
 mod http2;
 mod http3;
+mod http_args;
+mod output;
+mod parallel;
 mod probe;
 mod progress;
 mod route;
@@ -23,15 +26,14 @@ use ip_tools::style::Style;
 use ip_tools::target::{Target, strip_host_brackets};
 use ip_tools::text::escape_control_chars;
 use ip_tools::{get_local_ip, list_net_ifs};
+use output::print_stdout;
+use parallel::{note_concurrency_cap, parallel_map_with_limit, shared_semaphore};
 use progress::Progress;
 use serde::Serialize;
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Hard upper bound on concurrency to avoid resource exhaustion.
-const MAX_CONCURRENCY: usize = 256;
 /// Upper bound on `--timeout` (24 hours). A larger value is an almost
 /// certainly mistaken unit (e.g. passing nanoseconds) and can overflow
 /// deadline arithmetic on some platforms.
@@ -291,51 +293,6 @@ fn completions_subcommand() -> Command {
                 .value_parser(clap::value_parser!(clap_complete::Shell))
                 .help("which shell to generate completions for"),
         )
-}
-
-/// An `io::Write` that treats a closed pipe (`completions zsh | head`, a pager)
-/// as success. Rust ignores `SIGPIPE` and surfaces `EPIPE` as an error, and
-/// panicking on a downstream consumer closing early is the worst exit for
-/// output that is, by definition, disposable shell script.
-struct PipeTolerant(std::io::Stdout);
-
-impl std::io::Write for PipeTolerant {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.write(buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(buf.len()),
-            other => other,
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self.0.flush() {
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-            other => other,
-        }
-    }
-}
-
-/// Write a report to stdout treating a closed pipe (`tcp -L | head`, a pager)
-/// as success — the universal form of the [`PipeTolerant`] rule above: Rust
-/// ignores `SIGPIPE` and surfaces `EPIPE` as an error, so a report piped into
-/// `head`/`jq`/a pager that closes early would otherwise panic with a
-/// backtrace and exit 101, the worst exit for output that is, by definition,
-/// disposable shell script.
-///
-/// A *genuine* write failure (ENOSPC redirecting to a full disk, an `EIO`) is
-/// the opposite case: the report is lost, and returning success would be a
-/// false green for a capture-enabled health check. Returns `false` (having
-/// printed the reason to stderr) on any non-EPIPE error so the caller turns
-/// it into exit 1.
-pub fn print_stdout(s: &str) -> bool {
-    use std::io::Write as _;
-    let mut out = PipeTolerant(std::io::stdout());
-    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("Error: failed to write report to stdout: {e}");
-            false
-        }
-    }
 }
 
 /// Render the `completions` output to stdout from the live [`build_command`]
@@ -684,7 +641,12 @@ fn tls_version_arg() -> Arg {
 
 /// Map the `--tls-version` CLI value to a [`ip_tools::tls::TlsProtocol`].
 pub fn parse_tls_protocol(sub_m: &ArgMatches) -> ip_tools::tls::TlsProtocol {
-    match sub_m.get_one::<String>("tls-version").map(String::as_str) {
+    match sub_m
+        .try_get_one::<String>("tls-version")
+        .ok()
+        .flatten()
+        .map(String::as_str)
+    {
         Some("1.2") => ip_tools::tls::TlsProtocol::Tls12,
         Some("1.3") => ip_tools::tls::TlsProtocol::Tls13,
         _ => ip_tools::tls::TlsProtocol::Auto,
@@ -1119,9 +1081,15 @@ fn dispatch(app_m: &ArgMatches) -> ExitCode {
         Some(("get", sub_m)) => handle_get(sub_m),
         Some(("list", sub_m)) => handle_list(sub_m),
         Some(("completions", sub_m)) => handle_completions(sub_m),
-        Some((name @ ("dns" | "tcp" | "tls" | "http" | "http2" | "http3" | "probe" | "route" | "diagnose"), sub_m)) => {
-            run_tokio(name, sub_m, style)
-        }
+        Some(("dns", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(dns::run_dns(sub_m, style))),
+        Some(("tcp", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(tcp::run_tcp(sub_m, style))),
+        Some(("tls", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(tls::run_tls(sub_m, style))),
+        Some(("http", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http::run_http(sub_m, style))),
+        Some(("http2", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http2::run_http2(sub_m, style))),
+        Some(("http3", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http3::run_http3(sub_m, style))),
+        Some(("probe", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(probe::run_probe(sub_m, style))),
+        Some(("route", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(route::run_route(sub_m, style))),
+        Some(("diagnose", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(diagnose::run_diagnose(sub_m, style))),
         _ => {
             eprintln!("Error: unknown subcommand");
             ExitCode::FAILURE
@@ -1130,7 +1098,10 @@ fn dispatch(app_m: &ArgMatches) -> ExitCode {
 }
 
 /// Build a Tokio runtime and run the given async subcommand handler.
-fn run_tokio(name: &str, sub_m: &ArgMatches, style: Style) -> ExitCode {
+fn run_tokio<F>(sub_m: &ArgMatches, handler: F) -> ExitCode
+where
+    F: FnOnce(&tokio::runtime::Runtime) -> ExitCode,
+{
     // Reject --json/--csv before any handler reads stdin or validates
     // subcommand-specific input, so the conflict always takes the same exit-2
     // path regardless of which flags are malformed.
@@ -1145,18 +1116,7 @@ fn run_tokio(name: &str, sub_m: &ArgMatches, style: Style) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match name {
-        "dns" => rt.block_on(dns::run_dns(sub_m, style)),
-        "tcp" => rt.block_on(tcp::run_tcp(sub_m, style)),
-        "tls" => rt.block_on(tls::run_tls(sub_m, style)),
-        "http" => rt.block_on(http::run_http(sub_m, style)),
-        "http2" => rt.block_on(http2::run_http2(sub_m, style)),
-        "http3" => rt.block_on(http3::run_http3(sub_m, style)),
-        "probe" => rt.block_on(probe::run_probe(sub_m, style)),
-        "route" => rt.block_on(route::run_route(sub_m, style)),
-        "diagnose" => rt.block_on(diagnose::run_diagnose(sub_m, style)),
-        _ => unreachable!(),
-    }
+    handler(&rt)
 }
 
 /// Shared pipeline for the per-address probe subcommands (`tcp`, `tls`,
@@ -1325,7 +1285,7 @@ where
     // resolver configuration and rebuilding pools per hostname. Constructed
     // only after all argument/target validation succeeds.
     let dns_client = std::sync::Arc::new(DnsClient::new(&servers, timeout, 1));
-    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.clamp(1, MAX_CONCURRENCY)));
+    let limit = shared_semaphore(concurrency);
     let target_count = targets.len();
     let progress = std::sync::Arc::new(Progress::new(target_count, sub_m.get_flag("no-color")));
     let progress_for_tasks = progress.clone();
@@ -1621,7 +1581,7 @@ fn handle_list(sub_m: &ArgMatches) -> ExitCode {
                 use std::fmt::Write as _;
                 let mut text = String::new();
                 for (name, ip) in &net_ifs {
-                    let _ = writeln!(text, "{name}: {ip}");
+                    let _ = writeln!(text, "{}: {ip}", escape_control_chars(name));
                 }
                 print_stdout(&text)
             };
@@ -1632,89 +1592,6 @@ fn handle_list(sub_m: &ArgMatches) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Print a stderr `Note:` when `--concurrency` exceeds the [`MAX_CONCURRENCY`]
-/// cap, so an operator who asked for parallelism 1000 is told the run actually
-/// uses 256 instead of discovering the clamp from a slower-than-expected
-/// sweep. Reads the value from `sub_m`; silent when the flag is absent or
-/// within the cap.
-pub fn note_concurrency_cap(sub_m: &ArgMatches) {
-    if let Some(concurrency) = sub_m.get_one::<usize>("concurrency")
-        && *concurrency > MAX_CONCURRENCY
-    {
-        eprintln!(
-            "Note: --concurrency {concurrency} is capped at {MAX_CONCURRENCY} (a hard bound against socket exhaustion)"
-        );
-    }
-}
-
-/// Apply `f` to `items` concurrently, bounded by `concurrency` (capped at
-/// [`MAX_CONCURRENCY`]).
-///
-/// A task that panics is reported on stderr and dropped: for a diagnostics
-/// tool, silently missing an address would make the report look complete when
-/// it is not. Well-behaved probe closures capture failures into observations,
-/// so this only fires on programming errors.
-pub async fn parallel_map<I, T, F, Fut>(items: Vec<I>, concurrency: usize, f: F) -> Vec<T>
-where
-    I: Send + 'static,
-    T: Send + 'static,
-    F: Fn(I) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = T> + Send + 'static,
-{
-    parallel_map_with_limit(items, shared_semaphore(concurrency), f).await
-}
-
-/// A [`Semaphore`] permitting `concurrency` concurrent jobs, clamped to
-/// `1..=MAX_CONCURRENCY` like [`parallel_map`]. Callers that run probe work
-/// from several `parallel_map` sites over the same sweep share **one** such
-/// semaphore through [`parallel_map_with_limit`], so `--concurrency N` is a
-/// true bound on concurrent probes rather than a per-site level (which would
-/// let a fleet sweep fan out to `N × sites` simultaneous sockets).
-#[must_use]
-pub fn shared_semaphore(concurrency: usize) -> std::sync::Arc<tokio::sync::Semaphore> {
-    std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.clamp(1, MAX_CONCURRENCY)))
-}
-
-/// Apply `f` to `items` concurrently, bounded by a caller-provided [`Semaphore`]
-/// instead of a fresh one. This is the concurrency primitive the probe sweep
-/// and the `diagnose` pipeline share across their two levels: the outer
-/// `parallel_map` bounds how many *targets* run at once, and every inner
-/// per-address `parallel_map` draws from this *same* limit — so
-/// `--concurrency N` is a true bound on concurrent probes, not a per-nesting
-/// level bound that would let a fleet sweep fan out to N × (addresses per
-/// target) simultaneous sockets.
-pub async fn parallel_map_with_limit<I, T, F, Fut>(
-    items: Vec<I>,
-    limit: std::sync::Arc<tokio::sync::Semaphore>,
-    f: F,
-) -> Vec<T>
-where
-    I: Send + 'static,
-    T: Send + 'static,
-    F: Fn(I) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = T> + Send + 'static,
-{
-    let f = std::sync::Arc::new(f);
-    let mut tasks = tokio::task::JoinSet::new();
-    for item in items {
-        let permit = limit.clone().acquire_owned().await.expect("semaphore not closed");
-        let f = std::sync::Arc::clone(&f);
-        tasks.spawn(async move {
-            let result = f(item).await;
-            drop(permit);
-            result
-        });
-    }
-    let mut out = Vec::with_capacity(tasks.len());
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(value) => out.push(value),
-            Err(err) => eprintln!("Error: a parallel probe task failed and its result was dropped: {err}"),
-        }
-    }
-    out
 }
 
 /// Result of resolving one target, including failures from explicitly
@@ -1950,48 +1827,6 @@ pub fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, Strin
     Ok(servers)
 }
 
-/// Quote a value for a CSV field per RFC 4180: quote when it contains a
-/// comma, quote, CR or LF, doubling embedded quotes. The CR case matters
-/// because Excel and Python's csv (unlike a naive line-splitter) treat a bare
-/// `\r` as a record terminator even when the field is not quoted — a
-/// server-controlled body snippet carrying a bare CR would otherwise split the
-/// row into two records.
-///
-/// Other control characters (ESC, TAB, NUL, C1, ...) are escaped to visible
-/// escapes so a hostile response body or header cannot inject ANSI sequences
-/// or corrupt a terminal when the CSV is viewed directly. CR/LF remain quoted
-/// verbatim because RFC 4180 allows multi-line cells. A text cell beginning
-/// with a spreadsheet formula sigil (`=`, `+`, `-`, `@`) is neutralized with
-/// a leading apostrophe so server-controlled bodies/headers cannot execute as
-/// formulas when the CSV is opened in Excel/Calc/Sheets.
-pub fn csv_field(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut cleaned = String::with_capacity(value.len() + 1);
-    if value.chars().next().is_some_and(|c| matches!(c, '=' | '+' | '-' | '@')) {
-        cleaned.push('\'');
-    }
-    let mut needs_quote = false;
-    for ch in value.chars() {
-        match ch {
-            ',' | '"' | '\r' | '\n' => {
-                needs_quote = true;
-                cleaned.push(ch);
-            }
-            '\x1b' => cleaned.push_str("\\x1b"),
-            '\t' => cleaned.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(cleaned, "\\x{:02x}", u32::from(c));
-            }
-            c => cleaned.push(c),
-        }
-    }
-    if needs_quote {
-        format!("\"{}\"", cleaned.replace('"', "\"\""))
-    } else {
-        cleaned
-    }
-}
-
 /// Whether `name` is a valid HTTP header name (RFC 7230 `token`).
 fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
@@ -2060,10 +1895,12 @@ fn parse_header_line(line: &str) -> Result<(String, String), String> {
 /// Append every non-empty header line of `text` (from a file or stdin) to
 /// `headers`, failing on a malformed line.
 fn push_header_lines(headers: &mut Vec<(String, String)>, text: &str, source: &str) -> Result<(), String> {
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.is_empty() {
-            headers.push(parse_header_line(line).map_err(|e| format!("{e} (from {source})"))?);
+    for raw_line in text.lines() {
+        if !raw_line.trim().is_empty() {
+            // Pass the untrimmed line: `parse_header_line` checks control
+            // bytes before trimming so a trailing VT/CR cannot be normalized
+            // away, while blank lines are still skipped.
+            headers.push(parse_header_line(raw_line).map_err(|e| format!("{e} (from {source})"))?);
         }
     }
     Ok(())
@@ -2299,6 +2136,8 @@ struct InterfaceOutput {
 
 #[cfg(test)]
 mod tests {
+    use super::output::csv_field;
+    use super::parallel::parallel_map;
     use super::*;
 
     #[tokio::test]
@@ -2609,6 +2448,13 @@ mod tests {
         assert!(err.contains("ASCII"), "non-ASCII header must fail clearly: {err}");
         // HTAB is the one legal sub-0x20 byte in a field value.
         assert_eq!(parse_header_line("x: a\tb").unwrap(), ("x".into(), "a\tb".into()));
+
+        let mut headers = Vec::new();
+        let err = push_header_lines(&mut headers, "x: a\x0b\n", "file").unwrap_err();
+        assert!(
+            err.contains("control character"),
+            "file lines must reject trailing VT: {err}"
+        );
     }
 
     #[test]

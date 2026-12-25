@@ -39,10 +39,11 @@ hickory-resolver = { version = "0.26.4", features = ["serde"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-libc = "0.2.192"
 local-ip-address = "0.6.15"
-quinn = { version = "0.11.12", features = ["rustls-ring", "log"] }
-rcgen = { version = "0.14", optional = true }
+# Our probes construct their own rustls root/insecure configs, so quinn's
+# platform-verifier and server-side bloom token log features are unnecessary.
+quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14.12", optional = true }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.16.0"
@@ -73,10 +74,15 @@ cast_lossless = "allow"
 # intact and silence the size-only pedantic lint.
 result_large_err = "allow"
 
+# `libc` is only used by the raw-ICMP route probe (Linux) and the raw errno
+# classifier (Linux/macOS); Windows uses hardcoded Winsock error codes.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2.192"
+
 [dev-dependencies]
-assert_cmd = "2"
-criterion = "0.8"
-predicates = "3.1"
+assert_cmd = "2.2.2"
+criterion = "0.8.2"
+predicates = "3.1.4"
 
 [profile.test]
 opt-level = 1
