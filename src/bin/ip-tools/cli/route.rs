@@ -40,19 +40,15 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // like `--timeout`/`--concurrency`) — no in-handler zero guard survives.
     // `--count` is additionally capped at `u16::MAX` because the per-hop
     // `answered` aggregate is a `u16` — a larger count would silently wrap a
-    // busy hop to "0 runs answered" (false 100% loss); that is a range bound,
-    // not a zero-input slip, so it stays an in-handler exit-1 error.
+    // busy hop to "0 runs answered" (false 100% loss); that range error takes
+    // the same exit-2 usage channel as clap's parse errors.
     if count > u16::MAX as usize {
-        eprintln!("Error: --count is at most 65535 for route (the per-hop aggregate is 16-bit)");
-        return ExitCode::FAILURE;
+        return super::usage_error("--count is at most 65535 for route (the per-hop aggregate is 16-bit)");
     }
 
     let target = match Target::parse(target_str, DEFAULT_PORT) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
 
     // Resolution is bounded by the user's `--timeout`, not the blanket

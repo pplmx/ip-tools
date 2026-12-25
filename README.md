@@ -858,13 +858,16 @@ diagnosis severity instead of every non-`Healthy` verdict — useful when Low
 notices such as a host that does not serve QUIC should not fail CI. It
 conflicts with `--strict`.
 
-Two cases exit `1` **even without `--strict`**, because the run could not
-complete at all: a target that produced no address to probe — the hostname
-did not resolve (or the `--ipv4`/`--ipv6` family scope emptied the pool) — and
-an empty target list. A run that completes (every address probed, even with
-refused/unreachable failures) stays `0`, so `--strict` remains the gate that
-turns failures into non-zero exits; the no-address exits are a fail-fast on a
-mis-targeted invocation, not a verdict about the destination.
+Exit codes are split by failure class: `0` means the run completed and no
+assertion/strict gate failed; `1` means a run/verdict failure (a target that
+produced no address to probe — hostname unresolved or emptied by the
+`--ipv4`/`--ipv6` scope — a route/traceroute runtime failure, report write
+failure, or a `--strict`/`--expect-*`/`--fail-on` violation); `2` means an
+invalid invocation — clap parse errors, malformed targets/headers/body/server
+values, an empty target list, unsupported record types/ranges, incompatible
+flags, or a conflicting `--json`/`--csv` combination. A run that completes
+(every address probed, even with refused/unreachable failures) stays `0`, so
+`--strict` remains the gate that turns failures into non-zero exits.
 
 For **assertions** — "exit non-zero unless the response is *exactly* the shape
 I expected" — the `--expect-*` gates take over: `--expect-status` /

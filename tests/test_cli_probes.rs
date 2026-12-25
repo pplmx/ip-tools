@@ -1471,7 +1471,7 @@ fn http2_and_http3_cli_reject_connection_specific_headers() {
                 .args([sub, "127.0.0.1:1", "--header", "connection: close", "--timeout", "100"])
                 .assert()
                 .failure()
-                .code(1),
+                .code(2),
         );
         assert!(
             err.contains("connection-specific request header"),
@@ -2002,6 +2002,39 @@ fn diagnose_fail_on_gates_diagnoses_by_severity() {
         .assert()
         .code(2)
         .stderr(contains("--fail-on"));
+}
+
+#[test]
+fn caller_usage_errors_share_the_exit_two_channel() {
+    let cases: &[&[&str]] = &[
+        &["http", "127.0.0.1", "--header", "bad"],
+        &["http", "127.0.0.1", "--plain", "--insecure", "--header", "bad"],
+        &["dns", "127.0.0.1", "--record-type", "BOGUS"],
+        &["route", "127.0.0.1", "--count", "65536"],
+        &["probe", "127.0.0.1", "--protocol", "tcp", "--sni", "example.com"],
+        &["tcp", "@/dev/null"],
+    ];
+    for args in cases {
+        cmd().args(*args).assert().code(2);
+    }
+    // Cheap flag-combination guards run before stdin/file target parsing.
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1",
+            "--plain",
+            "--insecure",
+            "--header",
+            "@/definitely/missing/headers",
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("--plain cannot be combined with --insecure"));
+    cmd()
+        .args(["dns", "--insecure", "@/definitely/missing/targets"])
+        .assert()
+        .code(2)
+        .stderr(contains("--insecure has no effect without --doh or --dot"));
 }
 
 #[test]

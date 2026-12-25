@@ -28,16 +28,18 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let timeout_ms = *sub_m.get_one::<u64>("timeout").expect("timeout has default");
     let timeout = Duration::from_millis(timeout_ms);
 
+    if sub_m.get_flag("insecure") && !super::has_encrypted_resolver(sub_m) {
+        return super::usage_error(
+            "--insecure has no effect without --doh or --dot (it only skips encrypted DNS endpoint certificate validation)",
+        );
+    }
+
     let targets = match super::parse_targets(sub_m) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     if targets.is_empty() {
-        eprintln!("Error: no targets to probe (the target list is empty)");
-        return ExitCode::FAILURE;
+        return super::usage_error("no targets to probe (the target list is empty)");
     }
     // DNS resolution queries a resolver's port (53 / 853 / the tunneled DoH
     // endpoint), not the target's own port: a `host:port` target's port is
@@ -57,10 +59,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
 
     let custom = match parse_custom_servers(sub_m) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     let only_v4 = sub_m.get_flag("ipv4");
     let only_v6 = sub_m.get_flag("ipv6");
@@ -71,12 +70,6 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
         .map_or_default(|vals| vals.cloned().collect());
-    if insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
-        eprintln!(
-            "Error: --insecure has no effect without --doh or --dot (it only skips encrypted DNS endpoint certificate validation)"
-        );
-        return ExitCode::from(2);
-    }
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     // `--concurrency` parallelizes a multi-target DNS health sweep (default 1
     // preserves the original sequential ordering/semantics).
@@ -89,8 +82,9 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         if let Some(rt) = parse_record_type(rt) {
             vec![rt]
         } else {
-            eprintln!("Error: unsupported record type {rt:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)");
-            return ExitCode::FAILURE;
+            return super::usage_error(format!(
+                "unsupported record type {rt:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)"
+            ));
         }
     } else if only_v4 {
         vec![DnsRecordType::A]

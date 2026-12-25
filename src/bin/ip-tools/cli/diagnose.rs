@@ -68,8 +68,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // requesting more than one source up front (the header parser runs before
     // the target list and would otherwise eat the user's target stdin).
     if let Err(e) = super::check_stdin_conflict(sub_m) {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
+        return super::usage_error(e);
     }
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
@@ -80,6 +79,9 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
     let insecure = sub_m.get_flag("insecure");
     let plain = sub_m.get_flag("plain");
+    if let Some(code) = super::check_plain_insecure(sub_m) {
+        return code;
+    }
     let reverse = sub_m.get_flag("reverse");
     let tls_protocol = super::parse_tls_protocol(sub_m);
     let max_body_bytes = *sub_m
@@ -102,14 +104,10 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     };
     let targets = match super::parse_targets_with_port(sub_m, default_port) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     if targets.is_empty() {
-        eprintln!("Error: no targets to probe (the target list is empty)");
-        return ExitCode::FAILURE;
+        return super::usage_error("no targets to probe (the target list is empty)");
     }
     // JSON shape is determined by the invocation, not by how many hosts
     // happened to resolve: a multi-target sweep that loses one host must stay
@@ -127,28 +125,18 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let path = sub_m.get_one::<String>("path").expect("path has default").clone();
     let headers = match super::parse_custom_headers(sub_m) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     if !plain && let Err(e) = super::validate_h2_h3_headers(&headers) {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
+        return super::usage_error(e);
     }
     let body = match super::parse_body(sub_m) {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     let custom_servers = match super::parse_custom_servers(sub_m) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     let doh_endpoints: Vec<String> = sub_m
         .get_many::<String>("doh")
@@ -156,13 +144,6 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
         .map_or_default(|vals| vals.cloned().collect());
-    if plain && insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
-        eprintln!(
-            "Error: --plain cannot be combined with --insecure unless --doh or --dot is configured (--insecure then only skips the encrypted resolver's certificate check)"
-        );
-        return ExitCode::from(2);
-    }
-
     // Sweep the fleet: probe targets concurrently (bounded by `--concurrency`,
     // 1 keeps the original per-host sequential behavior). `parallel_map`
     // returns in completion order, so each item carries its input index and
@@ -256,8 +237,9 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Some("medium") => Some((Severity::Medium, "medium")),
         Some("high") => Some((Severity::High, "high")),
         Some(other) => {
-            eprintln!("Error: invalid --fail-on severity {other:?} (expected low, medium or high)");
-            return ExitCode::from(2);
+            return super::usage_error(format!(
+                "invalid --fail-on severity {other:?} (expected low, medium or high)"
+            ));
         }
         None => None,
     };

@@ -146,8 +146,10 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // requesting more than one source up front (the header parser runs before
     // the target list and would otherwise eat the user's target stdin).
     if let Err(e) = super::check_stdin_conflict(sub_m) {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
+        return super::usage_error(e);
+    }
+    if let Some(code) = super::check_plain_insecure(sub_m) {
+        return code;
     }
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     let method = sub_m.get_one::<String>("method").expect("method has default").clone();
@@ -160,8 +162,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         .clone();
     let plain = sub_m.get_flag("plain");
     if plain && protocol.as_str() != "http" {
-        eprintln!("Error: --plain only applies to --protocol http (cleartext HTTP/1.1)");
-        return ExitCode::FAILURE;
+        return super::usage_error("--plain only applies to --protocol http (cleartext HTTP/1.1)");
     }
     // HTTP-request flags are silently ignored by the tcp/tls protocol arms
     // (their probes take no request at all): an operator passing `--path /x`
@@ -184,16 +185,14 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             || explicitly_given("header")
             || explicitly_given("body")
         {
-            eprintln!(
-                "Error: --method/--path/--header/--body only apply to --protocol http|http2|http3 (the {protocol} repeat sends no HTTP request)"
-            );
-            return ExitCode::FAILURE;
+            return super::usage_error(format!(
+                "--method/--path/--header/--body only apply to --protocol http|http2|http3 (the {protocol} repeat sends no HTTP request)"
+            ));
         }
         if protocol.as_str() == "tcp" && explicitly_given("tls-version") {
-            eprintln!(
-                "Error: --tls-version only applies to --protocol tls|http|http2|http3 (a tcp repeat has no TLS handshake)"
+            return super::usage_error(
+                "--tls-version only applies to --protocol tls|http|http2|http3 (a tcp repeat has no TLS handshake)",
             );
-            return ExitCode::FAILURE;
         }
         // `--sni` is the same silent-swallow on a tcp repeat: without this,
         // `probe --protocol tcp --sni x` runs the repeat ignoring the flag
@@ -202,8 +201,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         // protocols (tls/http/http2/http3); only a bare tcp repeat has no
         // handshake to name.
         if protocol.as_str() == "tcp" && explicitly_given("sni") {
-            eprintln!("Error: --sni does not apply to --protocol tcp (a tcp repeat has no TLS handshake)");
-            return ExitCode::FAILURE;
+            return super::usage_error("--sni does not apply to --protocol tcp (a tcp repeat has no TLS handshake)");
         }
         // `--insecure` on a tcp repeat is a no-op only when no encrypted
         // resolver is in play: with `--doh`/`--dot` it governs *that*
@@ -215,10 +213,9 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         let no_encrypted_resolver =
             sub_m.get_many::<String>("doh").is_none() && sub_m.get_many::<String>("dot").is_none();
         if protocol.as_str() == "tcp" && explicitly_given("insecure") && no_encrypted_resolver {
-            eprintln!(
-                "Error: --insecure does not apply to --protocol tcp (a tcp repeat has no TLS handshake); it only disables --doh/--dot endpoint certificate checks"
+            return super::usage_error(
+                "--insecure does not apply to --protocol tcp (a tcp repeat has no TLS handshake); it only disables --doh/--dot endpoint certificate checks",
             );
-            return ExitCode::from(2);
         }
     }
     // QUIC is always TLS 1.3 (rustls on quinn offers 1.3 only), so a
@@ -231,28 +228,20 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             Some(clap::parser::ValueSource::CommandLine)
         )
     {
-        eprintln!("Error: --tls-version does not apply to --protocol http3 (QUIC is always TLS 1.3)");
-        return ExitCode::FAILURE;
+        return super::usage_error("--tls-version does not apply to --protocol http3 (QUIC is always TLS 1.3)");
     }
     let headers = match super::parse_custom_headers(sub_m) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     if matches!(protocol.as_str(), "http2" | "http3")
         && let Err(e) = super::validate_h2_h3_headers(&headers)
     {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
+        return super::usage_error(e);
     }
     let body = match super::parse_body(sub_m) {
         Ok(b) => b,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     // `--expect-status`/`--expect-rate`: the repeat probe's assertion gate
     // (DEC-075), the stability-dimension counterpart of the single-shot
@@ -261,10 +250,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // verdicts on the run, gated independently of `--strict`.
     let expectations = match parse_probe_expectation(sub_m, &protocol) {
         Ok(e) => e,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return super::usage_error(e),
     };
     let expect_check =
         expectations.map(|e| -> super::ExpectCheck<ProbeResult> { Box::new(move |r: &ProbeResult| e.violation(r)) });

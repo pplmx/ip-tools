@@ -46,6 +46,28 @@ pub const DEFAULT_PORT: u16 = 443;
 /// Default port for cleartext HTTP (`--plain`) probes when none is given.
 pub const DEFAULT_PLAIN_HTTP_PORT: u16 = 80;
 
+/// Report an invalid invocation (bad/missing/incompatible argument value)
+/// through clap's exit-2 usage-error channel.
+pub fn usage_error(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("Error: {message}");
+    ExitCode::from(2)
+}
+
+/// Whether any encrypted DNS resolver endpoint (`--doh`/`--dot`) is present.
+pub fn has_encrypted_resolver(sub_m: &ArgMatches) -> bool {
+    sub_m.get_many::<String>("doh").is_some() || sub_m.get_many::<String>("dot").is_some()
+}
+
+/// Reject `--plain --insecure` before any stdin/file parsing unless an
+/// encrypted resolver is configured (where `--insecure` has an effect).
+pub fn check_plain_insecure(sub_m: &ArgMatches) -> Option<ExitCode> {
+    (sub_m.get_flag("plain") && sub_m.get_flag("insecure") && !has_encrypted_resolver(sub_m)).then(|| {
+        usage_error(
+            "--plain cannot be combined with --insecure unless --doh or --dot is configured (--insecure then only skips the encrypted resolver's certificate check)",
+        )
+    })
+}
+
 pub fn run() -> ExitCode {
     let matches = parse_args();
     dispatch(&matches)
@@ -325,8 +347,7 @@ fn handle_completions(sub_m: &ArgMatches) -> ExitCode {
         return ExitCode::from(2);
     }
     let Some(&shell) = sub_m.get_one::<clap_complete::Shell>("shell") else {
-        eprintln!("Error: completions requires a shell (bash, zsh, fish, elvish or powershell)");
-        return ExitCode::FAILURE;
+        return usage_error("completions requires a shell (bash, zsh, fish, elvish or powershell)");
     };
     // `completions zsh | head` must stay success and a *lost* script (ENOSPC
     // redirecting to a full disk) must be exit 1 — the same broken-pipe-vs-
@@ -1286,10 +1307,7 @@ where
 
     let servers = match parse_custom_servers(sub_m) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return usage_error(e),
     };
     // `--doh`/`--dot` endpoints resolve the target through an encrypted
     // resolver (parity with `dns`/`diagnose`); the per-address probe commands
@@ -1325,10 +1343,7 @@ where
     let default_port = if plain { DEFAULT_PLAIN_HTTP_PORT } else { DEFAULT_PORT };
     let targets = match parse_targets_with_port(sub_m, default_port) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return usage_error(e),
     };
     let single = targets.len() == 1;
     // An IP-literal target is probed directly — no resolver is consulted —
@@ -1355,8 +1370,7 @@ where
     // false-pass for a script/CI fleet sweep. Fail fast like `--count 0` and
     // the family-scope-empty case.
     if targets.is_empty() {
-        eprintln!("Error: no targets to probe (the target list is empty)");
-        return ExitCode::FAILURE;
+        return usage_error("no targets to probe (the target list is empty)");
     }
     // `--output-body` writes one file per probe, so a multi-target sweep would
     // race every host's body onto the same path (last finisher wins, silently).
@@ -1365,11 +1379,10 @@ where
     if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten()
         && targets.len() > 1
     {
-        eprintln!(
-            "Error: --output-body with {} targets would race all bodies into one file ({path}); use a single target or drop the flag",
+        return usage_error(format!(
+            "--output-body with {} targets would race all bodies into one file ({path}); use a single target or drop the flag",
             targets.len()
-        );
-        return ExitCode::FAILURE;
+        ));
     }
 
     // Probe targets concurrently (bounded by `--concurrency`; 1 keeps the
@@ -1471,10 +1484,9 @@ where
             .filter_map(|(_, r, _)| r.as_ref().map(|(_, dests)| dests.len()))
             .sum();
         if dest_count > 1 {
-            eprintln!(
-                "Error: --output-body with {dest_count} destination address(es) would race all bodies into one file ({path}); use a single destination or drop the flag"
-            );
-            return ExitCode::FAILURE;
+            return usage_error(format!(
+                "--output-body with {dest_count} destination address(es) would race all bodies into one file ({path}); use a single destination or drop the flag"
+            ));
         }
         // Pre-flight the artifact: an `--output-body` path the probe cannot
         // write (missing directory, no permission) used to surface only as a
@@ -1565,8 +1577,7 @@ where
         if let Some(renderer) = csv_render {
             print_stdout(&renderer(&per_target))
         } else {
-            eprintln!("Error: --csv is not supported for this subcommand");
-            return ExitCode::FAILURE;
+            return usage_error("--csv is not supported for this subcommand");
         }
     } else if json {
         if single {
