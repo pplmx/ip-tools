@@ -190,16 +190,16 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
                         "Note: --server/--doh/--dot are ignored for an IP-literal forward diagnosis unless --reverse is given (the address is probed directly, nothing is resolved)"
                     );
                 }
-                let report = diagnose_one(
-                    &target,
-                    &presented,
-                    &method,
-                    &path,
-                    &headers,
-                    body.as_deref(),
-                    &dns_client,
-                    &doh_endpoints,
-                    &dot_eps,
+                let report = diagnose_one(DiagnoseRequest {
+                    target: &target,
+                    presented: &presented,
+                    method: &method,
+                    path: &path,
+                    headers: &headers,
+                    body: body.as_deref(),
+                    dns_client: &dns_client,
+                    doh_endpoints: &doh_endpoints,
+                    dot_eps: &dot_eps,
                     timeout,
                     probe_limit,
                     insecure,
@@ -209,7 +209,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
                     reverse,
                     count,
                     family,
-                )
+                })
                 .await;
                 progress.step(&target.host);
                 (idx, report)
@@ -301,21 +301,16 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
 }
 
-/// Run the full probe + engine pipeline for a single target and build its
-/// [`DiagnoseReport`]. Returns `None` (having printed a resolution error) when
-/// the hostname resolves to no address.
-#[allow(clippy::too_many_arguments)] // the shared request + probe configuration
-#[allow(clippy::too_many_lines)] // sequential pipeline steps are clearer inline
-async fn diagnose_one(
-    target: &Target,
-    presented: &str,
-    method: &str,
-    path: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-    dns_client: &std::sync::Arc<DnsClient>,
-    doh_endpoints: &[String],
-    dot_eps: &[String],
+struct DiagnoseRequest<'a> {
+    target: &'a Target,
+    presented: &'a str,
+    method: &'a str,
+    path: &'a str,
+    headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
+    dns_client: &'a std::sync::Arc<DnsClient>,
+    doh_endpoints: &'a [String],
+    dot_eps: &'a [String],
     timeout: Duration,
     probe_limit: std::sync::Arc<tokio::sync::Semaphore>,
     insecure: bool,
@@ -325,7 +320,33 @@ async fn diagnose_one(
     reverse: bool,
     count: usize,
     family: FamilyScope,
-) -> Option<DiagnoseReport> {
+}
+
+/// Run the full probe + engine pipeline for a single target and build its
+/// [`DiagnoseReport`]. Returns `None` (having printed a resolution error) when
+/// the hostname resolves to no address.
+#[allow(clippy::too_many_lines)] // sequential pipeline steps are clearer inline
+async fn diagnose_one(request: DiagnoseRequest<'_>) -> Option<DiagnoseReport> {
+    let DiagnoseRequest {
+        target,
+        presented,
+        method,
+        path,
+        headers,
+        body,
+        dns_client,
+        doh_endpoints,
+        dot_eps,
+        timeout,
+        probe_limit,
+        insecure,
+        plain,
+        tls_protocol,
+        max_body_bytes,
+        reverse,
+        count,
+        family,
+    } = request;
     // Resolve once: the DNS observations and the probed addresses come from
     // the same lookups. Custom `--server`/`--doh`/`--dot` resolvers are
     // included so the engine can see resolver disagreement. An IP-literal
@@ -454,20 +475,20 @@ async fn diagnose_one(
             .await
         }
     };
-    let http_fut = collect_http_probes(
-        destinations.clone(),
-        presented,
+    let http_fut = collect_http_probes(HttpProbeRequest {
+        destinations: destinations.clone(),
+        host: presented,
         method,
         path,
         headers,
         body,
-        probe_limit.clone(),
+        probe_limit: probe_limit.clone(),
         timeout,
         insecure,
         plain,
         tls_protocol,
         max_body_bytes,
-    );
+    });
     // TCP, TLS and HTTP probes are independent single-shot observations; run
     // them concurrently under the shared `--concurrency` semaphore instead of
     // paying every protocol's timeout sequentially. The stability repeat phase
@@ -654,25 +675,38 @@ fn join_semis<'a>(items: impl Iterator<Item = &'a str>) -> String {
     parts.join("; ")
 }
 
-/// Probe HTTP/1.1, HTTP/2 and HTTP/3 for every address, concatenated.
-// The request shape (host/method/path/headers) mirrors the underlying probes;
-// the arity is a deliberate, readable signature rather than a hidden struct.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)] // sequential per-protocol parallel probes are clearer inline
-async fn collect_http_probes(
+struct HttpProbeRequest<'a> {
     destinations: Vec<SocketAddr>,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
+    host: &'a str,
+    method: &'a str,
+    path: &'a str,
+    headers: &'a [(String, String)],
+    body: Option<&'a [u8]>,
     probe_limit: std::sync::Arc<tokio::sync::Semaphore>,
     timeout: Duration,
     insecure: bool,
     plain: bool,
     tls_protocol: ip_tools::tls::TlsProtocol,
     max_body_bytes: u64,
-) -> Vec<HttpObservation> {
+}
+
+/// Probe HTTP/1.1, HTTP/2 and HTTP/3 for every address, concatenated.
+#[allow(clippy::too_many_lines)] // sequential per-protocol parallel probes are clearer inline
+async fn collect_http_probes(request: HttpProbeRequest<'_>) -> Vec<HttpObservation> {
+    let HttpProbeRequest {
+        destinations,
+        host,
+        method,
+        path,
+        headers,
+        body,
+        probe_limit,
+        timeout,
+        insecure,
+        plain,
+        tls_protocol,
+        max_body_bytes,
+    } = request;
     // Each `parallel_map` closure is `move` and spawns `'static` futures, so
     // every captured value (host, method, path, headers) must be an owned
     // clone per protocol that the `async move` block can take.

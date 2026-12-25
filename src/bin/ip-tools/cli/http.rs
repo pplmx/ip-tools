@@ -1,6 +1,6 @@
 //! `http` subcommand handler (HTTP/1.1).
 
-use super::run_probe_flow;
+use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::http as ip_http;
 use ip_tools::model::HttpObservation;
@@ -49,64 +49,67 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let render_human: fn(&Style, &[HttpObservation]) -> String = if plain { render_http_plain } else { render_http };
     run_probe_flow(
         sub_m,
-        style,
-        render_human,
-        |obs: &HttpObservation| obs.destination,
-        probe_failed,
-        Some(render_http_csv),
-        expect_check,
-        move |host, dest, timeout| {
-            let method = method.clone();
-            let path = path.clone();
-            let headers = headers.clone();
-            let body = body.clone();
-            let output_body = output_body.clone();
-            async move {
-                let header_refs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                let output = output_body.as_deref().map(std::path::Path::new);
-                if plain {
-                    ip_http::probe_plain_output(
-                        dest,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        output,
-                    )
-                    .await
-                } else if insecure {
-                    ip_http::probe_insecure_with_version_output(
-                        dest,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        protocol,
-                        max_body_bytes,
-                        output,
-                    )
-                    .await
-                } else {
-                    ip_http::probe_with_version_output(
-                        dest,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        protocol,
-                        max_body_bytes,
-                        output,
-                    )
-                    .await
+        ProbeFlowConfig {
+            style,
+            render: render_human,
+            sort_key: |obs: &HttpObservation| obs.destination,
+            failed: probe_failed,
+            csv_render: Some(render_http_csv),
+            expect: expect_check,
+            probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| {
+                let method = method.clone();
+                let path = path.clone();
+                let headers = headers.clone();
+                let body = body.clone();
+                let output_body = output_body.clone();
+                async move {
+                    let header_refs: Vec<(&str, &str)> =
+                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let output = output_body.as_deref().map(std::path::Path::new);
+                    if plain {
+                        ip_http::probe_plain_output(
+                            dest,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            max_body_bytes,
+                            output,
+                        )
+                        .await
+                    } else if insecure {
+                        ip_http::probe_insecure_with_version_output(
+                            dest,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            protocol,
+                            max_body_bytes,
+                            output,
+                        )
+                        .await
+                    } else {
+                        ip_http::probe_with_version_output(
+                            dest,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            protocol,
+                            max_body_bytes,
+                            output,
+                        )
+                        .await
+                    }
                 }
-            }
+            },
         },
     )
     .await

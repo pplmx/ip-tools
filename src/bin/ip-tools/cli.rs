@@ -1171,21 +1171,30 @@ fn run_tokio(name: &str, sub_m: &ArgMatches, style: Style) -> ExitCode {
 /// supplies one.
 type CsvRenderer<O> = fn(&[(String, Vec<O>)]) -> String;
 
+/// Per-subcommand callbacks and presentation policy for [`run_probe_flow`].
+pub struct ProbeFlowConfig<O, P> {
+    /// Terminal styling for the human renderer.
+    pub style: Style,
+    /// Human report renderer for the command's observations.
+    pub render: fn(&Style, &[O]) -> String,
+    /// Destination sort key for deterministic output.
+    pub sort_key: fn(&O) -> SocketAddr,
+    /// Whether an observation counts as a failure for `--strict`.
+    pub failed: fn(&O) -> bool,
+    /// Optional whole-sweep CSV renderer.
+    pub csv_render: Option<CsvRenderer<O>>,
+    /// Optional `--expect-*` assertion gate.
+    pub expect: Option<ExpectCheck<O>>,
+    /// Per-destination probe closure.
+    pub probe: P,
+}
+
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)] // one small per-concern callback (render/sort/failed/csv/expect/probe)
-pub async fn run_probe_flow<O, Fut>(
-    sub_m: &ArgMatches,
-    style: Style,
-    render: fn(&Style, &[O]) -> String,
-    sort_key: fn(&O) -> SocketAddr,
-    failed: fn(&O) -> bool,
-    csv_render: Option<CsvRenderer<O>>,
-    expect: Option<ExpectCheck<O>>,
-    probe: impl Fn(String, SocketAddr, Duration) -> Fut + Send + Sync + Clone + 'static,
-) -> ExitCode
+pub async fn run_probe_flow<O, Fut, P>(sub_m: &ArgMatches, config: ProbeFlowConfig<O, P>) -> ExitCode
 where
     O: Sized + serde::Serialize + Send + 'static,
     Fut: Future<Output = O> + Send + 'static,
+    P: Fn(String, SocketAddr, Duration) -> Fut + Send + Sync + Clone + 'static,
 {
     // Per-target sweep result tagged with its input index so a concurrent
     // sweep can be re-sorted back to the caller's target order.
@@ -1196,6 +1205,15 @@ where
     // any configured resolver failures that must be surfaced to the operator.
     type ResolvedTarget = (usize, Option<(String, Vec<SocketAddr>)>, Vec<String>);
 
+    let ProbeFlowConfig {
+        style,
+        render,
+        sort_key,
+        failed,
+        csv_render,
+        expect,
+        probe,
+    } = config;
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
     // `--json` before the subcommand name escapes the clap conflict (the

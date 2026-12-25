@@ -1,6 +1,6 @@
 //! `tcp` subcommand handler.
 
-use super::run_probe_flow;
+use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::model::TcpObservation;
 use ip_tools::report::render_tcp;
@@ -24,13 +24,17 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
     run_probe_flow(
         sub_m,
-        style,
-        render_tcp,
-        |obs: &TcpObservation| obs.destination,
-        |obs: &TcpObservation| !obs.success,
-        Some(render_tcp_csv),
-        None, /* `--expect-*` is an HTTP response-shape assertion (`tcp` has no status/body) */
-        |_host, dest, timeout| async move { ip_tcp::probe(dest, timeout).await },
+        ProbeFlowConfig {
+            style,
+            render: render_tcp,
+            sort_key: |obs: &TcpObservation| obs.destination,
+            failed: |obs: &TcpObservation| !obs.success,
+            csv_render: Some(render_tcp_csv),
+            expect: None, /* `--expect-*` is an HTTP response-shape assertion (`tcp` has no status/body) */
+            probe: |_host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| async move {
+                ip_tcp::probe(dest, timeout).await
+            },
+        },
     )
     .await
 }

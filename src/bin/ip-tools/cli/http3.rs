@@ -1,6 +1,6 @@
 //! `http3` subcommand handler.
 
-use super::run_probe_flow;
+use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::http3 as ip_http3;
 use ip_tools::model::HttpObservation;
@@ -41,49 +41,52 @@ pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
     };
     run_probe_flow(
         sub_m,
-        style,
-        render_http,
-        |obs: &HttpObservation| obs.destination,
-        super::http::probe_failed,
-        Some(super::http::render_http_csv),
-        expect_check,
-        move |host, dest, timeout| {
-            let method = method.clone();
-            let path = path.clone();
-            let headers = headers.clone();
-            let body = body.clone();
-            let output_body = output_body.clone();
-            async move {
-                let header_refs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                let output = output_body.as_deref().map(std::path::Path::new);
-                if insecure {
-                    ip_http3::probe_insecure_output(
-                        dest,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        output,
-                    )
-                    .await
-                } else {
-                    ip_http3::probe_output(
-                        dest,
-                        &host,
-                        &method,
-                        &path,
-                        &header_refs,
-                        body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        output,
-                    )
-                    .await
+        ProbeFlowConfig {
+            style,
+            render: render_http,
+            sort_key: |obs: &HttpObservation| obs.destination,
+            failed: super::http::probe_failed,
+            csv_render: Some(super::http::render_http_csv),
+            expect: expect_check,
+            probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| {
+                let method = method.clone();
+                let path = path.clone();
+                let headers = headers.clone();
+                let body = body.clone();
+                let output_body = output_body.clone();
+                async move {
+                    let header_refs: Vec<(&str, &str)> =
+                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let output = output_body.as_deref().map(std::path::Path::new);
+                    if insecure {
+                        ip_http3::probe_insecure_output(
+                            dest,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            max_body_bytes,
+                            output,
+                        )
+                        .await
+                    } else {
+                        ip_http3::probe_output(
+                            dest,
+                            &host,
+                            &method,
+                            &path,
+                            &header_refs,
+                            body.as_deref(),
+                            timeout,
+                            max_body_bytes,
+                            output,
+                        )
+                        .await
+                    }
                 }
-            }
+            },
         },
     )
     .await

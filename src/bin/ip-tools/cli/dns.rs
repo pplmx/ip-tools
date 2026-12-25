@@ -113,17 +113,17 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         let dot_eps = dot_eps.clone();
         let progress = progress_for_tasks.clone();
         async move {
-            let result = dns_compute(
-                &target,
-                &record_types,
-                &dns_client,
+            let result = dns_compute(DnsComputeRequest {
+                target: &target,
+                record_types: &record_types,
+                client: &dns_client,
                 has_custom_resolvers,
-                &doh_endpoints,
-                &dot_eps,
+                doh_endpoints: &doh_endpoints,
+                dot_eps: &dot_eps,
                 count,
                 timeout,
                 insecure,
-            )
+            })
             .await;
             progress.step(&target.host);
             (idx, result)
@@ -243,21 +243,34 @@ fn strict_failure_count(target: &TargetDns) -> usize {
         .count()
 }
 
-/// Resolve one target (system + `--server` + `--doh` + `--dot`) for each
-/// record type, either as single-shot observations or (for a non-literal
-/// hostname with `--count N > 1`) as the aggregated repeat view.
-#[allow(clippy::too_many_arguments)] // the shared resolver/request configuration
-async fn dns_compute(
-    target: &Target,
-    record_types: &[DnsRecordType],
-    client: &std::sync::Arc<DnsClient>,
+struct DnsComputeRequest<'a> {
+    target: &'a Target,
+    record_types: &'a [DnsRecordType],
+    client: &'a std::sync::Arc<DnsClient>,
     has_custom_resolvers: bool,
-    doh_endpoints: &[String],
-    dot_eps: &[String],
+    doh_endpoints: &'a [String],
+    dot_eps: &'a [String],
     count: usize,
     timeout: Duration,
     insecure: bool,
-) -> TargetDns {
+}
+
+/// Resolve one target (system + `--server` + `--doh` + `--dot`) for each
+/// record type, either as single-shot observations or (for a non-literal
+/// hostname with `--count N > 1`) as the aggregated repeat view.
+#[allow(clippy::too_many_lines)] // literal PTR/repeat/forward dispatch is cohesive
+async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
+    let DnsComputeRequest {
+        target,
+        record_types,
+        client,
+        has_custom_resolvers,
+        doh_endpoints,
+        dot_eps,
+        count,
+        timeout,
+        insecure,
+    } = request;
     // An IP-literal target is already an address: it is reported as its own
     // record for the matching family and an empty (no-records, no-error)
     // answer for the other — like a NODATA reply, never a lookup error.

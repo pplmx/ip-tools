@@ -1,6 +1,6 @@
 //! `tls` subcommand handler.
 
-use super::run_probe_flow;
+use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::model::TlsObservation;
 use ip_tools::report::{cert_covers_hostname, render_tls};
@@ -15,18 +15,20 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let protocol = super::parse_tls_protocol(sub_m);
     run_probe_flow(
         sub_m,
-        style,
-        render_tls,
-        |obs: &TlsObservation| obs.destination,
-        |obs: &TlsObservation| !obs.success,
-        Some(render_tls_csv),
-        None, /* `--expect-*` is an HTTP response-shape assertion (`tls` has no status/body) */
-        move |host, dest, timeout| async move {
-            if insecure {
-                ip_tls::probe_insecure_with_version(dest, &host, timeout, protocol).await
-            } else {
-                ip_tls::probe_with_version(dest, &host, timeout, protocol).await
-            }
+        ProbeFlowConfig {
+            style,
+            render: render_tls,
+            sort_key: |obs: &TlsObservation| obs.destination,
+            failed: |obs: &TlsObservation| !obs.success,
+            csv_render: Some(render_tls_csv),
+            expect: None, /* `--expect-*` is an HTTP response-shape assertion (`tls` has no status/body) */
+            probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| async move {
+                if insecure {
+                    ip_tls::probe_insecure_with_version(dest, &host, timeout, protocol).await
+                } else {
+                    ip_tls::probe_with_version(dest, &host, timeout, protocol).await
+                }
+            },
         },
     )
     .await
