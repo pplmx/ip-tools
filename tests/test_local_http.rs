@@ -1687,12 +1687,12 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
 
     let obs = tls::probe(addr, "localhost", Duration::from_millis(500)).await;
     assert!(!obs.success, "black-holed TLS must not succeed: {obs:?}");
-    // A handshake that stalls past the bound is a TLS-layer timeout, exposed
-    // as `TlsHandshake` (message says "timed out") so the diagnostics engine
-    // does not double-count it as an HTTP-layer error on h1/h2 rows.
+    // A handshake that stalls past the bound is a normal `Timeout` failure;
+    // the stage-specific message lets diagnostics attribute it to TLS without
+    // double-counting h1/h2 rows as HTTP-layer errors.
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::TlsHandshake),
+        Some(ip_tools::FailureKind::Timeout),
         "expected a TLS handshake timeout: {obs:?}"
     );
     assert!(
@@ -1703,8 +1703,8 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
     let obs = http::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::TlsHandshake),
-        "an h1-over-TLS handshake stall must not read as an HTTP-layer timeout: {obs:?}"
+        Some(ip_tools::FailureKind::Timeout),
+        "an h1-over-TLS handshake stall is a Timeout attributable to the TLS stage: {obs:?}"
     );
 
     // The base `http2::probe` variant (system roots, protocol auto) is the one
@@ -1715,8 +1715,8 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
     let obs = http2::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
-        Some(ip_tools::FailureKind::TlsHandshake),
-        "an h2-over-TLS handshake stall must read as a TLS-layer timeout: {obs:?}"
+        Some(ip_tools::FailureKind::Timeout),
+        "an h2-over-TLS handshake stall is a Timeout attributable to the TLS stage: {obs:?}"
     );
     assert!(
         obs.failure.as_ref().expect("failure").message.contains("timed out"),
@@ -2443,13 +2443,11 @@ fn dns_cli_doh_reports_error_from_a_non_dns_endpoint() {
 }
 
 #[test]
-fn dns_cli_doh_reports_no_records_for_a_nodata_answer() {
-    // A NOERROR answer with zero wanted-type records (NODATA) must surface as
-    // a `no A records found for ...` failure observation — the same verdict
-    // the resolver-backed path reports via hickory's NoRecordsFound. On a
-    // mixed run (system resolver + --doh) the same host would otherwise show
-    // SYSTEM=failure next to DOH=success, and --strict / repeat aggregation
-    // would disagree by resolver.
+fn dns_cli_doh_reports_nodata_as_an_empty_success() {
+    // A NOERROR answer with zero wanted-type records (NODATA) is a successful
+    // empty answer in both the resolver-backed and wire paths: it renders
+    // "no A records found", carries error: null + a latency in JSON, and does
+    // not fail --strict or repeat success accounting.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2475,13 +2473,40 @@ fn dns_cli_doh_reports_no_records_for_a_nodata_answer() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
-        "dns --doh should still exit 0 (an error is an observation): {stdout}\n{}",
+        "dns --doh should exit 0: {stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains("no A records found for host.example"),
-        "a NODATA answer must report the no-records verdict: {stdout}"
+        stdout.contains("no A records found"),
+        "a NODATA answer must report the empty answer: {stdout}"
     );
+
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "dns",
+            "host.example",
+            "--doh",
+            &endpoint,
+            "--insecure",
+            "--record-type",
+            "A",
+            "--timeout",
+            "2000",
+            "--json",
+        ])
+        .output()
+        .expect("run dns --doh --json against a NODATA endpoint");
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
+    let rows = value.as_array().expect("dns JSON array");
+    let doh = rows
+        .iter()
+        .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
+        .expect("DoH A row");
+    assert!(doh["error"].is_null(), "NODATA must not be an error: {doh}");
+    assert!(doh["latency_ms"].is_number(), "NODATA carries a latency: {doh}");
+    assert_eq!(doh["records"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -2527,9 +2552,33 @@ fn dns_cli_doh_distinguishes_a_cname_only_answer_from_nodata() {
         ),
         "a CNAME-only answer must be named as an unfollowed alias, not NODATA: {stdout}"
     );
+    let out = Command::cargo_bin("ip-tools")
+        .expect("ip-tools binary")
+        .args([
+            "dns",
+            "host.example",
+            "--doh",
+            &endpoint,
+            "--insecure",
+            "--record-type",
+            "A",
+            "--json",
+            "--timeout",
+            "2000",
+        ])
+        .output()
+        .expect("run dns --doh against a CNAME-only endpoint --json");
+    assert!(out.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
+    let rows = value.as_array().expect("dns JSON array");
+    let doh = rows
+        .iter()
+        .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
+        .expect("DoH A row");
+    let error = doh["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        !stdout.contains("no A records found for host.example"),
-        "a CNAME-only answer must not be reported as plain NODATA: {stdout}"
+        error.contains("resolved only to a CNAME") && !error.contains("no A records found"),
+        "the DoH row must report an unfollowed CNAME, not NODATA: {doh}"
     );
 }
 
@@ -2570,10 +2619,6 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
         stdout.contains("answered NXDomain"),
         "an NXDOMAIN DoH answer must name the rcode, not report success: {stdout}"
     );
-    assert!(
-        !stdout.contains("no A records found for host.example"),
-        "NXDOMAIN is not NODATA: {stdout}"
-    );
     // And the `--json` failure contract: error present, no empty success.
     let out = Command::cargo_bin("ip-tools")
         .expect("ip-tools binary")
@@ -2591,11 +2636,18 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
         ])
         .output()
         .expect("run dns --doh NXDOMAIN --json");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
+    let rows = value.as_array().expect("dns JSON array");
+    let doh = rows
+        .iter()
+        .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
+        .expect("DoH A row");
+    let error = doh["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        stdout.contains("\"error\"") && stdout.contains("NXDomain"),
-        "the --json failure contract must carry the NXDOMAIN error: {stdout}"
+        error.contains("NXDomain") && !error.contains("no A records found"),
+        "the DoH row must carry an NXDOMAIN error, not NODATA: {doh}"
     );
+    assert!(!doh["error"].is_null(), "NXDOMAIN must remain a failure");
 }
 
 #[test]

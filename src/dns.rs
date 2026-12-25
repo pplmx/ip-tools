@@ -316,6 +316,11 @@ async fn query(
 
     let (latency_ms, records, ttl, error) = match outcome {
         Ok(Ok((records, ttl))) => (Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        // NOERROR with zero records of the requested type is NODATA: a
+        // successful DNS answer (the name exists, it simply has none of this
+        // type), not a lookup failure. Keeping `error: None` + a latency makes
+        // strict/repeat/CSV accounting and diagnostics all agree.
+        Ok(Err(e)) if e.is_no_records_found() => (Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
         Ok(Err(e)) => (
             None,
             Vec::new(),
@@ -382,6 +387,9 @@ async fn query_custom(
         Ok(Ok((records, ttl))) => {
             return make(Some(start.elapsed().as_millis() as u64), records, ttl, None);
         }
+        Ok(Err(err)) if err.is_no_records_found() => {
+            return make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None);
+        }
         Ok(Err(err)) if !should_fallback_to_tcp(&err) => {
             return make(
                 None,
@@ -407,6 +415,9 @@ async fn query_custom(
     }
     match tokio::time::timeout(remaining, resolver_lookup(&resolvers.tcp, &host, record_type)).await {
         Ok(Ok((records, ttl))) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        Ok(Err(err)) if err.is_no_records_found() => {
+            make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None)
+        }
         Ok(Err(err)) => make(
             None,
             Vec::new(),
@@ -583,6 +594,7 @@ pub async fn doh_query(
     insecure: bool,
 ) -> DnsObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     let step = |kind: FailureKind, message: String| ProbeError { kind, message };
     let base = DnsObservation {
         hostname: host.to_string(),
@@ -609,7 +621,7 @@ pub async fn doh_query(
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
-    let ip = match resolve_endpoint_host(&ehost, timeout).await {
+    let ip = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout)).await {
         Ok(ip) => ip,
         Err(err) => {
             return DnsObservation {
@@ -627,7 +639,7 @@ pub async fn doh_query(
         SocketAddr::new(ip, eport),
         &ehost,
         crate::tls::ALPN_HTTP1,
-        timeout,
+        crate::time::remaining_timeout(deadline, timeout),
         mode,
         crate::tls::TlsProtocol::Auto,
     )
@@ -638,21 +650,22 @@ pub async fn doh_query(
     };
 
     let handshake = hyper::client::conn::http1::handshake(TokioIo::new(conn.stream));
-    let (mut sender, connection) = match tokio::time::timeout(timeout, handshake).await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            return fail(
-                FailureKind::Dns,
-                format!("http/1.1 handshake with DoH endpoint failed: {e}"),
-            );
-        }
-        Err(_) => {
-            return fail(
-                FailureKind::Timeout,
-                format!("DoH handshake to {endpoint} timed out after {timeout:?}"),
-            );
-        }
-    };
+    let (mut sender, connection) =
+        match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), handshake).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                return fail(
+                    FailureKind::Dns,
+                    format!("http/1.1 handshake with DoH endpoint failed: {e}"),
+                );
+            }
+            Err(_) => {
+                return fail(
+                    FailureKind::Timeout,
+                    format!("DoH handshake to {endpoint} timed out after {timeout:?}"),
+                );
+            }
+        };
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -673,7 +686,12 @@ pub async fn doh_query(
         Err(e) => return fail(FailureKind::Protocol, format!("could not build DoH request: {e}")),
     };
 
-    let response = match tokio::time::timeout(timeout, sender.send_request(request)).await {
+    let response = match tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        sender.send_request(request),
+    )
+    .await
+    {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return fail(FailureKind::Dns, format!("DoH request failed: {e}")),
         Err(_) => {
@@ -693,7 +711,7 @@ pub async fn doh_query(
     }
     let body = response.into_body();
     let limited = Limited::new(body, DOH_MAX_BODY);
-    let bytes = match tokio::time::timeout(timeout, limited.collect()).await {
+    let bytes = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), limited.collect()).await {
         Ok(Ok(collected)) => collected.to_bytes(),
         Ok(Err(e)) => {
             // http-body-util's `Limited` reports an overrun as a "length limit
@@ -731,16 +749,11 @@ pub async fn doh_query(
             format!("DoH endpoint {endpoint} returned an invalid response: {msg}"),
         );
     }
-    // A NOERROR answer with no wanted-type records is NODATA — the name
-    // exists but has none of this record type. The resolver-backed path
-    // reports the identical condition as a `no {type} records found for
-    // {host}` failure (hickory's NoRecordsFound), so the wire paths must not
-    // silently succeed with zero records: on a mixed `--doh` run the same
-    // host would otherwise show SYSTEM=failure next to DOH=success, and
-    // `--strict` / repeat aggregation would disagree by resolver. A CNAME-only
-    // answer is the one exception that is *not* NODATA: the responder did not
-    // chase the alias (hickory does), so claiming "no records found" would be
-    // factually false when the wanted record exists behind the chain.
+    // A NOERROR answer with no wanted-type records is NODATA — a successful
+    // empty answer, matching the resolver-backed path's successful empty
+    // observation. A CNAME-only answer is not NODATA: the responder did not
+    // chase the alias (hickory does), so it stays a failure with an explicit
+    // unfollowed-alias reason.
     if parsed.rcode == 0 && parsed.records.is_empty() {
         if parsed.saw_cname {
             return fail(
@@ -750,7 +763,10 @@ pub async fn doh_query(
                 ),
             );
         }
-        return fail(FailureKind::Dns, format!("no {record_type} records found for {host}"));
+        return DnsObservation {
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+            ..base
+        };
     }
     // A non-NOERROR response code means the resolution itself failed (e.g.
     // SERVFAIL, NXDOMAIN), even though the endpoint answered HTTP 200 — it
@@ -816,6 +832,7 @@ pub async fn dot_query(
     insecure: bool,
 ) -> DnsObservation {
     let start = Instant::now();
+    let deadline = start.checked_add(timeout);
     let step = |kind: FailureKind, message: String| ProbeError { kind, message };
     let base = DnsObservation {
         hostname: host.to_string(),
@@ -841,7 +858,7 @@ pub async fn dot_query(
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
-    let ip = match resolve_endpoint_host(&ehost, timeout).await {
+    let ip = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout)).await {
         Ok(ip) => ip,
         Err(err) => {
             return DnsObservation {
@@ -859,7 +876,7 @@ pub async fn dot_query(
         SocketAddr::new(ip, eport),
         &ehost,
         crate::tls::ALPN_DOT,
-        timeout,
+        crate::time::remaining_timeout(deadline, timeout),
         mode,
         crate::tls::TlsProtocol::Auto,
     )
@@ -885,7 +902,11 @@ pub async fn dot_query(
     let mut wire = Vec::with_capacity(2 + query.len());
     wire.extend_from_slice(&frame_len.to_be_bytes());
     wire.extend_from_slice(&query);
-    let write = tokio::time::timeout(timeout, tokio::io::AsyncWriteExt::write_all(&mut stream, &wire)).await;
+    let write = tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &wire),
+    )
+    .await;
     match write {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return fail(FailureKind::Dns, format!("DoT write to {endpoint} failed: {e}")),
@@ -899,7 +920,11 @@ pub async fn dot_query(
 
     // Read the 2-byte length prefix, then the response body.
     let mut header = [0u8; 2];
-    let read = tokio::time::timeout(timeout, tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header)).await;
+    let read = tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header),
+    )
+    .await;
     match read {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => return fail(FailureKind::Dns, format!("DoT read from {endpoint} failed: {e}")),
@@ -917,7 +942,11 @@ pub async fn dot_query(
     // exceed it).
     let resp_len = u16::from_be_bytes(header) as usize;
     let mut body = vec![0u8; resp_len];
-    let read = tokio::time::timeout(timeout, tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body)).await;
+    let read = tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body),
+    )
+    .await;
     match read {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
@@ -949,10 +978,9 @@ pub async fn dot_query(
             format!("DoT endpoint {endpoint} returned an invalid response: {msg}"),
         );
     }
-    // NODATA (NOERROR, zero wanted records) is reported as a `no {type}
-    // records found for {host}` failure, exactly as the resolver-backed path
-    // surfaces hickory's NoRecordsFound — see `doh_query` for the rationale.
-    // A CNAME-only answer is the exception that is not NODATA (see `doh_query`).
+    // NODATA (NOERROR, zero wanted records) is a successful empty answer,
+    // matching the resolver-backed path — see `doh_query`. A CNAME-only
+    // answer remains an explicit unfollowed-alias failure.
     if parsed.rcode == 0 && parsed.records.is_empty() {
         if parsed.saw_cname {
             return fail(
@@ -962,7 +990,10 @@ pub async fn dot_query(
                 ),
             );
         }
-        return fail(FailureKind::Dns, format!("no {record_type} records found for {host}"));
+        return DnsObservation {
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+            ..base
+        };
     }
     if parsed.rcode != 0 {
         return DnsObservation {
@@ -1910,6 +1941,38 @@ mod tests {
             results.iter().any(|r| r.resolver == ResolverKind::Custom(fake.addr())),
             "custom row must be present: {results:?}"
         );
+    }
+
+    #[test]
+    fn aggregate_repeat_counts_nodata_as_success() {
+        let addr: SocketAddr = "192.0.2.53:53".parse().expect("static addr");
+        let bucket = vec![
+            DnsObservation {
+                hostname: "host.example".into(),
+                resolver: ResolverKind::Custom(addr),
+                record_type: DnsRecordType::Aaaa,
+                records: Vec::new(),
+                ttl: None,
+                latency_ms: Some(4),
+                error: None,
+            },
+            DnsObservation {
+                hostname: "host.example".into(),
+                resolver: ResolverKind::Custom(addr),
+                record_type: DnsRecordType::Aaaa,
+                records: Vec::new(),
+                ttl: None,
+                latency_ms: Some(5),
+                error: None,
+            },
+        ];
+        let r = aggregate_repeat(&bucket, DnsRecordType::Aaaa, 2);
+        assert_eq!(r.successes, 2);
+        assert_eq!(r.failures, 0);
+        assert_eq!(r.success_rate, 1.0);
+        assert_eq!(r.latency.count, 2);
+        assert_eq!(r.failure_counts, Vec::<crate::model::FailureCount>::new());
+        assert_eq!(r.ttl, None);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! confidence.
 
 use super::DiagnosticInput;
+use super::layer::is_tls_handshake_failure;
 use crate::model::{Confidence, Diagnosis, DiagnosticCategory, Evidence, FailureKind, Severity, TcpObservation};
 
 /// Evaluate independent filtering signals; raise a low/medium confidence
@@ -49,16 +50,14 @@ pub(super) fn filtering_rules(input: &DiagnosticInput, dns_disagreement: bool, o
         });
     }
     // A TLS failure counts only when the TLS observation's own classification
-    // proves the handshake was attempted (`TlsHandshake`/`Certificate`). A
-    // connection-layer failure kind is an inherited TCP failure (no handshake
-    // was attempted), so it is not an independent signal. This mirrors
+    // proves the handshake was attempted (`TlsHandshake`/`Certificate`/TLS-stage
+    // `Timeout`). A connection-layer failure kind is an inherited TCP failure
+    // (no handshake was attempted), so it is not an independent signal. This mirrors
     // `tls_layer_rules` and avoids relying on a separate TCP probe phase.
-    let has_tls_fail = input.tls.iter().any(|o| {
-        !o.success
-            && o.failure
-                .as_ref()
-                .is_some_and(|e| matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate))
-    });
+    let has_tls_fail = input
+        .tls
+        .iter()
+        .any(|o| !o.success && o.failure.as_ref().is_some_and(is_tls_handshake_failure));
     if has_tls_fail {
         signals += 1;
         evidence.push(Evidence {

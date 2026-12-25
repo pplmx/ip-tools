@@ -843,9 +843,9 @@ fn output_body_arg() -> Arg {
 /// `--output-body`; http/http2/http3 have both).
 fn max_body_bytes_arg(with_output_body: bool) -> Arg {
     let help = if with_output_body {
-        "bound the HTTP response-body read (default 1048576) and any --output-body write"
+        "bound the HTTP response-body read (default 1048576; 0 reads headers only) and any --output-body write"
     } else {
-        "bound the HTTP response-body read (default 1048576)"
+        "bound the HTTP response-body read (default 1048576; 0 reads headers only)"
     };
     Arg::new("max-body-bytes")
         .long("max-body-bytes")
@@ -1798,18 +1798,23 @@ struct TargetResolution {
 fn record_resolution_observation(
     obs: &DnsObservation,
     addrs: &mut Vec<IpAddr>,
-    explicit: &mut std::collections::BTreeMap<String, (bool, Option<String>)>,
+    explicit: &mut std::collections::BTreeMap<(String, String), (bool, Option<String>)>,
 ) {
+    let explicit_resolver = !matches!(&obs.resolver, ResolverKind::System);
+    let key = (obs.resolver.label(), obs.record_type.to_string());
     if let Some(error) = &obs.error {
-        if !matches!(&obs.resolver, ResolverKind::System) {
-            let entry = explicit.entry(obs.resolver.label()).or_insert((false, None));
+        if explicit_resolver {
+            let entry = explicit.entry(key).or_insert((false, None));
             if entry.1.is_none() {
                 entry.1 = Some(error.message.clone());
             }
         }
     } else {
-        if !matches!(&obs.resolver, ResolverKind::System) {
-            explicit.entry(obs.resolver.label()).or_insert((false, None)).0 = true;
+        // NODATA is a successful empty answer (records empty): it never
+        // marks a resolver as healthy/failed for another record type and
+        // must not trigger a warning on its own.
+        if explicit_resolver && !obs.records.is_empty() {
+            explicit.entry(key).or_insert((false, None)).0 = true;
         }
         addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
     }
@@ -1910,19 +1915,18 @@ async fn resolve_for_tcp_servers_detailed_with_client(
     )
     .await;
     let mut addrs = Vec::new();
-    let mut explicit: std::collections::BTreeMap<String, (bool, Option<String>)> = std::collections::BTreeMap::new();
+    let mut explicit: std::collections::BTreeMap<(String, String), (bool, Option<String>)> =
+        std::collections::BTreeMap::new();
     for obs in &observations {
         record_resolution_observation(obs, &mut addrs, &mut explicit);
     }
     let warnings: Vec<String> = explicit
         .into_iter()
-        .filter_map(|(label, (had_success, error))| {
-            (!had_success).then(|| {
-                format!(
-                    "resolver {label} failed for {host}: {}",
-                    error.unwrap_or_else(|| "no successful A/AAAA lookup".to_string())
-                )
-            })
+        .filter_map(|((label, _record_type), (had_success, error))| {
+            (!had_success)
+                .then_some(error)
+                .flatten()
+                .map(|error| format!("resolver {label} failed for {host}: {error}"))
         })
         .collect();
     // De-duplicate while preserving order.

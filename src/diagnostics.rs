@@ -62,16 +62,43 @@ pub fn diagnose(input: &DiagnosticInput) -> Vec<Diagnosis> {
     filtering::filtering_rules(input, dns_signal, &mut out);
 
     if out.is_empty() {
-        out.push(Diagnosis {
-            severity: Severity::Info,
-            category: DiagnosticCategory::Healthy,
-            confidence: Confidence::High,
-            summary: format!("No significant connectivity anomaly observed for {}", input.hostname),
-            evidence: vec![Evidence {
-                detail: "Every observed protocol layer succeeded or showed only expected behavior.".to_string(),
-            }],
-            possible_causes: Vec::new(),
-        });
+        let observed_layers = usize::from(!input.dns.is_empty())
+            + usize::from(!input.tcp.is_empty())
+            + usize::from(!input.tls.is_empty())
+            + usize::from(!input.http.is_empty())
+            + usize::from(!input.probes.is_empty());
+        if observed_layers == 0 {
+            out.push(Diagnosis {
+                severity: Severity::Info,
+                category: DiagnosticCategory::Unknown,
+                confidence: Confidence::Unknown,
+                summary: format!("No protocol observations were provided for {}", input.hostname),
+                evidence: Vec::new(),
+                possible_causes: Vec::new(),
+            });
+        } else {
+            let (confidence, detail) = if observed_layers >= 2 {
+                (
+                    Confidence::High,
+                    "Every observed protocol layer succeeded or showed only expected behavior.",
+                )
+            } else {
+                (
+                    Confidence::Low,
+                    "Only one protocol layer was observed; confidence is limited.",
+                )
+            };
+            out.push(Diagnosis {
+                severity: Severity::Info,
+                category: DiagnosticCategory::Healthy,
+                confidence,
+                summary: format!("No significant connectivity anomaly observed for {}", input.hostname),
+                evidence: vec![Evidence {
+                    detail: detail.to_string(),
+                }],
+                possible_causes: Vec::new(),
+            });
+        }
     }
     out
 }
@@ -155,6 +182,22 @@ mod tests {
         let tcp = [tp("1.1.1.1:443", true)];
         let out = diagnose(&input(&dns, &tcp, &[], &[], &[]));
         assert_eq!(categories(&out), vec![DiagnosticCategory::Healthy]);
+        assert_eq!(out[0].confidence, Confidence::High);
+    }
+
+    #[test]
+    fn empty_input_is_unknown_not_healthy() {
+        let out = diagnose(&input(&[], &[], &[], &[], &[]));
+        assert_eq!(categories(&out), vec![DiagnosticCategory::Unknown]);
+        assert_eq!(out[0].confidence, Confidence::Unknown);
+    }
+
+    #[test]
+    fn single_layer_healthy_is_low_confidence() {
+        let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1")];
+        let out = diagnose(&input(&dns, &[], &[], &[], &[]));
+        assert_eq!(categories(&out), vec![DiagnosticCategory::Healthy]);
+        assert_eq!(out[0].confidence, Confidence::Low);
     }
 
     #[test]
@@ -641,11 +684,10 @@ mod tests {
 
     #[test]
     fn http1_tls_handshake_stall_is_not_an_http_layer_error() {
-        // An HTTP/1.1 row whose TLS handshake stalled past the bound is now
-        // classified `TlsHandshake` by `connect_to` (previously a bare
-        // `Timeout` that `http_layer_rules` counted as an HTTP-layer error,
-        // double-counting the single TLS cause alongside the `Tls` verdict).
-        // The TLS-layer rule owns the stall; the Http rule must stay quiet.
+        // An HTTP/1.1 row whose TLS handshake stalled past the bound is a
+        // `Timeout`, but its `tls handshake to ...` stage message keeps it
+        // attributable to the TLS rule rather than double-counting it as an
+        // HTTP-layer error on the embedded h1/h2 row.
         let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1")];
         let tcp = [tp("1.1.1.1:443", true)];
         let tls = [TlsObservation {
@@ -658,7 +700,7 @@ mod tests {
             certificate: None,
             latency_ms: None,
             failure: Some(ProbeError {
-                kind: FailureKind::TlsHandshake,
+                kind: FailureKind::Timeout,
                 message: "tls handshake to 1.1.1.1:443 with SNI example.com timed out after 2s".into(),
             }),
         }];
@@ -678,7 +720,7 @@ mod tests {
             ttfb_ms: None,
             latency_ms: None,
             failure: Some(ProbeError {
-                kind: FailureKind::TlsHandshake,
+                kind: FailureKind::Timeout,
                 message: "tls handshake to 1.1.1.1:443 with SNI example.com timed out after 2s".into(),
             }),
         }];

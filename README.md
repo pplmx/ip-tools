@@ -129,6 +129,10 @@ ip-tools dns example.com example.org another.net   # DNS health sweep (multi-tar
 turn (or in parallel with `--concurrency N`, which keeps output in target
 order). Human output renders every host; `--json` with >1 target emits a
 per-target array; `--strict` fails if any resolver on any target failed.
+A NOERROR answer with no records of the requested type (NODATA, e.g. AAAA on
+an IPv4-only host) is a successful empty answer — rendered as
+`no <TYPE> records found` and counted as a success; NXDOMAIN, SERVFAIL,
+timeouts and other resolver errors remain failures.
 Every multi-target command also reads a target list from a file or stdin:
 `@hosts.txt` expands to the file's `host[:port]` lines (blank lines and `#`
 comments skipped) and `-` reads them from stdin, so a big sweep doesn't need
@@ -491,7 +495,8 @@ Only a failure mid-write (e.g. disk full) is best-effort and reported on
 stderr.
 
 `--max-body-bytes N` raises or lowers that response-body read cap (default
-`1048576`, i.e. 1 MiB) and the `--output-body` write together, so a genuinely
+`1048576`, i.e. 1 MiB; `0` reads headers only) and the `--output-body` write
+together, so a genuinely
 large API error, page, or download (the fixture's `big.invalid` serves 2 MiB)
 can be captured in full without weakening the default safety bound for
 everyone.
@@ -844,9 +849,9 @@ attempt (repeated `probe`), any HTTP response whose headers arrived but whose
 body did not complete (also a `--expect-*` violation), any configured resolver
 lookup that failed while another resolver answered (the probe family prints a
 `Warning:` even without `--strict`; `diagnose` raises a non-`Healthy` DNS
-diagnosis for the same condition), any failed DNS lookup (`dns`), any
-non-`Healthy` diagnosis (`diagnose`) or any lost hop (`route`). Output is still
-rendered in full; only the exit code changes.
+diagnosis for the same condition), any failed DNS lookup (`dns`; NODATA empty
+answers are successes), any non-`Healthy` diagnosis (`diagnose`) or any lost
+hop (`route`). Output is still rendered in full; only the exit code changes.
 
 `diagnose` also accepts `--fail-on low|medium|high` to gate on a minimum
 diagnosis severity instead of every non-`Healthy` verdict — useful when Low

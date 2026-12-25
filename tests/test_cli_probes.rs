@@ -1127,35 +1127,46 @@ fn dns_cli_escapes_control_bytes_in_wire_decoded_names() {
 }
 
 #[test]
-fn dns_cli_no_records_error_is_human_readable() {
-    // A host that has A records but no AAAA records (the responder answers
-    // NOERROR with zero AAAA answers) must surface a plain
-    // "no AAAA records found for ..." message — not hickory's internal
-    // Debug dump (`no records found for Query { name: Name("host.example."),
-    // query_type: AAAA, query_class: IN }`) that used to leak into the report.
+fn dns_cli_nodata_is_a_successful_empty_answer() {
+    // A NOERROR answer with zero AAAA records (NODATA) is a successful DNS
+    // response, not a lookup error. It must render its empty answer without
+    // leaking hickory's internal Debug struct and must carry error: null in
+    // JSON so --strict and repeat accounting do not treat an A-only host as a
+    // AAAA failure.
     let server = local_dns_server(&["192.0.2.77"], &[]);
-    let out = stdout(
-        &cmd()
-            .args([
-                "dns",
-                "host.example",
-                "--server",
-                &server.to_string(),
-                "--ipv6",
-                "--timeout",
-                "1200",
-            ])
-            .assert()
-            .success(),
-    );
+    let server_label = server.to_string();
+    let base = [
+        "dns",
+        "host.example",
+        "--server",
+        server_label.as_str(),
+        "--ipv6",
+        "--timeout",
+        "1200",
+    ];
+    let out = stdout(&cmd().args(base).assert().success());
     assert!(
-        out.contains("no AAAA records found for host.example"),
-        "the no-records reason should read as plain text: {out}"
+        out.contains("no AAAA records found"),
+        "the no-records answer should read as plain text: {out}"
     );
     assert!(
         !out.contains("Query {") && !out.contains("Name("),
         "hickory's internal Query/Name Debug must not leak into the report: {out}"
     );
+
+    let json = stdout(&cmd().args(base).arg("--json").assert().success());
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("dns JSON output");
+    let rows = parsed.as_array().expect("dns JSON array");
+    let custom = rows
+        .iter()
+        .find(|row| row["resolver"].as_str() == Some(server_label.as_str()) && row["record_type"] == "AAAA")
+        .expect("custom resolver AAAA row");
+    assert!(custom["error"].is_null(), "NODATA must not be an error: {custom}");
+    assert!(
+        custom["latency_ms"].is_number(),
+        "NODATA still carries a latency: {custom}"
+    );
+    assert_eq!(custom["records"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]

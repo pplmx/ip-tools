@@ -2,21 +2,28 @@
 
 use super::DiagnosticInput;
 use crate::model::{
-    Confidence, Diagnosis, DiagnosticCategory, Evidence, FailureKind, HttpObservation, ProbeResult, Severity,
+    Confidence, Diagnosis, DiagnosticCategory, Evidence, FailureKind, HttpObservation, ProbeError, ProbeResult,
+    Severity,
 };
 
-/// TLS handshake failures whose own classification proves the handshake stage
-/// was reached (a TCP connect failure carries its connection-layer kind, not
-/// `TlsHandshake`/`Certificate`). Deriving the stage from the TLS observation
-/// itself avoids letting a transient disagreement with a separate TCP probe
-/// phase hide a real handshake failure.
+/// Whether a TLS observation's failure proves the handshake stage was reached:
+/// TLS/certificate errors, or a timeout whose message names the TLS handshake
+/// (a TCP-connect timeout has a different stage message and remains a
+/// connection-layer failure).
+pub(super) fn is_tls_handshake_failure(error: &ProbeError) -> bool {
+    matches!(error.kind, FailureKind::TlsHandshake | FailureKind::Certificate)
+        || (error.kind == FailureKind::Timeout && error.message.starts_with("tls handshake to "))
+}
+
+/// TLS-stage failures whose own classification proves the handshake stage was
+/// reached (`TlsHandshake`/`Certificate`, or a `Timeout` naming the TLS
+/// handshake rather than TCP connect). Deriving the stage from the TLS
+/// observation itself avoids letting a transient disagreement with a separate
+/// TCP probe phase hide a real handshake failure.
 pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     let mut failing: Vec<String> = Vec::new();
     for t in input.tls.iter().filter(|o| !o.success) {
-        if t.failure
-            .as_ref()
-            .is_some_and(|e| matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate))
-        {
+        if t.failure.as_ref().is_some_and(is_tls_handshake_failure) {
             failing.push(t.destination.to_string());
         }
     }
@@ -90,7 +97,9 @@ pub(super) fn http_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>
             } else {
                 match e.kind {
                     FailureKind::Http | FailureKind::Protocol => true,
-                    FailureKind::Timeout => !e.message.starts_with("tcp connect to "),
+                    FailureKind::Timeout => {
+                        !e.message.starts_with("tcp connect to ") && !e.message.starts_with("tls handshake to ")
+                    }
                     _ => false,
                 }
             }

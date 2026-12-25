@@ -132,7 +132,7 @@ fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
         }
         (None, Some(ms)) => {
             if obs.records.is_empty() {
-                format!("no records ({ms} ms)")
+                format!("no {} records found ({ms} ms)", obs.record_type)
             } else {
                 let addrs: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
                 let ttl = obs.ttl.map_or_else(String::new, |t| format!(", ttl {t}s"));
