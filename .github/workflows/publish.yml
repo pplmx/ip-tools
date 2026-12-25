@@ -1,0 +1,45 @@
+name: Publish crate
+
+on:
+    workflow_dispatch:
+        inputs:
+            ref:
+                description: Git ref to publish
+                required: true
+                default: main
+            dry-run:
+                description: Run cargo publish --dry-run
+                required: false
+                type: boolean
+                default: false
+
+permissions:
+    contents: read
+
+env:
+    NO_HUSKY_HOOKS: "1"
+    RUSTUP_TOOLCHAIN: "1.100"
+
+jobs:
+    publish:
+        name: Publish to crates.io
+        runs-on: ubuntu-latest
+        steps:
+            -   name: Checkout repository
+                uses: actions/checkout@v7
+                with:
+                    ref: ${{ inputs.ref }}
+            -   name: Install Rust toolchain
+                uses: dtolnay/rust-toolchain@stable
+                with:
+                    toolchain: "1.100"
+            -   uses: Swatinem/rust-cache@v2
+            -   name: Publish crate
+                run: |
+                    if [[ "${{ inputs.dry-run }}" == "true" ]]; then
+                      cargo publish --locked --dry-run
+                    else
+                      cargo publish --locked
+                    fi
+                env:
+                    CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

@@ -141,7 +141,7 @@ jobs:
 
     publish-cargo:
         name: Publishing to Cargo
-        needs: [test, publish]
+        needs: test
         runs-on: ubuntu-latest
         steps:
             -   name: Checkout repository
