@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "network-programming"]
 exclude = [
     ".github/**",
     ".husky/**",
+    "AGENTS.md",
     "api-baseline.txt",
     "deny.toml",
     "justfile",
