@@ -1,10 +1,6 @@
 [global]
 disable = ["MD029", "MD034", "MD036", "MD041", "MD059", "MD033", "MD025"]
 respect-gitignore = true
-exclude = [
-    "CLAUDE.md",
-    "AGENTS.md",
-]
 
 [MD004]
 style = "dash"
@@ -28,7 +24,7 @@ punctuation = ".,;:!。，；：！"
 enabled = true
 style = "aligned"
 
-# Changelog entries are long single-line audit records, and Unreleased keeps
-# multiple Fixed blocks from successive audit rounds; do not rewrite history.
+# Changelog entries are long single-line records; keep them readable instead of
+# hard-wrapping historical entries.
 [per-file-ignores]
-"CHANGELOG.md" = ["MD013", "MD024"]
+"CHANGELOG.md" = ["MD013"]

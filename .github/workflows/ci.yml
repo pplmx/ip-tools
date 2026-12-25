@@ -7,6 +7,9 @@ on:
     pull_request:
     workflow_dispatch:
 
+env:
+    NO_HUSKY_HOOKS: "1"
+
 jobs:
 
     test:

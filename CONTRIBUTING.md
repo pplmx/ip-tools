@@ -33,13 +33,12 @@ depending on the types of changes defined by
 - `Fixed` for any bug fixes.
 - `Security` in case of vulnerabilities.
 
-If the required subsection does not exist yet under **Unreleased**, create it!
+If the required subsection does not exist yet under **Unreleased**, create it.
+Keep entries concise and user-visible; avoid recording internal process notes.
 
 ## Developing
 
 ### Set up
-
-This is no different than other Rust projects.
 
 ```shell
 git clone https://github.com/pplmx/ip-tools
@@ -47,11 +46,12 @@ cd ip-tools
 cargo test
 ```
 
-Git hooks (standalone shell scripts in `.husky/`) are activated by
-pointing `core.hooksPath` at them — run `just init` once after cloning.
-They enforce `cargo fmt --check` on commit (pre-commit), conventional commit
-messages (commit-msg), and the full local gate on push (`just quick`: fmt,
-clippy, Markdown, docs, doctests, tests). To skip hooks for a commit, use
+Git hooks live in `.husky/` and are installed automatically by
+[husky-rs](https://github.com/pplmx/husky-rs) when test dependencies build
+(`cargo test` or `just init`). They enforce `cargo fmt --check` on commit
+(`pre-commit`), Conventional Commits on commit messages (`commit-msg`), and
+the full local gate on push (`pre-push`: `just quick`). Skip installation with
+`NO_HUSKY_HOOKS=1 cargo test`, or skip a specific hook run with
 `HUSKY=0 git commit`.
 
 ### Project layout
@@ -72,6 +72,7 @@ from the binary CLI:
 - `src/bin/ip-tools/main.rs` + `src/bin/ip-tools/cli.rs` + `src/bin/ip-tools/cli/`
   — binary-only CLI (argument tree, handlers, progress rendering).
 - `tests/` — CLI and local-fixture integration tests; `benches/` — benchmarks.
+- `.husky/` — Git hooks managed by `husky-rs`.
 
 Module files use the modern `foo.rs` + `foo/` layout (no `mod.rs`), and
 `Cargo.toml` owns compiler/Clippy lint configuration in `[lints]`.

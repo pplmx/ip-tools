@@ -11,9 +11,6 @@ license = "MIT OR Apache-2.0"
 keywords = ["network", "diagnostics", "dns", "http", "quic"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = [
-    ".agents/**",
-    ".claude/**",
-    ".planning/**",
     ".github/**",
     ".husky/**",
     "api-baseline.txt",
@@ -82,6 +79,8 @@ libc = "0.2.192"
 [dev-dependencies]
 assert_cmd = "2.2.2"
 criterion = "0.8.2"
+# Installs the .husky/ git hooks automatically when test dependencies build.
+husky-rs = "0.4.1"
 predicates = "3.1.4"
 
 [profile.test]

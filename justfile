@@ -2,11 +2,11 @@
 default:
     @just --list
 
-# Install dev tools and set up git hooks
+# Install local dev tools; husky-rs installs .husky/ hooks during this build.
 init:
-    uv tool install rumdl
-    git config core.hooksPath .husky
-    @echo "Hooks installed. Run 'just quick' to test all local checks."
+    uv tool install rumdl==0.4.3
+    cargo test --no-run --workspace
+    @echo "Setup complete. Run 'just quick' to run all local checks."
 
 # Build release binary
 build:
