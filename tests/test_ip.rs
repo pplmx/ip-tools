@@ -1,4 +1,4 @@
-//! Integration tests for the legacy local-IP helpers.
+//! Integration tests for the local-IP helpers.
 
 use ip_x::{get_local_ip, list_net_ifs};
 

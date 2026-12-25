@@ -10,9 +10,8 @@ use crate::{RouteHop, RouteRepeat};
 #[must_use]
 pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
     let mut out = String::from("Traceroute\n");
-    // Column width shared across rows: the historical 40-wide host column
-    // stays so short rows are byte-identical, but a longer hostname / IPv6
-    // literal widens the column so the rtt column never lands ragged.
+    // Widen the host column to the longest hostname/IPv6 literal so the rtt
+    // column never lands ragged.
     let host_w = hops
         .iter()
         .map(|h| {
@@ -23,8 +22,7 @@ pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
             }
         })
         .max()
-        .unwrap_or(0)
-        .max(40);
+        .unwrap_or(0);
     for hop in hops {
         if hop.lost || hop.addr.is_none() {
             let _ = writeln!(out, "  {:>2}  {}", hop.ttl, style.fail("*"));
@@ -74,8 +72,8 @@ fn route_repeat_host_cell(hop: &crate::RouteHopStats) -> String {
 #[must_use]
 pub fn render_route_repeat(style: &Style, repeat: &RouteRepeat) -> String {
     let mut out = format!("Traceroute ({} runs)\n", repeat.runs);
-    // Shared host column width like `render_route`: 40 when all hosts fit,
-    // widened to the longest host so the answered/lost columns stay aligned.
+    // Shared host column width like `render_route`, widened to the longest
+    // host so the answered/lost columns stay aligned.
     let host_w = repeat
         .hops
         .iter()
@@ -83,7 +81,7 @@ pub fn render_route_repeat(style: &Style, repeat: &RouteRepeat) -> String {
         .map(|h| route_repeat_host_cell(h).chars().count())
         .max()
         .unwrap_or(0)
-        .max(40);
+        .max(1);
     for hop in &repeat.hops {
         if hop.answered == 0 {
             let star = style.fail("*");

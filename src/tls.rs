@@ -21,6 +21,8 @@ pub const ALPN_H2: &[&[u8]] = &[b"h2"];
 
 pub(crate) const ALPN_DOT: &[&[u8]] = &[b"dot"];
 
+// rustls marks the ring provider deprecated in favor of newer providers; this
+// crate deliberately uses ring through quinn and tokio-rustls.
 #[allow(deprecated)]
 pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
@@ -61,6 +63,67 @@ pub enum TlsProtocol {
     Tls12,
     /// TLS 1.3 only.
     Tls13,
+}
+
+/// Trust policy shared by TLS, HTTP, and QUIC probes.
+#[derive(Debug, Clone, Copy)]
+pub enum TlsTrust<'a> {
+    /// Verify the peer against the process system roots.
+    SystemRoots,
+    /// Verify the peer against an explicit root store.
+    CustomRoots(&'a rustls::RootCertStore),
+    /// Skip certificate validation.
+    Insecure,
+}
+
+impl<'a> TlsTrust<'a> {
+    pub(crate) fn mode(self) -> TlsMode<'a> {
+        match self {
+            Self::SystemRoots => TlsMode::Roots(roots_ref()),
+            Self::CustomRoots(roots) => TlsMode::Roots(roots),
+            Self::Insecure => TlsMode::Insecure,
+        }
+    }
+}
+
+/// Options for a single TLS handshake probe.
+#[derive(Debug, Clone, Copy)]
+pub struct TlsProbeOptions<'a> {
+    /// Host presented as SNI.
+    pub sni: &'a str,
+    /// Whole-probe timeout.
+    pub timeout: Duration,
+    /// TLS protocol selection.
+    pub protocol: TlsProtocol,
+    /// TLS trust policy.
+    pub trust: TlsTrust<'a>,
+}
+
+impl<'a> TlsProbeOptions<'a> {
+    /// Start with system roots, automatic TLS version, and `sni`.
+    #[must_use]
+    pub const fn new(sni: &'a str, timeout: Duration) -> Self {
+        Self {
+            sni,
+            timeout,
+            protocol: TlsProtocol::Auto,
+            trust: TlsTrust::SystemRoots,
+        }
+    }
+
+    /// Set the TLS protocol selection.
+    #[must_use]
+    pub const fn protocol(mut self, protocol: TlsProtocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    /// Set the TLS trust policy.
+    #[must_use]
+    pub const fn trust(mut self, trust: TlsTrust<'a>) -> Self {
+        self.trust = trust;
+        self
+    }
 }
 
 static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
@@ -375,51 +438,16 @@ pub(crate) async fn connect_to(
     })
 }
 
-/// Probe a TLS handshake.
-pub async fn probe(destination: SocketAddr, sni: &str, timeout: Duration) -> TlsObservation {
+/// Probe a TLS handshake using shared options.
+pub async fn probe_with_options(destination: SocketAddr, options: TlsProbeOptions<'_>) -> TlsObservation {
     probe_impl(
         destination,
-        sni,
-        timeout,
-        TlsMode::Roots(roots_ref()),
-        TlsProtocol::Auto,
+        options.sni,
+        options.timeout,
+        options.trust.mode(),
+        options.protocol,
     )
     .await
-}
-
-/// [`probe`] with an explicit TLS protocol version.
-pub async fn probe_with_version(
-    destination: SocketAddr,
-    sni: &str,
-    timeout: Duration,
-    protocol: TlsProtocol,
-) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Roots(roots_ref()), protocol).await
-}
-
-/// [`probe`] trusting an explicit root store.
-pub async fn probe_with_roots(
-    destination: SocketAddr,
-    sni: &str,
-    timeout: Duration,
-    roots: &rustls::RootCertStore,
-) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Roots(roots), TlsProtocol::Auto).await
-}
-
-/// [`probe`] without certificate validation.
-pub async fn probe_insecure(destination: SocketAddr, sni: &str, timeout: Duration) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Insecure, TlsProtocol::Auto).await
-}
-
-/// [`probe_insecure`] with an explicit TLS protocol version.
-pub async fn probe_insecure_with_version(
-    destination: SocketAddr,
-    sni: &str,
-    timeout: Duration,
-    protocol: TlsProtocol,
-) -> TlsObservation {
-    probe_impl(destination, sni, timeout, TlsMode::Insecure, protocol).await
 }
 
 async fn probe_impl(

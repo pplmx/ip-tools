@@ -1,13 +1,9 @@
-//! Local IP address and interface helpers.
-//!
-//! Kept in a dedicated module and re-exported from the crate root so the
-//! historical [`crate::get_local_ip`] / [`crate::list_net_ifs`] surface stays
-//! intact without cluttering the library root.
+//! Local IP address and interface helpers, re-exported from the crate root.
 
 use local_ip_address::{list_afinet_netifas, local_ip};
 use std::net::IpAddr;
 
-/// Error type for the legacy local-IP helpers.
+/// Error type for local IP and interface queries.
 #[derive(Debug, thiserror::Error)]
 pub enum IpXError {
     /// Failed to determine the local IP address.

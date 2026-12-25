@@ -20,11 +20,15 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
             csv_render: Some(render_tls_csv),
             expect: None, /* `--expect-*` is an HTTP response-shape assertion (`tls` has no status/body) */
             probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| async move {
-                if insecure {
-                    ip_tls::probe_insecure_with_version(dest, &host, timeout, protocol).await
+                let trust = if insecure {
+                    ip_tls::TlsTrust::Insecure
                 } else {
-                    ip_tls::probe_with_version(dest, &host, timeout, protocol).await
-                }
+                    ip_tls::TlsTrust::SystemRoots
+                };
+                let options = ip_tls::TlsProbeOptions::new(&host, timeout)
+                    .protocol(protocol)
+                    .trust(trust);
+                ip_tls::probe_with_options(dest, options).await
             },
         },
     )

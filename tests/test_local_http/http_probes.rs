@@ -3,15 +3,9 @@ use crate::common::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn http1_probe_gets_200_from_local_fixture() {
     let fixture = FixtureServer::start().await;
-    let obs = http::probe_with_roots(
+    let obs = http_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(obs.failure.is_none(), "http1 probe failed: {:?}", obs.failure);
@@ -22,7 +16,7 @@ async fn http1_probe_gets_200_from_local_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_probe_gets_200_from_cleartext_fixture() {
     let fixture = FixtureServer::start().await;
-    let obs = http::probe_plain(fixture.plain_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let obs = http_probe(fixture.plain_addr(), http_plain("localhost", "GET", "/", timeout())).await;
     assert!(obs.failure.is_none(), "plain probe failed: {:?}", obs.failure);
     assert_eq!(obs.status, Some(200), "expected 200: {obs:?}");
     assert_eq!(obs.protocol.as_deref(), Some("HTTP/1.1"));
@@ -37,7 +31,7 @@ async fn plain_probe_gets_200_from_cleartext_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_repeat_aggregates_cleartext_http() {
     let fixture = FixtureServer::start().await;
-    let r = probe::http_repeat_plain(fixture.plain_addr(), "localhost", "GET", "/", &[], None, 3, timeout()).await;
+    let r = probe::http_repeat(fixture.plain_addr(), http_plain("localhost", "GET", "/", timeout()), 3).await;
     assert_eq!(r.failures, 0, "plaintext repeat should be all-success: {r:?}");
     assert_eq!(r.successes, 3, "expected 3/3 success: {r:?}");
     assert_eq!(
@@ -50,15 +44,9 @@ async fn plain_repeat_aggregates_cleartext_http() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http2_probe_gets_200_from_local_fixture() {
     let fixture = FixtureServer::start().await;
-    let obs = http2::probe_with_roots(
+    let obs = http2_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(obs.failure.is_none(), "http2 probe failed: {:?}", obs.failure);
@@ -72,15 +60,9 @@ async fn http2_probe_gets_200_from_local_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_probe_gets_200_from_local_fixture() {
     let fixture = FixtureServer::start().await;
-    let obs = http3::probe_with_roots(
+    let obs = http3_probe(
         fixture.udp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(obs.failure.is_none(), "http3 probe failed: {:?}", obs.failure);
@@ -92,15 +74,9 @@ async fn http3_probe_gets_200_from_local_fixture() {
 async fn http_probes_capture_ttfb() {
     let fixture = FixtureServer::start().await;
 
-    let h1 = http::probe_with_roots(
+    let h1 = http_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(h1.ttfb_ms.is_some(), "http1 must capture ttfb: {h1:?}");
@@ -109,15 +85,9 @@ async fn http_probes_capture_ttfb() {
         "ttfb must not exceed total latency: {h1:?}"
     );
 
-    let h2 = http2::probe_with_roots(
+    let h2 = http2_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(h2.ttfb_ms.is_some(), "http2 must capture ttfb: {h2:?}");
@@ -126,15 +96,9 @@ async fn http_probes_capture_ttfb() {
         "ttfb must not exceed total latency: {h2:?}"
     );
 
-    let h3 = http3::probe_with_roots(
+    let h3 = http3_probe(
         fixture.udp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        &fixture.roots,
+        http_roots("localhost", "GET", "/", timeout(), &fixture.roots),
     )
     .await;
     assert!(h3.ttfb_ms.is_some(), "http3 must capture ttfb: {h3:?}");
@@ -149,14 +113,9 @@ async fn http_probes_send_request_body_through_echo() {
     let fixture = FixtureServer::start().await;
     let marker = b"body-marker-7f3a";
 
-    let h1 = http::probe_insecure(
+    let h1 = http_probe(
         fixture.tcp_addr(),
-        "echo.invalid",
-        "POST",
-        "/",
-        &[],
-        Some(marker),
-        timeout(),
+        http_insecure("echo.invalid", "POST", "/", timeout()).body(Some(marker)),
     )
     .await;
     assert!(h1.failure.is_none(), "h1 body probe: {h1:?}");
@@ -165,14 +124,9 @@ async fn http_probes_send_request_body_through_echo() {
         "h1 must echo the request body: {h1:?}"
     );
 
-    let h2 = http2::probe_insecure(
+    let h2 = http2_probe(
         fixture.tcp_addr(),
-        "echo.invalid",
-        "POST",
-        "/",
-        &[],
-        Some(marker),
-        timeout(),
+        http_insecure("echo.invalid", "POST", "/", timeout()).body(Some(marker)),
     )
     .await;
     assert!(h2.failure.is_none(), "h2 body probe: {h2:?}");
@@ -181,14 +135,9 @@ async fn http_probes_send_request_body_through_echo() {
         "h2 must echo the request body: {h2:?}"
     );
 
-    let h3 = http3::probe_insecure(
+    let h3 = http3_probe(
         fixture.udp_addr(),
-        "echo.invalid",
-        "POST",
-        "/",
-        &[],
-        Some(marker),
-        timeout(),
+        http_insecure("echo.invalid", "POST", "/", timeout()).body(Some(marker)),
     )
     .await;
     assert!(h3.failure.is_none(), "h3 body probe: {h3:?}");
@@ -202,7 +151,7 @@ async fn http_probes_send_request_body_through_echo() {
 async fn default_verification_rejects_self_signed_but_insecure_accepts() {
     let fixture = FixtureServer::start().await;
 
-    let rejected = tls::probe(fixture.tcp_addr(), "localhost", timeout()).await;
+    let rejected = tls_probe(fixture.tcp_addr(), tls_opts("localhost", timeout())).await;
     assert!(
         !rejected.success,
         "system roots must reject the self-signed fixture: {rejected:?}"
@@ -223,7 +172,7 @@ async fn default_verification_rejects_self_signed_but_insecure_accepts() {
         "captured certificate must carry the fixture SANs: {rejected_cert:?}"
     );
 
-    let accepted = tls::probe_insecure(fixture.tcp_addr(), "localhost", timeout()).await;
+    let accepted = tls_probe(fixture.tcp_addr(), tls_insecure("localhost", timeout())).await;
     assert!(accepted.success, "insecure tls probe should succeed: {accepted:?}");
     assert_eq!(accepted.version.as_deref(), Some("TLSv1.3"));
 }
@@ -231,7 +180,11 @@ async fn default_verification_rejects_self_signed_but_insecure_accepts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn validating_mode_captures_certificate_for_wrong_hostname() {
     let fixture = FixtureServer::start().await;
-    let obs = tls::probe_with_roots(fixture.tcp_addr(), "wrong.example", timeout(), &fixture.roots).await;
+    let obs = tls_probe(
+        fixture.tcp_addr(),
+        tls_roots("wrong.example", timeout(), &fixture.roots),
+    )
+    .await;
     assert!(!obs.success, "name mismatch must fail validation: {obs:?}");
     assert_eq!(
         obs.failure.as_ref().map(|e| e.kind),
@@ -262,7 +215,7 @@ async fn validating_mode_captures_certificate_for_wrong_hostname() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_default_verification_reports_certificate_failure() {
     let fixture = FixtureServer::start().await;
-    let obs = http3::probe(fixture.udp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let obs = http3_probe(fixture.udp_addr(), http_opts("localhost", "GET", "/", timeout())).await;
     let failure = obs.failure.as_ref().expect("self-signed cert must be rejected");
     assert_eq!(
         failure.kind,
@@ -276,14 +229,9 @@ async fn http3_default_verification_reports_certificate_failure() {
 async fn http2_large_post_keeps_early_response_when_server_does_not_read_body() {
     let fixture = FixtureServer::start().await;
     let body = vec![b'x'; 512 * 1024];
-    let obs = http2::probe_insecure(
+    let obs = http2_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "POST",
-        "/",
-        &[],
-        Some(&body),
-        timeout(),
+        http_insecure("localhost", "POST", "/", timeout()).body(Some(&body)),
     )
     .await;
     assert!(
@@ -297,7 +245,11 @@ async fn http2_large_post_keeps_early_response_when_server_does_not_read_body() 
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_invalid_server_name_is_protocol_error_before_network() {
     let fixture = FixtureServer::start().await;
-    let obs = http3::probe_insecure(fixture.udp_addr(), "not a host name", "GET", "/", &[], None, timeout()).await;
+    let obs = http3_probe(
+        fixture.udp_addr(),
+        http_insecure("not a host name", "GET", "/", timeout()),
+    )
+    .await;
     let failure = obs.failure.as_ref().expect("invalid server name must fail");
     assert_eq!(failure.kind, ip_x::FailureKind::Protocol, "{failure:?}");
     assert!(failure.message.contains("server name"), "{failure:?}");
@@ -306,12 +258,12 @@ async fn http3_invalid_server_name_is_protocol_error_before_network() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http_probes_work_insecure_against_self_signed_fixture() {
     let fixture = FixtureServer::start().await;
-    let h1 = http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let h1 = http_probe(fixture.tcp_addr(), http_insecure("localhost", "GET", "/", timeout())).await;
     assert_eq!(h1.status, Some(200), "http1 insecure: {h1:?}");
-    let h2 = http2::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let h2 = http2_probe(fixture.tcp_addr(), http_insecure("localhost", "GET", "/", timeout())).await;
     assert_eq!(h2.status, Some(200), "http2 insecure: {h2:?}");
     assert_eq!(h2.protocol.as_deref(), Some("HTTP/2"));
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "localhost", "GET", "/", &[], None, timeout()).await;
+    let h3 = http3_probe(fixture.udp_addr(), http_insecure("localhost", "GET", "/", timeout())).await;
     assert_eq!(h3.status, Some(200), "http3 insecure: {h3:?}");
     assert_eq!(h3.protocol.as_deref(), Some("HTTP/3"));
 }
@@ -322,7 +274,11 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 async fn http_probes_record_302_location_instead_of_following() {
     let fixture = FixtureServer::start().await;
 
-    let h1 = http::probe_insecure(fixture.tcp_addr(), "redirect.invalid", "GET", "/", &[], None, timeout()).await;
+    let h1 = http_probe(
+        fixture.tcp_addr(),
+        http_insecure("redirect.invalid", "GET", "/", timeout()),
+    )
+    .await;
     assert!(h1.failure.is_none(), "http1 redirect probe: {h1:?}");
     assert_eq!(h1.status, Some(302), "http1 must record the 302: {h1:?}");
     assert_eq!(
@@ -331,7 +287,11 @@ async fn http_probes_record_302_location_instead_of_following() {
         "http1 must record the Location, not chase it: {h1:?}"
     );
 
-    let h2 = http2::probe_insecure(fixture.tcp_addr(), "redirect.invalid", "GET", "/", &[], None, timeout()).await;
+    let h2 = http2_probe(
+        fixture.tcp_addr(),
+        http_insecure("redirect.invalid", "GET", "/", timeout()),
+    )
+    .await;
     assert!(h2.failure.is_none(), "http2 redirect probe: {h2:?}");
     assert_eq!(h2.status, Some(302), "http2 must record the 302: {h2:?}");
     assert_eq!(
@@ -340,7 +300,11 @@ async fn http_probes_record_302_location_instead_of_following() {
         "http2 must record the Location, not chase it: {h2:?}"
     );
 
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "redirect.invalid", "GET", "/", &[], None, timeout()).await;
+    let h3 = http3_probe(
+        fixture.udp_addr(),
+        http_insecure("redirect.invalid", "GET", "/", timeout()),
+    )
+    .await;
     assert!(h3.failure.is_none(), "http3 redirect probe: {h3:?}");
     assert_eq!(h3.status, Some(302), "http3 must record the 302: {h3:?}");
     assert_eq!(
@@ -354,7 +318,7 @@ async fn http_probes_record_302_location_instead_of_following() {
 async fn http_probes_cap_oversized_response_bodies() {
     let fixture = FixtureServer::start().await;
 
-    let h1 = http::probe_insecure(fixture.tcp_addr(), "big.invalid", "GET", "/", &[], None, timeout()).await;
+    let h1 = http_probe(fixture.tcp_addr(), http_insecure("big.invalid", "GET", "/", timeout())).await;
     assert!(h1.failure.is_none(), "http1 big-body probe: {h1:?}");
     assert_eq!(h1.status, Some(200), "http1 big-body probe: {h1:?}");
     assert!(
@@ -362,7 +326,7 @@ async fn http_probes_cap_oversized_response_bodies() {
         "http1 must cap the body at {MAX_BODY_BYTES} bytes, got {h1:?}"
     );
 
-    let h2 = http2::probe_insecure(fixture.tcp_addr(), "big.invalid", "GET", "/", &[], None, timeout()).await;
+    let h2 = http2_probe(fixture.tcp_addr(), http_insecure("big.invalid", "GET", "/", timeout())).await;
     assert!(h2.failure.is_none(), "http2 big-body probe: {h2:?}");
     assert_eq!(h2.status, Some(200), "http2 big-body probe: {h2:?}");
     assert!(
@@ -370,7 +334,7 @@ async fn http_probes_cap_oversized_response_bodies() {
         "http2 must cap the body at {MAX_BODY_BYTES} bytes, got {h2:?}"
     );
 
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "big.invalid", "GET", "/", &[], None, timeout()).await;
+    let h3 = http3_probe(fixture.udp_addr(), http_insecure("big.invalid", "GET", "/", timeout())).await;
     assert!(h3.failure.is_none(), "http3 big-body probe: {h3:?}");
     assert_eq!(h3.status, Some(200), "http3 big-body probe: {h3:?}");
     assert!(
@@ -384,50 +348,16 @@ async fn max_body_bytes_is_a_strict_bound_for_all_protocols() {
     let fixture = FixtureServer::start().await;
     let cap = 128u64;
 
-    let h1 = http::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "big.invalid",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        cap,
-        None,
-    )
-    .await;
+    let options = http_insecure("big.invalid", "GET", "/", timeout()).max_body_bytes(cap);
+    let h1 = http_probe(fixture.tcp_addr(), options).await;
     assert_eq!(h1.body_bytes, Some(cap), "http1 must stop exactly at the cap: {h1:?}");
     assert!(h1.body_capped, "http1 oversize body must be flagged capped: {h1:?}");
 
-    let h2 = http2::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "big.invalid",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        cap,
-        None,
-    )
-    .await;
+    let h2 = http2_probe(fixture.tcp_addr(), options).await;
     assert_eq!(h2.body_bytes, Some(cap), "http2 must stop exactly at the cap: {h2:?}");
     assert!(h2.body_capped, "http2 oversize body must be flagged capped: {h2:?}");
 
-    let h3 = http3::probe_insecure_output(
-        fixture.udp_addr(),
-        "big.invalid",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        cap,
-        None,
-    )
-    .await;
+    let h3 = http3_probe(fixture.udp_addr(), options).await;
     assert_eq!(h3.body_bytes, Some(cap), "http3 must stop exactly at the cap: {h3:?}");
     assert!(h3.body_capped, "http3 oversize body must be flagged capped: {h3:?}");
 }
@@ -437,56 +367,22 @@ async fn body_exactly_at_the_cap_is_not_marked_capped() {
     let fixture = FixtureServer::start().await;
     let cap = 2u64; // the fixture's Normal response body is "ok"
 
-    let h1 = http::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        cap,
-        None,
-    )
-    .await;
+    let options = http_insecure("localhost", "GET", "/", timeout()).max_body_bytes(cap);
+    let h1 = http_probe(fixture.tcp_addr(), options).await;
     assert_eq!(h1.body_bytes, Some(cap), "http1 exact-cap body: {h1:?}");
     assert!(
         !h1.body_capped,
         "http1 exact-cap body must not be marked capped: {h1:?}"
     );
 
-    let h2 = http2::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        cap,
-        None,
-    )
-    .await;
+    let h2 = http2_probe(fixture.tcp_addr(), options).await;
     assert_eq!(h2.body_bytes, Some(cap), "http2 exact-cap body: {h2:?}");
     assert!(
         !h2.body_capped,
         "http2 exact-cap body must not be marked capped: {h2:?}"
     );
 
-    let h3 = http3::probe_insecure_output(
-        fixture.udp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        cap,
-        None,
-    )
-    .await;
+    let h3 = http3_probe(fixture.udp_addr(), options).await;
     assert_eq!(h3.body_bytes, Some(cap), "http3 exact-cap body: {h3:?}");
     assert!(
         !h3.body_capped,
@@ -513,7 +409,7 @@ async fn http_body_transport_error_keeps_observed_response_metadata() {
         let _ = stream.shutdown().await;
     });
 
-    let obs = http::probe_plain(addr, "localhost", "GET", "/", &[], None, timeout()).await;
+    let obs = http_probe(addr, http_plain("localhost", "GET", "/", timeout())).await;
     server.await.expect("server task");
     assert!(
         obs.failure.is_some(),
@@ -548,7 +444,7 @@ async fn http_body_transport_error_keeps_observed_response_metadata() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_capped_body_is_still_sized() {
     let fixture = FixtureServer::start().await;
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "big.invalid", "GET", "/", &[], None, timeout()).await;
+    let h3 = http3_probe(fixture.udp_addr(), http_insecure("big.invalid", "GET", "/", timeout())).await;
     let bytes = h3.body_bytes.expect("http3 body bytes present");
     assert!(
         bytes > MAX_BODY_BYTES - 128 * 1024,
@@ -561,7 +457,7 @@ async fn stalled_body_reports_incomplete_for_all_protocols() {
     let fixture = FixtureServer::start().await;
     let stall = Duration::from_secs(2);
 
-    let h1 = http::probe_insecure(fixture.tcp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    let h1 = http_probe(fixture.tcp_addr(), http_insecure("stall.invalid", "GET", "/", stall)).await;
     assert_eq!(h1.status, Some(200), "http1 headers received: {h1:?}");
     assert!(
         h1.failure.is_none(),
@@ -572,7 +468,7 @@ async fn stalled_body_reports_incomplete_for_all_protocols() {
         "http1 must report a stalled body as incomplete: {h1:?}"
     );
 
-    let h2 = http2::probe_insecure(fixture.tcp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    let h2 = http2_probe(fixture.tcp_addr(), http_insecure("stall.invalid", "GET", "/", stall)).await;
     assert_eq!(h2.status, Some(200), "http2 headers received: {h2:?}");
     assert!(
         h2.failure.is_none(),
@@ -583,7 +479,7 @@ async fn stalled_body_reports_incomplete_for_all_protocols() {
         "http2 must report a stalled body as incomplete: {h2:?}"
     );
 
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    let h3 = http3_probe(fixture.udp_addr(), http_insecure("stall.invalid", "GET", "/", stall)).await;
     assert_eq!(h3.status, Some(200), "http3 headers received: {h3:?}");
     assert!(
         h3.failure.is_none(),

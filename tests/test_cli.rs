@@ -29,24 +29,6 @@ fn test_no_subcommand_exits_with_error() {
 }
 
 #[test]
-fn test_rejected_old_flag_get_ip() {
-    let mut cmd = Command::cargo_bin("ip-x").unwrap();
-    cmd.args(["get", "--ip"])
-        .assert()
-        .failure()
-        .stderr(contains("unexpected argument"));
-}
-
-#[test]
-fn test_rejected_old_flag_list_all() {
-    let mut cmd = Command::cargo_bin("ip-x").unwrap();
-    cmd.args(["list", "--all"])
-        .assert()
-        .failure()
-        .stderr(contains("unexpected argument"));
-}
-
-#[test]
 fn test_get_json_output() {
     let mut cmd = Command::cargo_bin("ip-x").unwrap();
     let output = cmd.arg("get").arg("--json").assert().success();

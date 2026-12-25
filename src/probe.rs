@@ -1,44 +1,16 @@
+use crate::http::HttpProbeOptions;
 use crate::model::probe::{FailureCount, ProbeResult, StatusCount};
 use crate::model::{FailureKind, HttpObservation, LatencyStats};
 use crate::tcp;
+use crate::tls::TlsProbeOptions;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-/// Repeatedly probe a TLS handshake.
-pub async fn tls_repeat(
-    destination: SocketAddr,
-    sni: &str,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-) -> ProbeResult {
-    tls_repeat_with_version(
-        destination,
-        sni,
-        attempts,
-        timeout,
-        insecure,
-        crate::tls::TlsProtocol::Auto,
-    )
-    .await
-}
-
-/// [`tls_repeat`] with an explicit TLS protocol version.
-pub async fn tls_repeat_with_version(
-    destination: SocketAddr,
-    sni: &str,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-    protocol: crate::tls::TlsProtocol,
-) -> ProbeResult {
-    repeat_impl(destination, attempts, || async {
-        let obs = if insecure {
-            crate::tls::probe_insecure_with_version(destination, sni, timeout, protocol).await
-        } else {
-            crate::tls::probe_with_version(destination, sni, timeout, protocol).await
-        };
+/// Repeatedly probe a TLS handshake using shared options.
+pub async fn tls_repeat(destination: SocketAddr, options: TlsProbeOptions<'_>, attempts: usize) -> ProbeResult {
+    repeat_impl(destination, attempts, || async move {
+        let obs = crate::tls::probe_with_options(destination, options).await;
         if obs.success {
             (true, obs.latency_ms, None, None, None)
         } else {
@@ -61,70 +33,8 @@ pub async fn tcp_repeat(destination: SocketAddr, attempts: usize, timeout: Durat
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Repeatedly probe HTTPS/HTTP/1.1.
-pub async fn http_repeat(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-) -> ProbeResult {
-    http_repeat_with_version(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        attempts,
-        timeout,
-        insecure,
-        crate::tls::TlsProtocol::Auto,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// [`http_repeat`] with an explicit TLS protocol version.
-pub async fn http_repeat_with_version(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-    protocol: crate::tls::TlsProtocol,
-) -> ProbeResult {
-    let trust = if insecure {
-        crate::http::HttpTrust::Insecure
-    } else {
-        crate::http::HttpTrust::SystemRoots
-    };
-    let options = crate::http::HttpProbeOptions::new(host, method, path, timeout)
-        .headers(headers)
-        .body(body)
-        .protocol(protocol)
-        .trust(trust);
-    http_repeat_with_options(destination, options, attempts).await
-}
-
-/// Repeatedly probe HTTP/1.1 using shared [`crate::http::HttpProbeOptions`].
-///
-/// Each attempt runs [`crate::http::probe_with_options`] with `options`, so
-/// `max_body_bytes`, trust policy and capture path apply to every attempt.
-pub async fn http_repeat_with_options(
-    destination: SocketAddr,
-    options: crate::http::HttpProbeOptions<'_>,
-    attempts: usize,
-) -> ProbeResult {
+/// Repeatedly probe HTTP/1.1 using shared [`HttpProbeOptions`].
+pub async fn http_repeat(destination: SocketAddr, options: HttpProbeOptions<'_>, attempts: usize) -> ProbeResult {
     repeat_impl(destination, attempts, || async move {
         let obs = crate::http::probe_with_options(destination, options).await;
         http_outcome(obs)
@@ -132,98 +42,19 @@ pub async fn http_repeat_with_options(
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // see `http_repeat`
-/// Repeatedly probe cleartext HTTP/1.1.
-pub async fn http_repeat_plain(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-) -> ProbeResult {
-    let options = crate::http::HttpProbeOptions::new(host, method, path, timeout)
-        .headers(headers)
-        .body(body)
-        .plain(true);
-    http_repeat_with_options(destination, options, attempts).await
-}
-
-#[allow(clippy::too_many_arguments)] // see `http_repeat`
-/// Repeatedly probe HTTPS/HTTP/2.
-pub async fn http2_repeat(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-) -> ProbeResult {
-    http2_repeat_with_version(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        attempts,
-        timeout,
-        insecure,
-        crate::tls::TlsProtocol::Auto,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// [`http2_repeat`] with an explicit TLS protocol version.
-pub async fn http2_repeat_with_version(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-    protocol: crate::tls::TlsProtocol,
-) -> ProbeResult {
-    repeat_impl(destination, attempts, || async {
-        let obs = if insecure {
-            crate::http2::probe_insecure_with_version(destination, host, method, path, headers, body, timeout, protocol)
-                .await
-        } else {
-            crate::http2::probe_with_version(destination, host, method, path, headers, body, timeout, protocol).await
-        };
+/// Repeatedly probe HTTP/2 using shared [`HttpProbeOptions`].
+pub async fn http2_repeat(destination: SocketAddr, options: HttpProbeOptions<'_>, attempts: usize) -> ProbeResult {
+    repeat_impl(destination, attempts, || async move {
+        let obs = crate::http2::probe_with_options(destination, options).await;
         http_outcome(obs)
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // see `http_repeat`
-/// Repeatedly probe HTTPS/HTTP/3.
-pub async fn http3_repeat(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    attempts: usize,
-    timeout: Duration,
-    insecure: bool,
-) -> ProbeResult {
-    repeat_impl(destination, attempts, || async {
-        let obs = if insecure {
-            crate::http3::probe_insecure(destination, host, method, path, headers, body, timeout).await
-        } else {
-            crate::http3::probe(destination, host, method, path, headers, body, timeout).await
-        };
+/// Repeatedly probe HTTP/3 using shared [`HttpProbeOptions`].
+pub async fn http3_repeat(destination: SocketAddr, options: HttpProbeOptions<'_>, attempts: usize) -> ProbeResult {
+    repeat_impl(destination, attempts, || async move {
+        let obs = crate::http3::probe_with_options(destination, options).await;
         http_outcome(obs)
     })
     .await

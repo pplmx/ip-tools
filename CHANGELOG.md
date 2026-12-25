@@ -3,6 +3,15 @@
 All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- Public probe APIs now use `HttpProbeOptions`, `TlsProbeOptions`,
+  `TlsTrust`, and options-based repeat functions; positional wrappers were
+  removed.
+- Removed stale naming and documentation remnants.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
@@ -23,9 +32,6 @@ All notable changes are documented here. The format follows
 
 ### Changed
 
-- Renamed the crate, library crate, CLI binary, and repository from
-  `ip-tools` to `ip-x`; the library import path is now `ip_x`, the CLI command
-  is `ip-x`, and the public `IpToolsError` type is now `IpXError`.
 - Rust 2024 / MSRV 1.100; dependency, lint, CI, CD, and API-baseline tooling
   updated and centralized in `Cargo.toml` and `justfile`.
 - CLI argument tree, report renderers, protocol rules, and shared HTTP helpers
@@ -64,12 +70,3 @@ All notable changes are documented here. The format follows
 
 - Upgraded `hickory-resolver`/`hickory-proto` for DNS parsing advisories;
   `cargo audit` and `cargo deny` run in CI.
-
-## [0.2.0] - 2026-07-24
-
-- Initial Rust CLI/library baseline: local IP/interface commands, JSON output,
-  tests, benchmarks, CI, and contributor tooling.
-
-## [v0.1.0] - 2022-08-02
-
-- Initial release.

@@ -15,22 +15,12 @@ use crate::http::shared::{
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage, TlsObservation};
+use crate::tls::TlsTrust;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-
-/// Trust policy for an HTTPS/HTTP probe.
-#[derive(Debug, Clone, Copy)]
-pub enum HttpTrust<'a> {
-    /// Verify the peer against the process system roots.
-    SystemRoots,
-    /// Verify the peer against an explicit root store.
-    CustomRoots(&'a rustls::RootCertStore),
-    /// Skip certificate validation.
-    Insecure,
-}
 
 /// Options shared by the HTTP/1.1, HTTP/2 and HTTP/3 probe entry points.
 #[derive(Debug, Clone, Copy)]
@@ -54,7 +44,7 @@ pub struct HttpProbeOptions<'a> {
     /// Optional capture path for the bounded response body.
     pub output: Option<&'a std::path::Path>,
     /// TLS trust policy.
-    pub trust: HttpTrust<'a>,
+    pub trust: TlsTrust<'a>,
     /// Use cleartext HTTP/1.1 (HTTP/1.1 only; default `false`).
     pub plain: bool,
 }
@@ -74,7 +64,7 @@ impl<'a> HttpProbeOptions<'a> {
             protocol: crate::tls::TlsProtocol::Auto,
             max_body_bytes: MAX_BODY_BYTES,
             output: None,
-            trust: HttpTrust::SystemRoots,
+            trust: TlsTrust::SystemRoots,
             plain: false,
         }
     }
@@ -116,7 +106,7 @@ impl<'a> HttpProbeOptions<'a> {
 
     /// Set the TLS trust policy.
     #[must_use]
-    pub const fn trust(mut self, trust: HttpTrust<'a>) -> Self {
+    pub const fn trust(mut self, trust: TlsTrust<'a>) -> Self {
         self.trust = trust;
         self
     }
@@ -127,255 +117,6 @@ impl<'a> HttpProbeOptions<'a> {
         self.plain = plain;
         self
     }
-}
-
-/// Probe one destination over HTTPS/HTTP/1.1, presenting `host` as SNI/Host.
-/// Failures are returned in the observation; redirects are not followed.
-pub async fn probe(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        crate::tls::TlsProtocol::Auto,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// Probe one destination over cleartext HTTP/1.1 (no TLS handshake).
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_plain(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> HttpObservation {
-    plain_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe_plain`] with an explicit body cap and optional capture path.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_plain_output(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    max_body_bytes: u64,
-    output: Option<&std::path::Path>,
-) -> HttpObservation {
-    plain_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        max_body_bytes,
-        output,
-    )
-    .await
-}
-
-/// [`probe`] offering only the given TLS protocol version.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_with_version(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    protocol: crate::tls::TlsProtocol,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        protocol,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe`] trusting an explicit root store, for verifying TLS fixtures.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_with_roots(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    roots: &rustls::RootCertStore,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(roots),
-        crate::tls::TlsProtocol::Auto,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe`] without certificate validation (the `--insecure` CLI flag).
-pub async fn probe_insecure(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Insecure,
-        crate::tls::TlsProtocol::Auto,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe_with_version`] with an explicit body cap and optional capture path.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_with_version_output(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    protocol: crate::tls::TlsProtocol,
-    max_body_bytes: u64,
-    output: Option<&std::path::Path>,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        protocol,
-        max_body_bytes,
-        output,
-    )
-    .await
-}
-
-/// [`probe_insecure`] offering only the given TLS protocol version.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_insecure_with_version(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    protocol: crate::tls::TlsProtocol,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Insecure,
-        protocol,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe_insecure_with_version`] with an explicit body cap and capture path.
-#[allow(clippy::too_many_arguments)]
-pub async fn probe_insecure_with_version_output(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    protocol: crate::tls::TlsProtocol,
-    max_body_bytes: u64,
-    output: Option<&std::path::Path>,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Insecure,
-        protocol,
-        max_body_bytes,
-        output,
-    )
-    .await
 }
 
 /// Probe one destination using shared options (HTTP/1.1 TLS or plain mode).
@@ -394,11 +135,7 @@ pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptio
         )
         .await;
     }
-    let mode = match options.trust {
-        HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        HttpTrust::CustomRoots(roots) => crate::tls::TlsMode::Roots(roots),
-        HttpTrust::Insecure => crate::tls::TlsMode::Insecure,
-    };
+    let mode = options.trust.mode();
     probe_impl(
         destination,
         options.host,

@@ -12,17 +12,21 @@
 - Rust 库 crate：`ip_x`，导入方式为 `use ip_x::...`。
 - 公开错误类型：`IpXError`。
 - 仓库：`https://github.com/pplmx/ip-x`。
-- 旧名：项目曾用名 `ip-tools`。这是个人自用项目，**不要**为旧的
-  `ip-tools` crate 发布弃用通知或补丁，也不要改回旧名。
-- `ip-x` 命令名是刻意选择，避免 `ipx` 与 crates.io 已占用包和
-  Novell IPX 历史协议撞名；不要改成 `ipx` 或拆成包名/命令名不一致。
-- 本地工作目录可能仍叫 `ip-tools`，这不是改回旧名的理由。
+- 这是个人自用工具，不维护历史别名、兼容层或弃用通知。
+- 包名、命令和仓库名固定为 `ip-x`；不要改成 `ipx`，也不要拆分包名与
+  命令名。
 
 ## 代码入口与文档职责
 
 - CLI 入口：`src/bin/ip-x/main.rs`；子命令和参数定义在
   `src/bin/ip-x/cli/`。
 - 公共库入口：`src/lib.rs`；行为实现按模块组织在 `src/`。
+- 探测 API：单次探测使用 `http::probe_with_options`、
+  `http2::probe_with_options`、`http3::probe_with_options` 或
+  `tls::probe_with_options`；重复探测使用 `probe::http_repeat`、
+  `probe::http2_repeat`、`probe::http3_repeat` 或 `probe::tls_repeat`。
+  选项由 `HttpProbeOptions` / `TlsProbeOptions` 构造，信任策略统一使用
+  `TlsTrust`；不要新增按参数组合复制的位置参数 wrapper。
 - 集成测试：`tests/`；使用进程内 fixture，不依赖外部网络。
 - 用户可见行为、参数和限制：`README.md` 是权威正文。
 - 版本、依赖、lints、crate 元数据：`Cargo.toml` 和 `Cargo.lock`。

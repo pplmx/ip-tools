@@ -1,8 +1,8 @@
+use crate::http::HttpProbeOptions;
 use crate::http::shared::{
-    BodyCollector, MAX_BODY_BYTES, collect_response_headers, parse_content_length, response_has_no_body,
-    validate_probe_inputs, validate_request_authority, write_body_file_async,
+    BodyCollector, collect_response_headers, parse_content_length, response_has_no_body, validate_probe_inputs,
+    validate_request_authority, write_body_file_async,
 };
-use crate::http::{HttpProbeOptions, HttpTrust};
 use crate::model::http::HttpObservation;
 use crate::model::tls::TlsObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage};
@@ -65,139 +65,6 @@ fn client_endpoint(destination: SocketAddr) -> Result<Endpoint, String> {
     Endpoint::client(bind_addr).map_err(|e| format!("could not bind QUIC endpoint {bind_addr}: {e}"))
 }
 
-/// Probe one destination over HTTP/3/QUIC.
-pub async fn probe(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// [`probe`] trusting an explicit root store.
-pub async fn probe_with_roots(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    roots: &rustls::RootCertStore,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(roots),
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-/// [`probe`] without certificate validation.
-pub async fn probe_insecure(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Insecure,
-        MAX_BODY_BYTES,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// [`probe`] with body cap and optional capture path.
-pub async fn probe_output(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    max_body_bytes: u64,
-    output: Option<&std::path::Path>,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        max_body_bytes,
-        output,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-/// [`probe_insecure`] with body cap and optional capture path.
-pub async fn probe_insecure_output(
-    destination: SocketAddr,
-    host: &str,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-    max_body_bytes: u64,
-    output: Option<&std::path::Path>,
-) -> HttpObservation {
-    probe_impl(
-        destination,
-        host,
-        method,
-        path,
-        headers,
-        body,
-        timeout,
-        crate::tls::TlsMode::Insecure,
-        max_body_bytes,
-        output,
-    )
-    .await
-}
-
 /// Probe one destination over HTTP/3/QUIC using shared options.
 ///
 /// QUIC always uses TLS 1.3; `plain` and `TlsProtocol::Tls12` are rejected
@@ -224,11 +91,7 @@ pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptio
             stage: Some(ProbeStage::Http),
         });
     }
-    let mode = match options.trust {
-        HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
-        HttpTrust::CustomRoots(roots) => crate::tls::TlsMode::Roots(roots),
-        HttpTrust::Insecure => crate::tls::TlsMode::Insecure,
-    };
+    let mode = options.trust.mode();
     probe_impl(
         destination,
         options.host,

@@ -1,10 +1,12 @@
 use super::output::{csv_field, failure_counts_csv, push_csv_error, push_csv_unresolved_row, push_latency_csv};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
+use ip_x::http::HttpProbeOptions;
 use ip_x::model::ProbeResult;
 use ip_x::probe as ip_probe;
 use ip_x::report::render_probe;
 use ip_x::style::Style;
+use ip_x::tls::{TlsProbeOptions, TlsTrust};
 use std::process::ExitCode;
 
 #[derive(Clone, Debug, Default)]
@@ -198,67 +200,39 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
                 async move {
                     let header_refs: Vec<(&str, &str)> =
                         headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let trust = if insecure {
+                        TlsTrust::Insecure
+                    } else {
+                        TlsTrust::SystemRoots
+                    };
                     match protocol.as_str() {
                         "tls" => {
-                            ip_probe::tls_repeat_with_version(dest, &host, count, timeout, insecure, tls_protocol).await
+                            let options = TlsProbeOptions::new(&host, timeout).protocol(tls_protocol).trust(trust);
+                            ip_probe::tls_repeat(dest, options, count).await
                         }
                         "http" => {
-                            if plain {
-                                ip_probe::http_repeat_plain(
-                                    dest,
-                                    &host,
-                                    &method,
-                                    &path,
-                                    &header_refs,
-                                    body.as_deref(),
-                                    count,
-                                    timeout,
-                                )
-                                .await
-                            } else {
-                                ip_probe::http_repeat_with_version(
-                                    dest,
-                                    &host,
-                                    &method,
-                                    &path,
-                                    &header_refs,
-                                    body.as_deref(),
-                                    count,
-                                    timeout,
-                                    insecure,
-                                    tls_protocol,
-                                )
-                                .await
-                            }
+                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                                .headers(&header_refs)
+                                .body(body.as_deref())
+                                .protocol(tls_protocol)
+                                .trust(trust)
+                                .plain(plain);
+                            ip_probe::http_repeat(dest, options, count).await
                         }
                         "http2" => {
-                            ip_probe::http2_repeat_with_version(
-                                dest,
-                                &host,
-                                &method,
-                                &path,
-                                &header_refs,
-                                body.as_deref(),
-                                count,
-                                timeout,
-                                insecure,
-                                tls_protocol,
-                            )
-                            .await
+                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                                .headers(&header_refs)
+                                .body(body.as_deref())
+                                .protocol(tls_protocol)
+                                .trust(trust);
+                            ip_probe::http2_repeat(dest, options, count).await
                         }
                         "http3" => {
-                            ip_probe::http3_repeat(
-                                dest,
-                                &host,
-                                &method,
-                                &path,
-                                &header_refs,
-                                body.as_deref(),
-                                count,
-                                timeout,
-                                insecure,
-                            )
-                            .await
+                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                                .headers(&header_refs)
+                                .body(body.as_deref())
+                                .trust(trust);
+                            ip_probe::http3_repeat(dest, options, count).await
                         }
                         _ => ip_probe::tcp_repeat(dest, count, timeout).await,
                     }

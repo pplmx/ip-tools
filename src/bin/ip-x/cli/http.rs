@@ -2,14 +2,14 @@ use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row}
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::http as ip_http;
-use ip_x::http::{HttpProbeOptions, HttpTrust};
+use ip_x::http::HttpProbeOptions;
 use ip_x::http2 as ip_http2;
 use ip_x::http3 as ip_http3;
 use ip_x::model::HttpObservation;
 use ip_x::report::{cert_covers_hostname, render_http, render_http_plain};
 use ip_x::style::Style;
 use ip_x::target::strip_host_brackets;
-use ip_x::tls::TlsProtocol;
+use ip_x::tls::{TlsProtocol, TlsTrust};
 use std::process::ExitCode;
 
 struct HttpProbeArgs {
@@ -113,9 +113,9 @@ async fn run_flavor(sub_m: &ArgMatches, style: Style, flavor: HttpFlavor) -> Exi
                         headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
                     let output = output_body.as_deref().map(std::path::Path::new);
                     let trust = if insecure {
-                        HttpTrust::Insecure
+                        TlsTrust::Insecure
                     } else {
-                        HttpTrust::SystemRoots
+                        TlsTrust::SystemRoots
                     };
                     let options = HttpProbeOptions::new(&host, &method, &path, timeout)
                         .headers(&header_refs)

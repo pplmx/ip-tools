@@ -4,7 +4,7 @@ use clap::ArgMatches;
 use ip_x::diagnostics::{DiagnosticInput, diagnose};
 use ip_x::dns::DnsClient;
 use ip_x::http as ip_http;
-use ip_x::http::{HttpProbeOptions, HttpTrust};
+use ip_x::http::HttpProbeOptions;
 use ip_x::http2 as ip_http2;
 use ip_x::http3 as ip_http3;
 use ip_x::model::{
@@ -443,14 +443,18 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
             Vec::new()
         } else {
             let sni: Arc<str> = Arc::from(presented);
+            let trust = if insecure {
+                ip_tls::TlsTrust::Insecure
+            } else {
+                ip_tls::TlsTrust::SystemRoots
+            };
             parallel_map_with_limit(destinations.clone(), probe_limit.clone(), move |d| {
                 let sni = Arc::clone(&sni);
                 async move {
-                    if insecure {
-                        ip_tls::probe_insecure_with_version(d, sni.as_ref(), timeout, tls_protocol).await
-                    } else {
-                        ip_tls::probe_with_version(d, sni.as_ref(), timeout, tls_protocol).await
-                    }
+                    let options = ip_tls::TlsProbeOptions::new(sni.as_ref(), timeout)
+                        .protocol(tls_protocol)
+                        .trust(trust);
+                    ip_tls::probe_with_options(d, options).await
                 }
             })
             .await
@@ -489,12 +493,12 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
                     .plain(plain)
                     .protocol(tls_protocol)
                     .trust(if insecure {
-                        HttpTrust::Insecure
+                        ip_tls::TlsTrust::Insecure
                     } else {
-                        HttpTrust::SystemRoots
+                        ip_tls::TlsTrust::SystemRoots
                     })
                     .max_body_bytes(max_body_bytes);
-                let http = ip_probe::http_repeat_with_options(d, options, count).await;
+                let http = ip_probe::http_repeat(d, options, count).await;
                 [ip_probe::tcp_repeat(d, count, timeout).await, http]
             }
         })
@@ -656,146 +660,72 @@ async fn collect_http_probes(request: HttpProbeRequest) -> Vec<HttpObservation> 
         tls_protocol,
         max_body_bytes,
     } = request;
+    let trust = if insecure {
+        ip_tls::TlsTrust::Insecure
+    } else {
+        ip_tls::TlsTrust::SystemRoots
+    };
     let (dest_1, dest_2, dest_3) = (destinations.clone(), destinations.clone(), destinations);
     let (limit_1, limit_2, limit_3) = (probe_limit.clone(), probe_limit.clone(), probe_limit);
-
     let http1_request = Arc::clone(&shared_request);
+    let http2_request = Arc::clone(&shared_request);
+    let http3_request = shared_request;
+
     let http1_fut = async move {
         parallel_map_with_limit(dest_1, limit_1, move |d| {
             let request = Arc::clone(&http1_request);
             async move {
-                let header_refs = request.header_refs();
-                if plain {
-                    ip_http::probe_plain_output(
-                        d,
-                        &request.host,
-                        &request.method,
-                        &request.path,
-                        &header_refs,
-                        request.body.as_deref(),
-                        timeout,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                } else if insecure {
-                    ip_http::probe_insecure_with_version_output(
-                        d,
-                        &request.host,
-                        &request.method,
-                        &request.path,
-                        &header_refs,
-                        request.body.as_deref(),
-                        timeout,
-                        tls_protocol,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                } else {
-                    ip_http::probe_with_version_output(
-                        d,
-                        &request.host,
-                        &request.method,
-                        &request.path,
-                        &header_refs,
-                        request.body.as_deref(),
-                        timeout,
-                        tls_protocol,
-                        max_body_bytes,
-                        None,
-                    )
-                    .await
-                }
+                let headers = request.header_refs();
+                let options = HttpProbeOptions::new(&request.host, &request.method, &request.path, timeout)
+                    .headers(&headers)
+                    .body(request.body.as_deref())
+                    .protocol(tls_protocol)
+                    .max_body_bytes(max_body_bytes)
+                    .trust(trust)
+                    .plain(plain);
+                ip_http::probe_with_options(d, options).await
             }
         })
         .await
     };
 
-    let http2_request = Arc::clone(&shared_request);
     let http2_fut = async move {
         if plain {
-            Vec::new()
-        } else {
-            parallel_map_with_limit(dest_2, limit_2, move |d| {
-                let request = Arc::clone(&http2_request);
-                async move {
-                    let header_refs = request.header_refs();
-                    if insecure {
-                        ip_http2::probe_insecure_with_version_output(
-                            d,
-                            &request.host,
-                            &request.method,
-                            &request.path,
-                            &header_refs,
-                            request.body.as_deref(),
-                            timeout,
-                            tls_protocol,
-                            max_body_bytes,
-                            None,
-                        )
-                        .await
-                    } else {
-                        ip_http2::probe_with_version_output(
-                            d,
-                            &request.host,
-                            &request.method,
-                            &request.path,
-                            &header_refs,
-                            request.body.as_deref(),
-                            timeout,
-                            tls_protocol,
-                            max_body_bytes,
-                            None,
-                        )
-                        .await
-                    }
-                }
-            })
-            .await
+            return Vec::new();
         }
+        parallel_map_with_limit(dest_2, limit_2, move |d| {
+            let request = Arc::clone(&http2_request);
+            async move {
+                let headers = request.header_refs();
+                let options = HttpProbeOptions::new(&request.host, &request.method, &request.path, timeout)
+                    .headers(&headers)
+                    .body(request.body.as_deref())
+                    .protocol(tls_protocol)
+                    .max_body_bytes(max_body_bytes)
+                    .trust(trust);
+                ip_http2::probe_with_options(d, options).await
+            }
+        })
+        .await
     };
 
-    let http3_request = Arc::clone(&shared_request);
     let http3_fut = async move {
         if plain {
-            Vec::new()
-        } else {
-            parallel_map_with_limit(dest_3, limit_3, move |d| {
-                let request = Arc::clone(&http3_request);
-                async move {
-                    let header_refs = request.header_refs();
-                    if insecure {
-                        ip_http3::probe_insecure_output(
-                            d,
-                            &request.host,
-                            &request.method,
-                            &request.path,
-                            &header_refs,
-                            request.body.as_deref(),
-                            timeout,
-                            max_body_bytes,
-                            None,
-                        )
-                        .await
-                    } else {
-                        ip_http3::probe_output(
-                            d,
-                            &request.host,
-                            &request.method,
-                            &request.path,
-                            &header_refs,
-                            request.body.as_deref(),
-                            timeout,
-                            max_body_bytes,
-                            None,
-                        )
-                        .await
-                    }
-                }
-            })
-            .await
+            return Vec::new();
         }
+        parallel_map_with_limit(dest_3, limit_3, move |d| {
+            let request = Arc::clone(&http3_request);
+            async move {
+                let headers = request.header_refs();
+                let options = HttpProbeOptions::new(&request.host, &request.method, &request.path, timeout)
+                    .headers(&headers)
+                    .body(request.body.as_deref())
+                    .max_body_bytes(max_body_bytes)
+                    .trust(trust);
+                ip_http3::probe_with_options(d, options).await
+            }
+        })
+        .await
     };
 
     let (mut http1, mut http2, mut http3) = tokio::join!(http1_fut, http2_fut, http3_fut);

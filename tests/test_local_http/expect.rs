@@ -276,7 +276,7 @@ async fn http1_205_without_content_length_is_bodyless() {
     });
     let obs = tokio::time::timeout(
         Duration::from_millis(900),
-        http::probe_plain(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(800)),
+        http_probe(addr, http_plain("localhost", "GET", "/", Duration::from_millis(800))),
     )
     .await
     .expect("a legal 205 must not stall until the timeout");
@@ -305,14 +305,11 @@ async fn http1_transfer_encoding_header_is_not_forwarded() {
             .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
             .await;
     });
-    let obs = http::probe_plain(
+    let obs = http_probe(
         addr,
-        "localhost",
-        "POST",
-        "/",
-        &[("transfer-encoding", "gzip")],
-        Some(b"hello"),
-        Duration::from_secs(2),
+        http_plain("localhost", "POST", "/", Duration::from_secs(2))
+            .headers(&[("transfer-encoding", "gzip")])
+            .body(Some(b"hello")),
     )
     .await;
     assert!(obs.failure.is_none(), "probe must complete: {obs:?}");
@@ -334,10 +331,14 @@ async fn library_rejects_non_origin_path_and_bad_authority_before_network() {
     let addr = listener.local_addr().expect("listener addr");
 
     for obs in [
-        http::probe_plain(addr, "localhost", "GET", "healthz", &[], None, timeout()).await,
-        http::probe_plain(addr, "localhost", "GET", "@evil/x", &[], None, timeout()).await,
-        http2::probe(addr, "localhost", "GET", "healthz", &[], None, timeout()).await,
-        http2::probe(addr, "localhost", "GET", "/", &[("host", "@evil")], None, timeout()).await,
+        http_probe(addr, http_plain("localhost", "GET", "healthz", timeout())).await,
+        http_probe(addr, http_plain("localhost", "GET", "@evil/x", timeout())).await,
+        http2_probe(addr, http_opts("localhost", "GET", "healthz", timeout())).await,
+        http2_probe(
+            addr,
+            http_opts("localhost", "GET", "/", timeout()).headers(&[("host", "@evil")]),
+        )
+        .await,
     ] {
         assert_eq!(
             obs.failure.as_ref().map(|e| e.kind),
@@ -345,7 +346,7 @@ async fn library_rejects_non_origin_path_and_bad_authority_before_network() {
             "non-origin path/bad authority must fail as Protocol: {obs:?}"
         );
     }
-    let h3 = http3::probe_insecure(addr, "localhost", "GET", "healthz", &[], None, timeout()).await;
+    let h3 = http3_probe(addr, http_insecure("localhost", "GET", "healthz", timeout())).await;
     assert_eq!(
         h3.failure.as_ref().map(|e| e.kind),
         Some(ip_x::FailureKind::Protocol),
@@ -360,7 +361,7 @@ async fn library_rejects_non_origin_path_and_bad_authority_before_network() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_lowercase_head_is_not_treated_as_head() {
     let fixture = FixtureServer::start().await;
-    let obs = http3::probe_insecure(fixture.udp_addr(), "localhost", "head", "/", &[], None, timeout()).await;
+    let obs = http3_probe(fixture.udp_addr(), http_insecure("localhost", "head", "/", timeout())).await;
     assert!(
         obs.failure.is_none(),
         "lowercase extension method must complete: {obs:?}"
@@ -378,44 +379,12 @@ async fn zero_body_cap_skips_body_and_preserves_output_capture() {
     let out_path = dir.join("capture.bin");
     std::fs::write(&out_path, b"PREVIOUS CAPTURE").expect("seed capture");
 
-    let h1 = http::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        0,
-        Some(&out_path),
-    )
-    .await;
-    let h2 = http2::probe_insecure_with_version_output(
-        fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Auto,
-        0,
-        Some(&out_path),
-    )
-    .await;
-    let h3 = http3::probe_insecure_output(
-        fixture.udp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        0,
-        Some(&out_path),
-    )
-    .await;
+    let options = http_insecure("localhost", "GET", "/", timeout())
+        .max_body_bytes(0)
+        .output(Some(&out_path));
+    let h1 = http_probe(fixture.tcp_addr(), options).await;
+    let h2 = http2_probe(fixture.tcp_addr(), options).await;
+    let h3 = http3_probe(fixture.udp_addr(), options).await;
     for obs in [&h1, &h2, &h3] {
         assert!(obs.failure.is_none(), "zero cap is headers-only success: {obs:?}");
         assert_eq!(obs.status, Some(200), "{obs:?}");

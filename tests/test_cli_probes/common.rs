@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Integration tests for the probe-family and diagnose CLI subcommands
 //! against local listeners and fixtures. No privileges required; a few
 //! resolver-path tests still query the host's configured system resolver (in

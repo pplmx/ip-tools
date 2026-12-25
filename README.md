@@ -8,9 +8,6 @@ Network observability and diagnostics toolkit in Rust. It measures DNS, TCP,
 TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, and route behavior, then turns the
 observations into deterministic, evidence-based diagnoses.
 
-This project was formerly named `ip-tools`; the library crate is `ip_x` and
-the CLI command is `ip-x`.
-
 ## Quick start
 
 ```shell
@@ -131,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Development
 
- `just quick` runs fmt, clippy, Markdown, docs, doctests, and tests; `just ci`
+`just quick` runs fmt, clippy, Markdown, docs, doctests, and tests; `just ci`
  runs the full gate. Tests use local in-process fixtures (`test-server` feature)
  and need no external network. See [CONTRIBUTING.md](CONTRIBUTING.md) and
  [AGENTS.md](AGENTS.md) for repository-specific agent rules.

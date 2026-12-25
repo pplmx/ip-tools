@@ -1,10 +1,8 @@
 # Build artifacts
 /target/
-**/*.rs.bk
 
 # Tool caches
 .rumdl_cache/
-.ruff_cache/
 
 # Local editor / OS files
 .DS_Store

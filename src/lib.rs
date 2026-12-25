@@ -39,4 +39,4 @@ pub use model::{
     ProbeError, ProbeResult, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
 };
 pub use route::{RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig, aggregate_runs, traceroute_repeat};
-pub use tls::TlsProtocol;
+pub use tls::{TlsProbeOptions, TlsProtocol, TlsTrust};

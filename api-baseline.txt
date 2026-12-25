@@ -26,10 +26,6 @@ pub ip_x::error::DiagError::InvalidTarget
 pub ip_x::error::DiagError::InvalidTarget::input: alloc::string::String
 pub ip_x::error::DiagError::InvalidTarget::reason: alloc::string::String
 pub mod ip_x::http
-pub enum ip_x::http::HttpTrust<'a>
-pub ip_x::http::HttpTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
-pub ip_x::http::HttpTrust::Insecure
-pub ip_x::http::HttpTrust::SystemRoots
 pub struct ip_x::http::HttpProbeOptions<'a>
 pub ip_x::http::HttpProbeOptions::body: core::option::Option<&'a [u8]>
 pub ip_x::http::HttpProbeOptions::headers: &'a [(&'a str, &'a str)]
@@ -41,7 +37,7 @@ pub ip_x::http::HttpProbeOptions::path: &'a str
 pub ip_x::http::HttpProbeOptions::plain: bool
 pub ip_x::http::HttpProbeOptions::protocol: ip_x::tls::TlsProtocol
 pub ip_x::http::HttpProbeOptions::timeout: core::time::Duration
-pub ip_x::http::HttpProbeOptions::trust: ip_x::http::HttpTrust<'a>
+pub ip_x::http::HttpProbeOptions::trust: ip_x::tls::TlsTrust<'a>
 impl<'a> ip_x::http::HttpProbeOptions<'a>
 pub const fn ip_x::http::HttpProbeOptions<'a>::body(self, core::option::Option<&'a [u8]>) -> Self
 pub const fn ip_x::http::HttpProbeOptions<'a>::headers(self, &'a [(&'a str, &'a str)]) -> Self
@@ -50,43 +46,22 @@ pub const fn ip_x::http::HttpProbeOptions<'a>::new(&'a str, &'a str, &'a str, co
 pub const fn ip_x::http::HttpProbeOptions<'a>::output(self, core::option::Option<&'a std::path::Path>) -> Self
 pub const fn ip_x::http::HttpProbeOptions<'a>::plain(self, bool) -> Self
 pub const fn ip_x::http::HttpProbeOptions<'a>::protocol(self, ip_x::tls::TlsProtocol) -> Self
-pub const fn ip_x::http::HttpProbeOptions<'a>::trust(self, ip_x::http::HttpTrust<'a>) -> Self
+pub const fn ip_x::http::HttpProbeOptions<'a>::trust(self, ip_x::tls::TlsTrust<'a>) -> Self
 pub const ip_x::http::BODY_SNIPPET_BYTES: usize
 pub const ip_x::http::HTTPS_DEFAULT_PORT: u16
 pub const ip_x::http::HTTP_DEFAULT_PORT: u16
 pub const ip_x::http::MAX_BODY_BYTES: u64
 pub const ip_x::http::MAX_BODY_BYTES_LIMIT: u64
 pub const ip_x::http::MAX_REQUEST_BODY_BYTES: usize
-pub async fn ip_x::http::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_plain_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
 pub async fn ip_x::http::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
 pub fn ip_x::http::validate_h2_h3_request_headers<T: core::convert::AsRef<str>, U: core::convert::AsRef<str>>(&[(T, U)]) -> core::result::Result<(), alloc::string::String>
 pub fn ip_x::http::validate_max_body_bytes(u64) -> core::result::Result<(), alloc::string::String>
 pub fn ip_x::http::validate_request_authority(&str, u16) -> core::result::Result<(), alloc::string::String>
 pub fn ip_x::http::validate_request_target(&str, &str) -> core::result::Result<(), alloc::string::String>
 pub mod ip_x::http2
-pub async fn ip_x::http2::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_insecure_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
 pub async fn ip_x::http2::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http2::probe_with_version_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, ip_x::tls::TlsProtocol, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
 pub mod ip_x::http3
-pub async fn ip_x::http3::probe(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http3::probe_insecure(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http3::probe_insecure_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http3::probe_output(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, u64, core::option::Option<&std::path::Path>) -> ip_x::model::http::HttpObservation
 pub async fn ip_x::http3::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>) -> ip_x::model::http::HttpObservation
-pub async fn ip_x::http3::probe_with_roots(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::http::HttpObservation
 pub mod ip_x::model
 pub mod ip_x::model::diagnosis
 pub enum ip_x::model::diagnosis::Confidence
@@ -490,16 +465,11 @@ pub ip_x::model::TlsObservation::sni: alloc::string::String
 pub ip_x::model::TlsObservation::success: bool
 pub ip_x::model::TlsObservation::version: core::option::Option<alloc::string::String>
 pub mod ip_x::probe
-pub async fn ip_x::probe::http2_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http2_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http3_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http_repeat(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http_repeat_plain(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http_repeat_with_options(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::http_repeat_with_version(core::net::socket_addr::SocketAddr, &str, &str, &str, &[(&str, &str)], core::option::Option<&[u8]>, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http2_repeat(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http3_repeat(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::http_repeat(core::net::socket_addr::SocketAddr, ip_x::http::HttpProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
 pub async fn ip_x::probe::tcp_repeat(core::net::socket_addr::SocketAddr, usize, core::time::Duration) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::tls_repeat(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool) -> ip_x::model::probe::ProbeResult
-pub async fn ip_x::probe::tls_repeat_with_version(core::net::socket_addr::SocketAddr, &str, usize, core::time::Duration, bool, ip_x::tls::TlsProtocol) -> ip_x::model::probe::ProbeResult
+pub async fn ip_x::probe::tls_repeat(core::net::socket_addr::SocketAddr, ip_x::tls::TlsProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
 pub mod ip_x::report
 pub fn ip_x::report::cert_covers_hostname(&str, &[alloc::string::String]) -> bool
 pub fn ip_x::report::render_diagnoses(&ip_x::style::Style, &[ip_x::model::diagnosis::Diagnosis]) -> alloc::string::String
@@ -566,14 +536,23 @@ pub enum ip_x::tls::TlsProtocol
 pub ip_x::tls::TlsProtocol::Auto
 pub ip_x::tls::TlsProtocol::Tls12
 pub ip_x::tls::TlsProtocol::Tls13
+pub enum ip_x::tls::TlsTrust<'a>
+pub ip_x::tls::TlsTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
+pub ip_x::tls::TlsTrust::Insecure
+pub ip_x::tls::TlsTrust::SystemRoots
+pub struct ip_x::tls::TlsProbeOptions<'a>
+pub ip_x::tls::TlsProbeOptions::protocol: ip_x::tls::TlsProtocol
+pub ip_x::tls::TlsProbeOptions::sni: &'a str
+pub ip_x::tls::TlsProbeOptions::timeout: core::time::Duration
+pub ip_x::tls::TlsProbeOptions::trust: ip_x::tls::TlsTrust<'a>
+impl<'a> ip_x::tls::TlsProbeOptions<'a>
+pub const fn ip_x::tls::TlsProbeOptions<'a>::new(&'a str, core::time::Duration) -> Self
+pub const fn ip_x::tls::TlsProbeOptions<'a>::protocol(self, ip_x::tls::TlsProtocol) -> Self
+pub const fn ip_x::tls::TlsProbeOptions<'a>::trust(self, ip_x::tls::TlsTrust<'a>) -> Self
 pub const ip_x::tls::ALPN_GENERAL: &[&[u8]]
 pub const ip_x::tls::ALPN_H2: &[&[u8]]
 pub const ip_x::tls::ALPN_HTTP1: &[&[u8]]
-pub async fn ip_x::tls::probe(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_x::model::tls::TlsObservation
-pub async fn ip_x::tls::probe_insecure(core::net::socket_addr::SocketAddr, &str, core::time::Duration) -> ip_x::model::tls::TlsObservation
-pub async fn ip_x::tls::probe_insecure_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::tls::TlsObservation
-pub async fn ip_x::tls::probe_with_roots(core::net::socket_addr::SocketAddr, &str, core::time::Duration, &rustls::webpki::anchors::RootCertStore) -> ip_x::model::tls::TlsObservation
-pub async fn ip_x::tls::probe_with_version(core::net::socket_addr::SocketAddr, &str, core::time::Duration, ip_x::tls::TlsProtocol) -> ip_x::model::tls::TlsObservation
+pub async fn ip_x::tls::probe_with_options(core::net::socket_addr::SocketAddr, ip_x::tls::TlsProbeOptions<'_>) -> ip_x::model::tls::TlsObservation
 pub enum ip_x::Confidence
 pub ip_x::Confidence::High
 pub ip_x::Confidence::Low
@@ -686,6 +665,10 @@ pub enum ip_x::TlsProtocol
 pub ip_x::TlsProtocol::Auto
 pub ip_x::TlsProtocol::Tls12
 pub ip_x::TlsProtocol::Tls13
+pub enum ip_x::TlsTrust<'a>
+pub ip_x::TlsTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
+pub ip_x::TlsTrust::Insecure
+pub ip_x::TlsTrust::SystemRoots
 pub struct ip_x::CertificateSummary
 pub ip_x::CertificateSummary::issuer: alloc::string::String
 pub ip_x::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
@@ -814,6 +797,15 @@ pub ip_x::TlsObservation::latency_ms: core::option::Option<u64>
 pub ip_x::TlsObservation::sni: alloc::string::String
 pub ip_x::TlsObservation::success: bool
 pub ip_x::TlsObservation::version: core::option::Option<alloc::string::String>
+pub struct ip_x::TlsProbeOptions<'a>
+pub ip_x::TlsProbeOptions::protocol: ip_x::tls::TlsProtocol
+pub ip_x::TlsProbeOptions::sni: &'a str
+pub ip_x::TlsProbeOptions::timeout: core::time::Duration
+pub ip_x::TlsProbeOptions::trust: ip_x::tls::TlsTrust<'a>
+impl<'a> ip_x::tls::TlsProbeOptions<'a>
+pub const fn ip_x::tls::TlsProbeOptions<'a>::new(&'a str, core::time::Duration) -> Self
+pub const fn ip_x::tls::TlsProbeOptions<'a>::protocol(self, ip_x::tls::TlsProtocol) -> Self
+pub const fn ip_x::tls::TlsProbeOptions<'a>::trust(self, ip_x::tls::TlsTrust<'a>) -> Self
 pub struct ip_x::TracerouteConfig
 pub ip_x::TracerouteConfig::max_hops: u8
 pub ip_x::TracerouteConfig::probes_per_hop: u8

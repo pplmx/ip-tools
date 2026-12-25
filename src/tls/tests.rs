@@ -27,7 +27,8 @@ async fn invalid_sni_is_rejected_without_opening_a_tcp_connection() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
     listener.set_nonblocking(true).expect("nonblocking listener");
     let addr = listener.local_addr().expect("listener addr");
-    let obs = probe_insecure(addr, "not a host name", Duration::from_secs(2)).await;
+    let options = TlsProbeOptions::new("not a host name", Duration::from_secs(2)).trust(TlsTrust::Insecure);
+    let obs = probe_with_options(addr, options).await;
     assert!(!obs.success, "invalid SNI must fail: {obs:?}");
     assert_eq!(
         obs.failure.as_ref().map(|e| e.kind),

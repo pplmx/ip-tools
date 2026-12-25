@@ -11,7 +11,7 @@ async fn tcp_probe_reaches_local_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_probe_handshakes_local_fixture() {
     let fixture = FixtureServer::start().await;
-    let obs = tls::probe_with_roots(fixture.tcp_addr(), "localhost", timeout(), &fixture.roots).await;
+    let obs = tls_probe(fixture.tcp_addr(), tls_roots("localhost", timeout(), &fixture.roots)).await;
     assert!(obs.success, "tls probe to local fixture should succeed: {obs:?}");
     assert_eq!(obs.version.as_deref(), Some("TLSv1.3"));
     let cert = obs.certificate.as_ref().expect("fixture presents a certificate");
@@ -34,13 +34,19 @@ async fn tls_probe_handshakes_local_fixture() {
 async fn tls_probe_forces_the_requested_protocol_version() {
     let fixture = FixtureServer::start().await;
 
-    let v13 =
-        tls::probe_insecure_with_version(fixture.tcp_addr(), "localhost", timeout(), tls::TlsProtocol::Tls13).await;
+    let v13 = tls_probe(
+        fixture.tcp_addr(),
+        tls_insecure("localhost", timeout()).protocol(TlsProtocol::Tls13),
+    )
+    .await;
     assert!(v13.success, "forced TLS 1.3 handshake should succeed: {v13:?}");
     assert_eq!(v13.version.as_deref(), Some("TLSv1.3"));
 
-    let v12 =
-        tls::probe_insecure_with_version(fixture.tcp_addr(), "localhost", timeout(), tls::TlsProtocol::Tls12).await;
+    let v12 = tls_probe(
+        fixture.tcp_addr(),
+        tls_insecure("localhost", timeout()).protocol(TlsProtocol::Tls12),
+    )
+    .await;
     assert!(v12.success, "forced TLS 1.2 handshake should succeed: {v12:?}");
     assert_eq!(v12.version.as_deref(), Some("TLSv1.2"));
 }
@@ -48,29 +54,17 @@ async fn tls_probe_forces_the_requested_protocol_version() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http_and_http2_probes_force_tls_version() {
     let fixture = FixtureServer::start().await;
-    let h1 = http::probe_insecure_with_version(
+    let h1 = http_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Tls13,
+        http_insecure("localhost", "GET", "/", timeout()).protocol(TlsProtocol::Tls13),
     )
     .await;
     assert!(h1.failure.is_none(), "forced TLS 1.3 http1 probe failed: {h1:?}");
     assert_eq!(h1.status, Some(200));
 
-    let h2 = http2::probe_insecure_with_version(
+    let h2 = http2_probe(
         fixture.tcp_addr(),
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
-        timeout(),
-        tls::TlsProtocol::Tls13,
+        http_insecure("localhost", "GET", "/", timeout()).protocol(TlsProtocol::Tls13),
     )
     .await;
     assert!(h2.failure.is_none(), "forced TLS 1.3 http2 probe failed: {h2:?}");
@@ -82,36 +76,27 @@ async fn repeat_probes_force_tls_version() {
     let fixture = FixtureServer::start().await;
     let addr = fixture.tcp_addr();
 
-    let tls_r = probe::tls_repeat_with_version(addr, "localhost", 3, timeout(), true, tls::TlsProtocol::Tls13).await;
+    let tls_r = probe::tls_repeat(
+        addr,
+        tls_insecure("localhost", timeout()).protocol(TlsProtocol::Tls13),
+        3,
+    )
+    .await;
     assert_eq!(tls_r.failures, 0, "forced TLS 1.3 repeated tls failed: {tls_r:?}");
     assert!(tls_r.success_rate > 0.0);
 
-    let h1 = probe::http_repeat_with_version(
+    let h1 = probe::http_repeat(
         addr,
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
+        http_insecure("localhost", "GET", "/", timeout()).protocol(TlsProtocol::Tls13),
         3,
-        timeout(),
-        true,
-        tls::TlsProtocol::Tls13,
     )
     .await;
     assert_eq!(h1.failures, 0, "forced TLS 1.3 repeated http failed: {h1:?}");
 
-    let h2 = probe::http2_repeat_with_version(
+    let h2 = probe::http2_repeat(
         addr,
-        "localhost",
-        "GET",
-        "/",
-        &[],
-        None,
+        http_insecure("localhost", "GET", "/", timeout()).protocol(TlsProtocol::Tls13),
         3,
-        timeout(),
-        true,
-        tls::TlsProtocol::Tls13,
     )
     .await;
     assert_eq!(h2.failures, 0, "forced TLS 1.3 repeated http2 failed: {h2:?}");

@@ -116,7 +116,7 @@ async fn slow_dripping_body_is_bounded_by_the_probe_timeout() {
 
     let bound = Duration::from_secs(3);
     let start = std::time::Instant::now();
-    let obs = http::probe_plain(addr, "localhost", "GET", "/", &[], None, bound).await;
+    let obs = http_probe(addr, http_plain("localhost", "GET", "/", bound)).await;
     let elapsed = start.elapsed();
 
     assert_eq!(obs.status, Some(200), "headers received: {obs:?}");
@@ -150,14 +150,10 @@ async fn explicit_host_header_overrides_the_default_on_the_wire() {
         }
     });
 
-    let obs = http::probe_plain(
+    let obs = http_probe(
         addr,
-        "default.example",
-        "GET",
-        "/",
-        &[("host", "vhost.example"), ("x-custom", "1")],
-        None,
-        Duration::from_secs(2),
+        http_plain("default.example", "GET", "/", Duration::from_secs(2))
+            .headers(&[("host", "vhost.example"), ("x-custom", "1")]),
     )
     .await;
     assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
@@ -210,14 +206,9 @@ async fn explicit_host_header_with_port_is_left_verbatim_on_the_wire() {
         }
     });
 
-    let obs = http::probe_plain(
+    let obs = http_probe(
         addr,
-        "default.example",
-        "GET",
-        "/",
-        &[("host", "vhost.example:8443")],
-        None,
-        Duration::from_secs(2),
+        http_plain("default.example", "GET", "/", Duration::from_secs(2)).headers(&[("host", "vhost.example:8443")]),
     )
     .await;
     assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
@@ -261,14 +252,11 @@ async fn content_length_header_is_deduped_when_a_body_is_sent() {
         }
     });
 
-    let obs = http::probe_plain(
+    let obs = http_probe(
         addr,
-        "default.example",
-        "POST",
-        "/",
-        &[("content-length", "99"), ("x-custom", "1")],
-        Some(b"hello"),
-        Duration::from_secs(2),
+        http_plain("default.example", "POST", "/", Duration::from_secs(2))
+            .headers(&[("content-length", "99"), ("x-custom", "1")])
+            .body(Some(b"hello")),
     )
     .await;
     assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
@@ -316,18 +304,13 @@ async fn content_length_header_is_dropped_without_a_body_and_defaults_are_overri
         }
     });
 
-    let obs = http::probe_plain(
+    let obs = http_probe(
         addr,
-        "default.example",
-        "GET",
-        "/",
-        &[
+        http_plain("default.example", "GET", "/", Duration::from_secs(2)).headers(&[
             ("content-length", "9"),
             ("user-agent", "custom-agent"),
             ("accept", "text/plain"),
-        ],
-        None,
-        Duration::from_secs(2),
+        ]),
     )
     .await;
     assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
@@ -380,7 +363,7 @@ async fn default_host_header_carries_a_non_default_port_on_the_wire() {
         }
     });
 
-    let obs = http::probe_plain(addr, "default.example", "GET", "/", &[], None, Duration::from_secs(2)).await;
+    let obs = http_probe(addr, http_plain("default.example", "GET", "/", Duration::from_secs(2))).await;
     assert_eq!(obs.status, Some(200), "probe should complete: {obs:?}");
     let request = tokio::time::timeout(Duration::from_secs(3), sent_rx.recv())
         .await
@@ -411,7 +394,7 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
         }
     });
 
-    let obs = tls::probe(addr, "localhost", Duration::from_millis(500)).await;
+    let obs = tls_probe(addr, tls_opts("localhost", Duration::from_millis(500))).await;
     assert!(!obs.success, "black-holed TLS must not succeed: {obs:?}");
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
@@ -423,14 +406,14 @@ async fn tls_and_http_probe_time_out_when_server_never_responds() {
         "the stall must be spelled out in the message: {obs:?}"
     );
 
-    let obs = http::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
+    let obs = http_probe(addr, http_opts("localhost", "GET", "/", Duration::from_millis(500))).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
         Some(ip_x::FailureKind::Timeout),
         "an h1-over-TLS handshake stall is a Timeout attributable to the TLS stage: {obs:?}"
     );
 
-    let obs = http2::probe(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(500)).await;
+    let obs = http2_probe(addr, http_opts("localhost", "GET", "/", Duration::from_millis(500))).await;
     assert_eq!(
         obs.failure.as_ref().map(|f| f.kind),
         Some(ip_x::FailureKind::Timeout),
@@ -540,7 +523,7 @@ async fn tls_probe_against_a_cleartext_http_port_names_the_plaintext_hint() {
         }
     });
 
-    let obs = tls::probe(addr, "localhost", Duration::from_secs(2)).await;
+    let obs = tls_probe(addr, tls_opts("localhost", Duration::from_secs(2))).await;
     assert!(!obs.success, "a plaintext server cannot complete TLS: {obs:?}");
     let message = obs.failure.as_ref().map_or_default(|f| f.message.clone());
     assert!(

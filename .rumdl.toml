@@ -25,6 +25,6 @@ enabled = true
 style = "aligned"
 
 # Changelog entries are long single-line records; keep them readable instead of
-# hard-wrapping historical entries.
+# hard-wrapping entries.
 [per-file-ignores]
 "CHANGELOG.md" = ["MD013"]
