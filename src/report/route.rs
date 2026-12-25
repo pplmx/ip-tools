@@ -19,7 +19,7 @@ pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
             if h.lost || h.addr.is_none() {
                 0
             } else {
-                route_host_cell(h).len()
+                route_host_cell(h).chars().count()
             }
         })
         .max()
@@ -80,7 +80,7 @@ pub fn render_route_repeat(style: &Style, repeat: &RouteRepeat) -> String {
         .hops
         .iter()
         .filter(|h| h.answered > 0)
-        .map(|h| route_repeat_host_cell(h).len())
+        .map(|h| route_repeat_host_cell(h).chars().count())
         .max()
         .unwrap_or(0)
         .max(40);

@@ -1,22 +1,78 @@
-use super::http_args::{HttpProbeArgs, parse_http_probe_args};
 use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::http as ip_http;
+use ip_tools::http::{HttpProbeOptions, HttpTrust};
+use ip_tools::http2 as ip_http2;
+use ip_tools::http3 as ip_http3;
 use ip_tools::model::HttpObservation;
 use ip_tools::report::{cert_covers_hostname, render_http, render_http_plain};
 use ip_tools::style::Style;
 use ip_tools::target::strip_host_brackets;
+use ip_tools::tls::TlsProtocol;
 use std::process::ExitCode;
 
-pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
+struct HttpProbeArgs {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    output_body: Option<String>,
+    max_body_bytes: u64,
+    expect_check: Option<super::ExpectCheck<HttpObservation>>,
+    insecure: bool,
+    tls_protocol: TlsProtocol,
+}
+
+fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<HttpProbeArgs, String> {
+    let method = sub_m.get_one::<String>("method").expect("method has default").clone();
+    let path = sub_m.get_one::<String>("path").expect("path has default").clone();
+    let insecure = sub_m.get_flag("insecure");
+    let tls_protocol = super::parse_tls_protocol(sub_m);
+    let expect_check = expect_check(super::parse_expectation(sub_m)?);
+    let output_body = sub_m.try_get_one::<String>("output-body").ok().flatten().cloned();
+    let max_body_bytes = *sub_m
+        .get_one::<u64>("max-body-bytes")
+        .expect("max-body-bytes has default");
+    ip_tools::http::validate_max_body_bytes(max_body_bytes)?;
+    if output_body.is_some() && max_body_bytes == 0 {
+        return Err("--output-body cannot be combined with --max-body-bytes 0 (no response body is read)".to_string());
+    }
+    let headers = super::parse_custom_headers(sub_m)?;
+    if validate_h2_h3 {
+        ip_tools::http::validate_h2_h3_request_headers(&headers)?;
+    }
+    let body = super::parse_body(sub_m)?;
+    Ok(HttpProbeArgs {
+        method,
+        path,
+        headers,
+        body,
+        output_body,
+        max_body_bytes,
+        expect_check,
+        insecure,
+        tls_protocol,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum HttpFlavor {
+    Http1 { plain: bool },
+    Http2,
+    Http3,
+}
+
+async fn run_flavor(sub_m: &ArgMatches, style: Style, flavor: HttpFlavor) -> ExitCode {
     if let Err(e) = super::check_stdin_conflict(sub_m) {
         return super::usage_error(e);
     }
-    if let Some(code) = super::check_plain_insecure(sub_m) {
+    if matches!(flavor, HttpFlavor::Http1 { .. })
+        && let Some(code) = super::check_plain_insecure(sub_m)
+    {
         return code;
     }
-    let plain = sub_m.get_flag("plain");
+    let validate_h2_h3 = !matches!(flavor, HttpFlavor::Http1 { .. });
     let HttpProbeArgs {
         method,
         path,
@@ -27,11 +83,16 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
         expect_check,
         insecure,
         tls_protocol,
-    } = match parse_http_probe_args(sub_m, false) {
+    } = match parse_http_probe_args(sub_m, validate_h2_h3) {
         Ok(args) => args,
         Err(e) => return super::usage_error(e),
     };
-    let render_human: fn(&Style, &[HttpObservation]) -> String = if plain { render_http_plain } else { render_http };
+    let render_human: fn(&Style, &[HttpObservation]) -> String = if matches!(flavor, HttpFlavor::Http1 { plain: true })
+    {
+        render_http_plain
+    } else {
+        render_http
+    };
     run_probe_flow(
         sub_m,
         ProbeFlowConfig {
@@ -51,53 +112,47 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
                     let header_refs: Vec<(&str, &str)> =
                         headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
                     let output = output_body.as_deref().map(std::path::Path::new);
-                    if plain {
-                        ip_http::probe_plain_output(
-                            dest,
-                            &host,
-                            &method,
-                            &path,
-                            &header_refs,
-                            body.as_deref(),
-                            timeout,
-                            max_body_bytes,
-                            output,
-                        )
-                        .await
-                    } else if insecure {
-                        ip_http::probe_insecure_with_version_output(
-                            dest,
-                            &host,
-                            &method,
-                            &path,
-                            &header_refs,
-                            body.as_deref(),
-                            timeout,
-                            tls_protocol,
-                            max_body_bytes,
-                            output,
-                        )
-                        .await
+                    let trust = if insecure {
+                        HttpTrust::Insecure
                     } else {
-                        ip_http::probe_with_version_output(
-                            dest,
-                            &host,
-                            &method,
-                            &path,
-                            &header_refs,
-                            body.as_deref(),
-                            timeout,
-                            tls_protocol,
-                            max_body_bytes,
-                            output,
-                        )
-                        .await
+                        HttpTrust::SystemRoots
+                    };
+                    let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                        .headers(&header_refs)
+                        .body(body.as_deref())
+                        .protocol(tls_protocol)
+                        .max_body_bytes(max_body_bytes)
+                        .output(output)
+                        .trust(trust);
+                    match flavor {
+                        HttpFlavor::Http1 { plain } => ip_http::probe_with_options(dest, options.plain(plain)).await,
+                        HttpFlavor::Http2 => ip_http2::probe_with_options(dest, options).await,
+                        HttpFlavor::Http3 => ip_http3::probe_with_options(dest, options).await,
                     }
                 }
             },
         },
     )
     .await
+}
+
+pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
+    run_flavor(
+        sub_m,
+        style,
+        HttpFlavor::Http1 {
+            plain: sub_m.get_flag("plain"),
+        },
+    )
+    .await
+}
+
+pub(super) async fn run_http2(sub_m: &ArgMatches, style: Style) -> ExitCode {
+    run_flavor(sub_m, style, HttpFlavor::Http2).await
+}
+
+pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
+    run_flavor(sub_m, style, HttpFlavor::Http3).await
 }
 
 pub(super) const fn probe_failed(obs: &HttpObservation) -> bool {

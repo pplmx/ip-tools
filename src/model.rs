@@ -50,11 +50,7 @@ pub struct ProbeError {
     pub stage: Option<ProbeStage>,
 }
 
-/// Classification of a network failure into a distinct, observable mode.
-///
-/// The variants are kept deliberately distinct because `timeout != reset !=
-/// refused`: each implies a different failure mechanism and must never be
-/// silently collapsed.
+/// Classification of a network failure into a distinct observable mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {

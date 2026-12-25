@@ -53,7 +53,8 @@ where
     while let Some(res) = tasks.join_next().await {
         match res {
             Ok(value) => out.push(value),
-            Err(err) => eprintln!("Error: a parallel probe task failed and its result was dropped: {err}"),
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => eprintln!("Error: a parallel probe task was cancelled: {err}"),
         }
     }
     out

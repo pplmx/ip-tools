@@ -35,6 +35,9 @@ impl Target {
         }
 
         let input = input.trim();
+        if input.chars().any(char::is_whitespace) {
+            return Err(invalid(input, "host must not contain whitespace"));
+        }
 
         for scheme in ["http://", "https://"] {
             if input
@@ -246,7 +249,7 @@ mod tests {
             }
         );
         assert!(Target::parse("   ", 443).is_err());
-        assert_eq!(Target::parse("a b.example.com", 443).unwrap().host, "a b.example.com");
+        assert!(Target::parse("a b.example.com", 443).is_err());
     }
 
     #[test]
@@ -317,8 +320,8 @@ mod tests {
                     !target
                         .host
                         .chars()
-                        .any(|c| c.is_control() || crate::text::is_unsafe_format_char(c)),
-                    "accepted unsafe host for {input:?}: {:?}",
+                        .any(|c| c.is_whitespace() || c.is_control() || crate::text::is_unsafe_format_char(c)),
+                    "accepted invalid host for {input:?}: {:?}",
                     target.host
                 );
             }

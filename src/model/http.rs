@@ -5,12 +5,7 @@ use std::net::SocketAddr;
 use super::ProbeError;
 use crate::model::TlsObservation;
 
-/// A single HTTPS/HTTP request to one destination socket address.
-///
-/// `tls` carries the underlying TLS handshake details (when the handshake
-/// succeeded) so a single HTTP probe also reveals the negotiated TLS version,
-/// cipher, ALPN and certificate. `protocol` identifies the wire protocol
-/// actually used (e.g. `HTTP/1.1`).
+/// A single HTTP request/response observation for one destination.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HttpObservation {
     /// Destination socket address probed.
@@ -29,42 +24,24 @@ pub struct HttpObservation {
     pub status: Option<u16>,
     /// `Location` header (redirect target), when present.
     pub location: Option<String>,
-    /// Response headers (name → value) received, excluding the `Location`
-    /// header recorded separately. Bounded to the first 24 headers so a
-    /// hostile server cannot balloon the observation. Empty when no response
-    /// headers were seen.
+    /// Response headers (excluding `Location`), capped at 24 entries.
     pub headers: Vec<(String, String)>,
-    /// Response body bytes read, capped at `max-body-bytes` (1 MiB without an
-    /// override). `None` when headers were received but the body did not
-    /// complete within the probe timeout (a stalled or truncated response),
-    /// for every protocol.
+    /// Response body bytes read under the cap; `None` when the body did not complete.
     pub body_bytes: Option<u64>,
-    /// Whether `body_bytes` hit the `max-body-bytes` cap rather than the
-    /// response ending there — distinct from `body_bytes == Some(MAX)`: a body
-    /// could genuinely end at exactly the cap, and an operator override moves
-    /// the cap. Carries the honesty fact so a report never presents the cap
-    /// count as the true response size.
+    /// True when the body hit the cap rather than ending naturally.
     pub body_capped: bool,
-    /// A bounded, lossy-UTF8 textual snippet of the response body (first 1024
-    /// bytes, or fewer when `--max-body-bytes` is lower, with an explicit `…`
-    /// when the body continued past the cap). `None` when no response body
-    /// bytes were captured. Carried in `--json` and shown as evidence in the
-    /// human report.
+    /// Bounded lossy-UTF8 body snippet, with `…` when truncated.
     pub body_snippet: Option<String>,
-    /// Overall latency (TLS + HTTP) in milliseconds on success.
+    /// Overall latency on success, in milliseconds.
     pub latency_ms: Option<u64>,
-    /// Time-to-first-byte: milliseconds from sending the request to receiving
-    /// the response headers. `None` when no headers arrived (an HTTP-layer
-    /// failure before any response). Carried in `--json` and shown in the
-    /// human report; separates server response latency from body transfer.
+    /// Time from request send to response headers, in milliseconds.
     pub ttfb_ms: Option<u64>,
     /// Classified failure mode and context, when not successful.
     pub failure: Option<ProbeError>,
 }
 
 impl HttpObservation {
-    /// Construct the blank start of an observation before any probe step runs.
-    /// Failures are attached via [`Self::with_failure`].
+    /// Construct a blank observation before any probe step runs.
     pub(crate) fn base(destination: SocketAddr, host: &str, method: &str, path: &str) -> Self {
         Self {
             destination,
@@ -85,7 +62,7 @@ impl HttpObservation {
         }
     }
 
-    /// Attach a classified failure mode and context to this observation.
+    /// Attach a failure to this observation.
     pub(crate) fn with_failure(mut self, failure: ProbeError) -> Self {
         self.failure = Some(failure);
         self

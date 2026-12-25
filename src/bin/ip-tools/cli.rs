@@ -2,9 +2,6 @@ mod args;
 mod diagnose;
 mod dns;
 mod http;
-mod http2;
-mod http3;
-mod http_args;
 mod local;
 mod output;
 mod parallel;
@@ -75,8 +72,8 @@ fn dispatch(app_m: &ArgMatches) -> ExitCode {
         Some(("tcp", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(tcp::run_tcp(sub_m, style))),
         Some(("tls", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(tls::run_tls(sub_m, style))),
         Some(("http", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http::run_http(sub_m, style))),
-        Some(("http2", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http2::run_http2(sub_m, style))),
-        Some(("http3", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http3::run_http3(sub_m, style))),
+        Some(("http2", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http::run_http2(sub_m, style))),
+        Some(("http3", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(http::run_http3(sub_m, style))),
         Some(("probe", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(probe::run_probe(sub_m, style))),
         Some(("route", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(route::run_route(sub_m, style))),
         Some(("diagnose", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(diagnose::run_diagnose(sub_m, style))),

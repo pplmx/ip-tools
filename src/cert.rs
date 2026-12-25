@@ -1,15 +1,9 @@
 //! Certificate-domain predicates shared by diagnostics, TLS probes and reports.
 
-/// Number of days before expiry that diagnostics and the human TLS report
-/// flag as approaching expiry.
+/// Days before expiry to warn about approaching expiry.
 pub const CERT_EXPIRY_WINDOW_DAYS: i64 = 30;
 
-/// Whether any subject alternative name covers the presented hostname/`SNI`.
-///
-/// Uses `RFC 6125`-style matching: an `IP`-literal `SNI` must match an
-/// `IPAddress` SAN exactly, and a DNS `SNI` matches a `DNSName` SAN
-/// case-insensitively, where a leading `*.` wildcard matches only a single
-/// left-most label.
+/// Whether any SAN covers the presented hostname/SNI (RFC 6125-style).
 #[must_use]
 pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
     // An IPv6-literal SNI keeps its brackets (`Target::parse("[2001:db8::1]", _)`

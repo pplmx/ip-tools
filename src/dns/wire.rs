@@ -159,7 +159,7 @@ pub async fn doh_query(
     let bytes = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), limited.collect()).await {
         Ok(Ok(collected)) => collected.to_bytes(),
         Ok(Err(e)) => {
-            let why = if e.to_string().contains("length limit exceeded") {
+            let why = if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
                 format!(
                     "the DoH response exceeded the {} KiB wire-response cap ({DOH_MAX_BODY} bytes)",
                     DOH_MAX_BODY / 1024

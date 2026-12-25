@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use crate::model::{DnsObservation, DnsRecordType, DnsRepeatResult, FailureKind};
 use crate::style::Style;
+use crate::target::strip_host_brackets;
 use crate::text::escape_control_chars;
 
 use super::ms_or_dash;
@@ -49,19 +50,12 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
     out
 }
 
-/// Strip IPv6 literal brackets from a DNS name or section header so two
-/// spellings of the same address (`[::1]` vs `::1`) compare equal. A bare
-/// name is returned unchanged.
-fn trim_brackets(s: &str) -> &str {
-    crate::target::strip_host_brackets(s)
-}
-
 /// Whether two labels denote the same address or name; IP literals compare by
 /// parsed value so zero-padded/case variants and brackets are equivalent.
 fn same_address_name(left: &str, right: &str) -> bool {
-    let left = trim_brackets(left);
-    let right = trim_brackets(right);
-    if left == right || left.eq_ignore_ascii_case(right) {
+    let left = strip_host_brackets(left);
+    let right = strip_host_brackets(right);
+    if left.eq_ignore_ascii_case(right) {
         return true;
     }
     match (left.parse::<std::net::IpAddr>(), right.parse::<std::net::IpAddr>()) {

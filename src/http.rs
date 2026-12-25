@@ -55,11 +55,13 @@ pub struct HttpProbeOptions<'a> {
     pub output: Option<&'a std::path::Path>,
     /// TLS trust policy.
     pub trust: HttpTrust<'a>,
+    /// Use cleartext HTTP/1.1 (HTTP/1.1 only; default `false`).
+    pub plain: bool,
 }
 
 impl<'a> HttpProbeOptions<'a> {
-    /// Start with GET `/`, system roots, automatic TLS version, the default
-    /// response cap, and no body or output capture.
+    /// Start with system roots, automatic TLS version, the default response cap,
+    /// no headers/body/output capture, and TLS enabled.
     #[must_use]
     pub const fn new(host: &'a str, method: &'a str, path: &'a str, timeout: Duration) -> Self {
         Self {
@@ -73,7 +75,57 @@ impl<'a> HttpProbeOptions<'a> {
             max_body_bytes: MAX_BODY_BYTES,
             output: None,
             trust: HttpTrust::SystemRoots,
+            plain: false,
         }
+    }
+
+    /// Set extra request headers.
+    #[must_use]
+    pub const fn headers(mut self, headers: &'a [(&'a str, &'a str)]) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Set the request body.
+    #[must_use]
+    pub const fn body(mut self, body: Option<&'a [u8]>) -> Self {
+        self.body = body;
+        self
+    }
+
+    /// Set the TLS protocol selection.
+    #[must_use]
+    pub const fn protocol(mut self, protocol: crate::tls::TlsProtocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    /// Set the response body cap.
+    #[must_use]
+    pub const fn max_body_bytes(mut self, max_body_bytes: u64) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Set the optional capture path.
+    #[must_use]
+    pub const fn output(mut self, output: Option<&'a std::path::Path>) -> Self {
+        self.output = output;
+        self
+    }
+
+    /// Set the TLS trust policy.
+    #[must_use]
+    pub const fn trust(mut self, trust: HttpTrust<'a>) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Select cleartext HTTP/1.1.
+    #[must_use]
+    pub const fn plain(mut self, plain: bool) -> Self {
+        self.plain = plain;
+        self
     }
 }
 
@@ -326,8 +378,22 @@ pub async fn probe_insecure_with_version_output(
     .await
 }
 
-/// Perform one HTTPS/HTTP/1.1 request using the shared options struct.
+/// Probe one destination using shared options (HTTP/1.1 TLS or plain mode).
 pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptions<'_>) -> HttpObservation {
+    if options.plain {
+        return plain_impl(
+            destination,
+            options.host,
+            options.method,
+            options.path,
+            options.headers,
+            options.body,
+            options.timeout,
+            options.max_body_bytes,
+            options.output,
+        )
+        .await;
+    }
     let mode = match options.trust {
         HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         HttpTrust::CustomRoots(roots) => crate::tls::TlsMode::Roots(roots),

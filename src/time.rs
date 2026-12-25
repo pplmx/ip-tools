@@ -4,14 +4,12 @@
 //! (`YYYY-MM-DDTHH:MM:SSZ`), so the crate keeps this arithmetic local instead of
 //! depending on a calendar crate.
 
-/// Remaining time before `deadline`, falling back to `fallback` when the
-/// deadline could not be represented (e.g. a caller supplied `Duration::MAX`).
+/// Remaining time before `deadline`, or `fallback` when unrepresentable.
 pub fn remaining_timeout(deadline: Option<std::time::Instant>, fallback: std::time::Duration) -> std::time::Duration {
     deadline.map_or(fallback, |d| d.saturating_duration_since(std::time::Instant::now()))
 }
 
-/// Days since 1970-01-01 for a proleptic-Gregorian civil date (Hinnant's
-/// algorithm).
+/// Days since 1970-01-01 for a proleptic-Gregorian civil date.
 pub const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -109,8 +107,7 @@ pub fn rfc3339_is_in_past(rfc3339: &str) -> bool {
     days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s <= now_secs
 }
 
-/// Days from today until the date encoded in an RFC 3339 UTC timestamp;
-/// negative when that date is already past. `None` when unparseable.
+/// Days from today until an RFC 3339 UTC date; `None` when unparseable.
 pub fn days_until_from_rfc3339(rfc3339: &str) -> Option<i64> {
     let (year, month, day, _, _, _) = rfc3339_fields(rfc3339)?;
     let now_days = i64::try_from(
@@ -124,8 +121,7 @@ pub fn days_until_from_rfc3339(rfc3339: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) - now_days)
 }
 
-/// Build an RFC 3339 UTC date string `N` days from today (negative = past), at
-/// 23:59:59Z, for report and diagnostic boundary tests.
+/// Build a 23:59:59Z RFC 3339 date `N` days from today, for tests.
 #[cfg(test)]
 pub fn rfc3339_days_from_now(days: i64) -> String {
     let now_days = i64::try_from(
@@ -140,8 +136,7 @@ pub fn rfc3339_days_from_now(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T23:59:59Z")
 }
 
-/// Build an RFC 3339 UTC timestamp `offset_secs` from now (negative = past),
-/// for tests of the `days == 0` already-passed boundary.
+/// Build an RFC 3339 timestamp `offset_secs` from now, for tests.
 #[cfg(test)]
 pub fn rfc3339_relative(offset_secs: i64) -> String {
     let now = std::time::SystemTime::now();

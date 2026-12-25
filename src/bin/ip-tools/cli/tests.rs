@@ -6,9 +6,9 @@ use super::*;
 use std::net::IpAddr;
 
 #[tokio::test]
-async fn parallel_map_drops_panicking_tasks_without_propagating() {
-    let results = parallel_map(vec![1u8, 2u8], 1, |_| async move { panic!("probe task panicked") }).await;
-    assert!(results.is_empty(), "panicking tasks must not be propagated");
+#[should_panic(expected = "probe task panicked")]
+async fn parallel_map_propagates_task_panics() {
+    let _ = parallel_map(vec![1u8], 1, |_| async move { panic!("probe task panicked") }).await;
 }
 
 #[tokio::test]

@@ -89,8 +89,10 @@ impl DnsClient {
 
         let mut results = Vec::with_capacity(tasks.len());
         while let Some(res) = tasks.join_next().await {
-            if let Ok(obs) = res {
-                results.push(obs);
+            match res {
+                Ok(obs) => results.push(obs),
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => {}
             }
         }
         results.sort_by_key(|o| resolver_sort_key(&o.resolver));

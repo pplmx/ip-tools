@@ -508,3 +508,17 @@ fn diagnose_max_body_bytes_bounds_http_phase() {
         "raised cap should yield the full 2 MiB body_bytes: {stdout}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doh_oversized_response_reports_a_body_cap_error() {
+    let fixture = FixtureServer::start().await;
+    let endpoint = format!("https://localhost:{}/dns-oversized", fixture.tcp_addr().port());
+    let obs = ip_tools::dns::doh_query(&endpoint, "host.example", ip_tools::DnsRecordType::A, timeout(), true).await;
+    let failure = obs.error.expect("oversized DoH body must fail");
+    assert_eq!(failure.kind, ip_tools::FailureKind::Dns);
+    assert!(
+        failure.message.contains("wire-response cap"),
+        "expected the explicit body-cap message, got: {}",
+        failure.message
+    );
+}

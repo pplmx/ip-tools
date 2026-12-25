@@ -378,6 +378,14 @@ async fn run_tcp_server(
                             .expect("doh nxdomain response");
                         return Ok::<_, std::convert::Infallible>(resp);
                     }
+                    if req.uri().path().starts_with("/dns-oversized") {
+                        let resp = hyper::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(http_body_util::Full::new(bytes::Bytes::from(vec![0u8; 70_000])).boxed())
+                            .expect("doh oversized response");
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
                     match route_for(&req) {
                         FixtureRoute::Redirect => {
                             let resp = hyper::Response::builder()

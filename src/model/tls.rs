@@ -13,18 +13,11 @@ pub struct CertificateSummary {
     pub not_before_utc: Option<String>,
     /// `notAfter` as an RFC 3339 UTC timestamp, when available.
     pub not_after_utc: Option<String>,
-    /// Subject Alternative Names (hostnames / IPs / emails / URIs) that the
-    /// certificate is valid for, in certificate order.
+    /// Subject Alternative Names in certificate order.
     pub sans: Vec<String>,
 }
 
-/// A single TLS handshake to one destination socket address.
-///
-/// `sni` records which server name was presented, independently of the
-/// address connected to (the brief requires explicit SNI control even when
-/// connecting to a specific IP). `version`/`cipher`/`alpn` are only populated
-/// on success; `certificate` is also populated when validation failed after
-/// the peer presented a parseable leaf certificate.
+/// A single TLS handshake observation for one destination.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TlsObservation {
     /// Destination socket address probed.

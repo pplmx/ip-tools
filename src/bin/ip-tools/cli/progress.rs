@@ -34,7 +34,8 @@ impl Progress {
         }
         let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
         let line = format!("  {done}/{} {label}", self.total);
-        let width = self.max_line.fetch_max(line.len(), Ordering::Relaxed).max(line.len());
+        let chars = line.chars().count();
+        let width = self.max_line.fetch_max(chars, Ordering::Relaxed).max(chars);
         let padded = padded_line(&line, width);
         eprint!("\r{padded}");
     }
@@ -50,7 +51,7 @@ impl Progress {
 }
 
 fn padded_line(line: &str, pad_to: usize) -> String {
-    let pad = pad_to.saturating_sub(line.len());
+    let pad = pad_to.saturating_sub(line.chars().count());
     format!("{line}{}", " ".repeat(pad))
 }
 

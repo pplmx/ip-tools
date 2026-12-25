@@ -200,6 +200,15 @@ pub async fn probe_insecure_output(
 
 /// Probe one destination over HTTP/3/QUIC using shared options.
 pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptions<'_>) -> HttpObservation {
+    if options.plain {
+        return crate::http::shared::unsupported_plain(
+            destination,
+            options.host,
+            options.method,
+            options.path,
+            "HTTP/3",
+        );
+    }
     let mode = match options.trust {
         HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
         HttpTrust::CustomRoots(roots) => crate::tls::TlsMode::Roots(roots),

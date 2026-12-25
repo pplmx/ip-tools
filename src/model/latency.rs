@@ -31,10 +31,7 @@ impl LatencyStats {
     }
 }
 
-/// A serializable snapshot of a [`LatencyStats`] distribution.
-///
-/// Includes the raw per-attempt samples so that JSON output contains complete
-/// raw observation data, not just aggregates.
+/// A serializable latency summary including raw samples.
 #[derive(Debug, Clone, Serialize)]
 pub struct LatencySummary {
     /// Number of successful samples.

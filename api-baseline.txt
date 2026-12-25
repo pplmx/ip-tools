@@ -38,11 +38,19 @@ pub ip_tools::http::HttpProbeOptions::max_body_bytes: u64
 pub ip_tools::http::HttpProbeOptions::method: &'a str
 pub ip_tools::http::HttpProbeOptions::output: core::option::Option<&'a std::path::Path>
 pub ip_tools::http::HttpProbeOptions::path: &'a str
+pub ip_tools::http::HttpProbeOptions::plain: bool
 pub ip_tools::http::HttpProbeOptions::protocol: ip_tools::tls::TlsProtocol
 pub ip_tools::http::HttpProbeOptions::timeout: core::time::Duration
 pub ip_tools::http::HttpProbeOptions::trust: ip_tools::http::HttpTrust<'a>
 impl<'a> ip_tools::http::HttpProbeOptions<'a>
+pub const fn ip_tools::http::HttpProbeOptions<'a>::body(self, core::option::Option<&'a [u8]>) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::headers(self, &'a [(&'a str, &'a str)]) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::max_body_bytes(self, u64) -> Self
 pub const fn ip_tools::http::HttpProbeOptions<'a>::new(&'a str, &'a str, &'a str, core::time::Duration) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::output(self, core::option::Option<&'a std::path::Path>) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::plain(self, bool) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::protocol(self, ip_tools::tls::TlsProtocol) -> Self
+pub const fn ip_tools::http::HttpProbeOptions<'a>::trust(self, ip_tools::http::HttpTrust<'a>) -> Self
 pub const ip_tools::http::BODY_SNIPPET_BYTES: usize
 pub const ip_tools::http::HTTPS_DEFAULT_PORT: u16
 pub const ip_tools::http::HTTP_DEFAULT_PORT: u16

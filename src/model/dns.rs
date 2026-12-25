@@ -19,11 +19,7 @@ pub enum ResolverKind {
 }
 
 impl ResolverKind {
-    /// The single human/`--json`/CSV spelling for a resolver: `system`, a
-    /// socket address, a `DoH` endpoint, or a `host (DoT)` label — the same
-    /// string the JSON serializer and the human/CSV renderers use, so a
-    /// consumer joining JSON to either never sees a third spelling. Mirrors
-    /// `LatencyStats`'s accessor style on the public model.
+    /// Stable human/JSON/CSV spelling for this resolver.
     #[must_use]
     pub fn label(&self) -> String {
         match self {
@@ -35,9 +31,6 @@ impl ResolverKind {
     }
 }
 
-// Serialize as that stable label string, not the derived externally-tagged
-// shape (`"System"` unit on one row but `{"Custom": "…"}` object on the next
-// within the same document — a JSON type swap that breaks any single filter).
 impl serde::Serialize for ResolverKind {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.label())
@@ -111,9 +104,7 @@ impl std::fmt::Display for DnsRecordType {
 
 /// A typed DNS record value returned for a queried record type.
 ///
-/// Serializes to its human-readable form (e.g. `1.1.1.1`, `10 mail.example`)
-/// so JSON output stays a plain array of strings; the variant keeps the
-/// structured data (e.g. an MX preference) available to callers.
+/// Serializes to its human-readable form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsRecord {
     /// IPv4 address (A).
@@ -172,18 +163,7 @@ impl DnsRecord {
     }
 }
 
-/// Present a name-bearing record value for terminal/CSV safety: printable
-/// bytes (including non-ASCII UTF-8 labels) verbatim, every control byte as
-/// hickory's `\NNN` octal escape (0x1b ESC → `\033`, LF → `\012`), and
-/// invisible bidi/format controls as `\u{...}`. A hostile DNS answer can place
-/// a live ANSI ESC, CR, LF or bidi override into a CNAME/NS/PTR/SOA label —
-/// rendered raw in the human report a terminal would reinterpret, or
-/// un-quoted into a CSV cell a spreadsheet would split. Escaping once on the
-/// shared `Display` funnel both resolution paths use keeps the invariant both
-/// honor: no resolution path emits a raw control or bidi format byte — hickory
-/// additionally backslash-escapes a few hostname-unsafe *printable* bytes
-/// (`[` → `\[`) and appends the root dot, but that cosmetic difference is
-/// independent of the safety property here.
+/// Escape control and bidi-format characters so terminal/CSV output is safe.
 fn esc_present(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
@@ -191,9 +171,6 @@ fn esc_present(s: &str) -> String {
         if ch.is_control() {
             let _ = write!(out, "\\{:03o}", ch as u32);
         } else if crate::text::is_unsafe_format_char(ch) {
-            // Bidi overrides/isolates and other invisible format controls are
-            // not Unicode `Cc` controls, but they can still visually spoof a
-            // terminal or spreadsheet cell; escape them alongside C0/C1.
             let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
         } else {
             out.push(ch);
@@ -231,9 +208,6 @@ impl serde::Serialize for DnsRecord {
 }
 
 /// A single DNS query result for one record type via one resolver.
-///
-/// `latency_ms` and `error` are exclusive: a successful query has a latency
-/// and an empty `error`; a failed query has an error and no latency.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DnsObservation {
     /// Hostname that was queried.
@@ -244,8 +218,7 @@ pub struct DnsObservation {
     pub record_type: DnsRecordType,
     /// Records returned (empty on failure).
     pub records: Vec<DnsRecord>,
-    /// Time-to-live in seconds of the first answering record, when the query
-    /// succeeded (`None` on failure or a literal short-circuit).
+    /// TTL in seconds of the first answering record.
     pub ttl: Option<u32>,
     /// Query latency in milliseconds, when the query succeeded.
     pub latency_ms: Option<u64>,
@@ -254,9 +227,6 @@ pub struct DnsObservation {
 }
 
 /// Aggregated result of repeatedly resolving one hostname (`dns --count N`).
-///
-/// Mirrors [`crate::model::ProbeResult`] but is keyed by resolver + record
-/// type rather than a socket address, since DNS resolution is hostname-centric.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DnsRepeatResult {
     /// Resolver that answered (or failed).
@@ -269,17 +239,13 @@ pub struct DnsRepeatResult {
     pub successes: usize,
     /// Queries that failed.
     pub failures: usize,
-    /// Success rate in `0.0..=1.0`, serialized like [`crate::model::ProbeResult`]'s
-    /// own `success_rate` so `dns --count --json` and `probe --json` expose the
-    /// same aggregate schema.
+    /// Success rate in `0.0..=1.0`.
     pub success_rate: f64,
     /// Latency statistics over the successful queries.
     pub latency: LatencySummary,
     /// Failure distribution (count per failure kind).
     pub failure_counts: Vec<FailureCount>,
-    /// Minimum record time-to-live (seconds) observed across the successful
-    /// answers — the caching-relevant bound (a record with a shorter TTL
-    /// expires sooner). `None` when no attempt returned a TTL.
+    /// Minimum TTL in seconds observed across successful answers.
     pub ttl: Option<u32>,
 }
 

@@ -85,7 +85,8 @@ pub(super) async fn resolve_dns_sources(
     while let Some(joined) = tasks.join_next().await {
         match joined {
             Ok((current, observations)) => ordered[current] = observations,
-            Err(error) => eprintln!("Error: DNS resolution task failed and its result was dropped: {error}"),
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => eprintln!("Error: DNS resolution task was cancelled: {error}"),
         }
     }
     ordered.into_iter().flatten().collect()

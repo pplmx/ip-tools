@@ -17,13 +17,7 @@ mod ansi {
     pub const CYAN: &str = "36";
 }
 
-/// TTY-gated ANSI styling for the human reports.
-///
-/// Construct once at startup with [`Style::auto`] — from the `--no-color`
-/// flag, the `NO_COLOR` environment variable and whether stdout is a
-/// terminal — and pass a reference to the `report::render_*` functions.
-/// [`Style::plain`] is the always-off form used by tests and library callers
-/// that want the historical byte-exact text.
+/// TTY-gated ANSI styling for human reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Style {
     color: bool,
@@ -46,10 +40,7 @@ impl Style {
         Self { color: true }
     }
 
-    /// The color decision as a pure predicate: color applies only when the
-    /// `--no-color` flag was not given, stdout is a terminal, and `NO_COLOR`
-    /// is not set. Factored out of [`Style::auto`] so the gate's truth table
-    /// is unit-testable without touching live process state.
+    /// Whether color should be enabled for the given terminal/env state.
     #[must_use]
     const fn from_parts(no_color: bool, is_terminal: bool, no_color_env: bool) -> Self {
         Self {

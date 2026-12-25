@@ -30,10 +30,6 @@ impl Severity {
 }
 
 /// How strongly observations support a diagnosis.
-///
-/// `High` requires either multiple independent signals or a direct,
-/// unambiguous observation (for example an expired certificate or a fully
-/// measured failure distribution). `Low` and `Medium` indicate weaker support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Confidence {

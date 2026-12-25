@@ -22,16 +22,16 @@ ip-tools route example.com        # Linux, root or CAP_NET_RAW
 
 Requires Rust 1.100 (edition 2024). Run `ip-tools <command> --help` for flags.
 
-| Command                  | Purpose                                        |
-| ------------------------ | ---------------------------------------------- |
-| `diagnose`               | Full pipeline with deterministic verdicts      |
-| `dns`                    | System/custom/DoH/DoT resolution               |
-| `tcp`, `tls`             | Connect and handshake probes                   |
-| `http`, `http2`, `http3` | HTTP probes over TLS, `--plain`, or QUIC       |
-| `probe`                  | Repeated probes with latency/status statistics |
-| `route`                  | Linux traceroute and path stability            |
-| `get`, `list`            | Local IP and interfaces                        |
-| `completions`            | Shell completions                              |
+| Command                  | Purpose                                         |
+| ------------------------ | ----------------------------------------------- |
+| `diagnose`               | Full pipeline with deterministic verdicts       |
+| `dns`                    | System/custom/DoH/DoT resolution                |
+| `tcp`, `tls`             | Connect and handshake probes                    |
+| `http`, `http2`, `http3` | HTTP/1.1 (incl. `--plain`), HTTP/2, HTTP/3/QUIC |
+| `probe`                  | Repeated probes with latency/status statistics  |
+| `route`                  | Linux traceroute and path stability             |
+| `get`, `list`            | Local IP and interfaces                         |
+| `completions`            | Shell completions                               |
 
 ## Common behavior
 

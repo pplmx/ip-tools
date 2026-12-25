@@ -29,6 +29,35 @@ async fn http3_probe_times_out_when_server_never_responds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http2_and_http3_reject_plain_options_before_network_io() {
+    let destination = "127.0.0.1:1".parse().expect("destination");
+    for (protocol, observation) in [
+        (
+            "HTTP/2",
+            http2::probe_with_options(
+                destination,
+                ip_tools::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
+            )
+            .await,
+        ),
+        (
+            "HTTP/3",
+            http3::probe_with_options(
+                destination,
+                ip_tools::http::HttpProbeOptions::new("localhost", "GET", "/", timeout()).plain(true),
+            )
+            .await,
+        ),
+    ] {
+        assert_eq!(observation.destination, destination);
+        assert_eq!(observation.protocol.as_deref(), Some(protocol));
+        let failure = observation.failure.expect("plain mode must be rejected");
+        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol);
+        assert_eq!(failure.message, "cleartext HTTP is only supported for HTTP/1.1");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_plain_invalid_host_fails_before_network_io() {
     let fixture = FixtureServer::start().await;
     let obs = http::probe_plain(fixture.plain_addr(), "bad host", "GET", "/", &[], None, timeout()).await;

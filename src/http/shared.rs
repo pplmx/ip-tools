@@ -1,4 +1,4 @@
-use crate::model::{FailureKind, ProbeError, TlsObservation};
+use crate::model::{FailureKind, HttpObservation, ProbeError, TlsObservation};
 use crate::tls;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -458,6 +458,24 @@ impl BodyCollector {
         self.cap_reached = status.cap_reached;
         false
     }
+}
+
+pub fn unsupported_plain(
+    destination: SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    protocol: &str,
+) -> HttpObservation {
+    HttpObservation {
+        protocol: Some(protocol.to_string()),
+        ..HttpObservation::base(destination, host, method, path)
+    }
+    .with_failure(ProbeError {
+        kind: FailureKind::Protocol,
+        message: "cleartext HTTP is only supported for HTTP/1.1".to_string(),
+        stage: Some(crate::model::ProbeStage::Http),
+    })
 }
 
 #[must_use]
