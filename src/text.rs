@@ -2,6 +2,25 @@
 
 use std::fmt::Write as _;
 
+/// Whether `c` is an invisible bidi/format control character.
+///
+/// Such characters can spoof the visual order or hide text in terminals and
+/// spreadsheets (bidi overrides/isolates, zero-width characters, line/paragraph
+/// separators, BOM). Callers rendering peer-controlled text escape these
+/// alongside C0/C1 controls.
+#[must_use]
+pub const fn is_unsafe_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
 /// Term-print-safe rendering of server- or caller-controlled text.
 ///
 /// C0 control characters — above all ANSI ESC (`\x1b`) that a hostile body or
@@ -23,6 +42,9 @@ pub fn escape_control_chars(s: &str) -> String {
                 let _ = write!(out, "\\x{:02x}", u32::from(c));
             }
             '\u{80}'..='\u{9f}' => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            c if is_unsafe_format_char(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             _ => out.push(c),

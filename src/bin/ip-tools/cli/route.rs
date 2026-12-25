@@ -1,28 +1,22 @@
-//! `route` subcommand handler.
-
-use super::output::{csv_field, opt_u64, print_stdout};
-use super::{DEFAULT_PORT, resolve_for_tcp_servers};
+use super::output::{JsonEnvelope, csv_field, opt_u64, print_json, print_stdout};
+use super::{DEFAULT_PORT, resolve_target_addresses};
 use clap::ArgMatches;
 use ip_tools::RouteHop;
 use ip_tools::RouteRepeat;
 use ip_tools::TracerouteConfig;
-use ip_tools::report::{render_route, render_route_repeat, to_json};
+use ip_tools::report::{render_route, render_route_repeat};
 use ip_tools::route as ip_route;
 use ip_tools::style::Style;
 use ip_tools::target::Target;
+use serde::Serialize;
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Trace the network path to a host (Linux, needs root). Runs the blocking
-/// traceroute off the async runtime, then reverse-resolves router names.
-/// With `--count N` (>1) the trace is repeated and the per-hop observations
-/// are aggregated across runs (see [`run_route_repeat`]).
 #[allow(clippy::too_many_lines)] // orchestration: parse, guard zero/oversize, trace, render
 pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    // `--json` before the subcommand name escapes the clap conflict.
     if let Err(e) = super::ensure_json_csv_not_both(sub_m) {
         let _ = e.print();
         return ExitCode::from(2);
@@ -35,14 +29,6 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         .expect("probes-per-hop has default");
     let timeout_ms = *sub_m.get_one::<u64>("timeout").expect("timeout has default");
 
-    // A 0-repeat request is a caller mistake, and silently running a single
-    // trace would hide it. `--count 0`, `--max-hops 0` and `--probes-per-hop 0`
-    // are all rejected at argument parse by the shared nonzero parsers (exit 2,
-    // like `--timeout`/`--concurrency`) — no in-handler zero guard survives.
-    // `--count` is additionally capped at `u16::MAX` because the per-hop
-    // `answered` aggregate is a `u16` — a larger count would silently wrap a
-    // busy hop to "0 runs answered" (false 100% loss); that range error takes
-    // the same exit-2 usage channel as clap's parse errors.
     if count > u16::MAX as usize {
         return super::usage_error("--count is at most 65535 for route (the per-hop aggregate is 16-bit)");
     }
@@ -51,13 +37,12 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(t) => t,
         Err(e) => return super::usage_error(e),
     };
+    if let Some(note) = route_port_note(&target) {
+        eprintln!("Note: {note}");
+    }
 
-    // Resolution is bounded by the user's `--timeout`, not the blanket
-    // default: every other probe command threads its `--timeout` into DNS so
-    // a slow resolver cannot hold a `route --timeout 200` trace for ~10 s
-    // (the default is 5 s per lookup, A + AAAA).
     let addresses =
-        match resolve_for_tcp_servers(&target.host, &[], &[], &[], false, Duration::from_millis(timeout_ms)).await {
+        match resolve_target_addresses(&target.host, &[], &[], &[], false, Duration::from_millis(timeout_ms)).await {
             Ok(addrs) => addrs,
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -71,15 +56,13 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
 
     let timeout = Duration::from_millis(timeout_ms);
     let cfg = TracerouteConfig {
-        // `--max-hops 0` / `--probes-per-hop 0` were rejected up front, so no
-        // clamp is needed here (a `.max(1)` would be unreachable dead code).
         max_hops,
         timeout,
         probes_per_hop,
     };
 
     if count > 1 {
-        return run_route_repeat(sub_m, dest_ip, cfg, count, json, csv, style).await;
+        return run_route_repeat(sub_m, target_str, dest_ip, cfg, count, RouteOutput { json, csv, style }).await;
     }
 
     let mut hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
@@ -94,12 +77,8 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         }
     };
 
-    // Reverse-resolve router addresses (best effort, bounded by --timeout).
     resolve_hop_hostnames(&mut hops, timeout).await;
 
-    // `--strict`: a lost hop is an observation (routers routinely filter
-    // TTL-expired replies), but scripting/CI often wants a non-zero exit when
-    // any hop was lost. Output above is still rendered in full either way.
     let lost = if sub_m.get_flag("strict") {
         hops.iter().filter(|h| h.lost).count()
     } else {
@@ -109,7 +88,11 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let out_ok = if csv {
         print_stdout(&render_route_csv(&hops))
     } else if json {
-        print_stdout(&format!("{}\n", to_json(&hops)))
+        let entries = [RouteJsonTarget::Single {
+            target: target_str,
+            hops: &hops,
+        }];
+        print_json(&JsonEnvelope::new(&entries))
     } else {
         print_stdout(&render_route(&style, &hops))
     };
@@ -124,18 +107,19 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
 }
 
-/// `route --count N` (N > 1): repeat the traceroute and aggregate per-hop
-/// latency and router addresses across runs, so a path change (flapping
-/// next-hop, load-balanced router, BGP/MPLS churn) that a single trace cannot
-/// show becomes visible.
-async fn run_route_repeat(
-    sub_m: &ArgMatches,
-    dest_ip: IpAddr,
-    cfg: TracerouteConfig,
-    count: usize,
+struct RouteOutput {
     json: bool,
     csv: bool,
     style: Style,
+}
+
+async fn run_route_repeat(
+    sub_m: &ArgMatches,
+    target: &str,
+    dest_ip: IpAddr,
+    cfg: TracerouteConfig,
+    count: usize,
+    output: RouteOutput,
 ) -> ExitCode {
     let hostname_timeout = cfg.timeout;
     let mut repeat = match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat(dest_ip, cfg, count)).await {
@@ -150,25 +134,24 @@ async fn run_route_repeat(
         }
     };
 
-    // Best-effort reverse hostname for hops answered by one stable router. A
-    // hop whose router changed between runs is the divergence itself — naming
-    // one of the addresses would be misleading — so those stay unlabelled.
     resolve_repeat_hostnames(&mut repeat, hostname_timeout).await;
 
-    // `--strict`: a hop that never answered across any run is a fully-lost
-    // hop (the repeat analogue of a lost single-trace hop).
     let lost = if sub_m.get_flag("strict") {
         repeat.hops.iter().filter(|h| h.answered == 0).count()
     } else {
         0
     };
 
-    let out_ok = if csv {
+    let out_ok = if output.csv {
         print_stdout(&render_route_repeat_csv(&repeat))
-    } else if json {
-        print_stdout(&format!("{}\n", to_json(&repeat)))
+    } else if output.json {
+        let entries = [RouteJsonTarget::Repeat {
+            target,
+            repeat: &repeat,
+        }];
+        print_json(&JsonEnvelope::new(&entries))
     } else {
-        print_stdout(&render_route_repeat(&style, &repeat))
+        print_stdout(&render_route_repeat(&output.style, &repeat))
     };
     if !out_ok {
         return ExitCode::FAILURE;
@@ -181,10 +164,6 @@ async fn run_route_repeat(
     }
 }
 
-/// Reverse-resolve all hop addresses concurrently (best effort), bounding each
-/// lookup by `timeout`. Previously each lookup was sequential and unbounded,
-/// so a black-holed reverse resolver could hold the trace for 30 × OS DNS
-/// timeouts after the probe itself had already finished.
 async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) -> Vec<(usize, Option<String>)> {
     if entries.is_empty() {
         return Vec::new();
@@ -218,7 +197,6 @@ async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) ->
     results
 }
 
-/// Reverse-resolve every answered hop in a single trace (best effort).
 async fn resolve_hop_hostnames(hops: &mut [RouteHop], timeout: Duration) {
     let entries: Vec<(usize, IpAddr)> = hops
         .iter()
@@ -232,7 +210,6 @@ async fn resolve_hop_hostnames(hops: &mut [RouteHop], timeout: Duration) {
     }
 }
 
-/// Reverse-resolve each repeat hop's single router address (best effort).
 async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat, timeout: Duration) {
     let entries: Vec<(usize, IpAddr)> = repeat
         .hops
@@ -247,15 +224,22 @@ async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat, timeout: Duration) {
     }
 }
 
-/// Render a repeated-traceroute aggregation as CSV: a header then one row per
-/// hop, with the aggregated router address(es), min/p50/max latency, answer
-/// rate and path-change verdict (RFC 4180 quoting).
-///
-/// The middle latency column is named `rtt_p50_ms`, not "median": the model's
-/// percentile is nearest-rank (for an even sample count, the systematically
-/// lower middle — e.g. `[2,4]` → 2), the same `p50` value the JSON `rtt`
-/// object and the human `p50` row expose. Calling it a median would overstate
-/// it.
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum RouteJsonTarget<'a> {
+    Single { target: &'a str, hops: &'a [RouteHop] },
+    Repeat { target: &'a str, repeat: &'a RouteRepeat },
+}
+
+fn route_port_note(target: &Target) -> Option<String> {
+    (target.port != DEFAULT_PORT).then(|| {
+        format!(
+            "ignoring the :{} port of {} (route uses UDP/ICMP probes, not a TCP destination port)",
+            target.port, target.host
+        )
+    })
+}
+
 fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
     let mut out = String::from("ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed\n");
     for h in &repeat.hops {
@@ -279,13 +263,10 @@ fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
     out
 }
 
-/// The distinct router addresses of a repeat hop, `;`-joined.
 fn hop_addrs(h: &ip_tools::RouteHopStats) -> String {
     h.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(";")
 }
 
-/// Render a traceroute path as CSV: a header then one row per hop, with
-/// empty fields for lost hops or missing hostnames (RFC 4180 quoting).
 fn render_route_csv(hops: &[RouteHop]) -> String {
     let mut out = String::from("ttl,hostname,addr,rtt_ms,lost\n");
     for h in hops {
@@ -307,6 +288,7 @@ fn render_route_csv(hops: &[RouteHop]) -> String {
 mod tests {
     use super::*;
     use ip_tools::LatencyStats;
+    use ip_tools::report::to_json;
 
     #[test]
     fn render_route_repeat_csv_aggregates_answered_and_path_change() {
@@ -327,8 +309,6 @@ mod tests {
                 ip_tools::RouteHopStats {
                     ttl: 2,
                     answered: 2,
-                    // No latency samples: a divergent hop with unknown RTT must
-                    // still render its `;`-joined addrs + path_changed verdict.
                     addrs: vec!["192.0.2.2".parse().unwrap(), "192.0.2.9".parse().unwrap()],
                     hostname: None,
                     rtt: LatencyStats::default().summarize(),
@@ -350,11 +330,8 @@ mod tests {
             lines.next(),
             Some("ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed")
         );
-        // Stable hop: sole addr, min/med/max latency, 2/2 answered.
         assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,2,2,4,2,2,0"));
-        // Divergent hop: `;`-joined addrs and path_changed=1 (empty latency).
         assert_eq!(lines.next(), Some("2,,192.0.2.2;192.0.2.9,,,,2,2,1"));
-        // Fully-lost hop: everything empty, answered=0.
         assert_eq!(lines.next(), Some("3,,,,,,0,2,0"));
         assert!(lines.next().is_none());
     }
@@ -387,9 +364,7 @@ mod tests {
         let out = render_route_csv(&hops);
         let mut lines = out.lines();
         assert_eq!(lines.next(), Some("ttl,hostname,addr,rtt_ms,lost"));
-        // Reachable hop: full row, not lost.
         assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,3,0"));
-        // Lost hop: empty hostname/addr/rtt, lost=1.
         assert_eq!(lines.next(), Some("2,,,,1"));
         assert_eq!(lines.next(), Some("3,,192.0.2.3,12,0"));
         assert!(lines.next().is_none());
@@ -400,5 +375,49 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_field("plain"), "plain");
+    }
+
+    #[test]
+    fn route_json_uses_the_stable_envelope() {
+        let hops = [RouteHop {
+            ttl: 1,
+            addr: Some("192.0.2.1".parse().unwrap()),
+            hostname: Some("r1.example.com".into()),
+            rtt_ms: Some(3),
+            lost: false,
+        }];
+        let payload = [RouteJsonTarget::Single {
+            target: "example.com",
+            hops: &hops,
+        }];
+        let single: serde_json::Value =
+            serde_json::from_str(&to_json(&JsonEnvelope::new(&payload)).expect("serialize")).expect("single JSON");
+        assert_eq!(single["schema_version"], 1);
+        assert_eq!(single["targets"][0]["mode"], "single");
+        assert_eq!(single["targets"][0]["target"], "example.com");
+        assert_eq!(single["targets"][0]["hops"].as_array().map(Vec::len), Some(1));
+
+        let repeat = RouteRepeat {
+            runs: 2,
+            hops: Vec::new(),
+        };
+        let payload = [RouteJsonTarget::Repeat {
+            target: "example.com",
+            repeat: &repeat,
+        }];
+        let repeated: serde_json::Value =
+            serde_json::from_str(&to_json(&JsonEnvelope::new(&payload)).expect("serialize")).expect("repeat JSON");
+        assert_eq!(repeated["schema_version"], 1);
+        assert_eq!(repeated["targets"][0]["mode"], "repeat");
+        assert_eq!(repeated["targets"][0]["repeat"]["runs"], 2);
+    }
+
+    #[test]
+    fn route_port_note_reports_only_non_default_ports() {
+        let default = Target::parse("example.com", DEFAULT_PORT).expect("default target");
+        assert!(route_port_note(&default).is_none());
+        let custom = Target::parse("example.com:8080", DEFAULT_PORT).expect("custom target");
+        let note = route_port_note(&custom).expect("custom port note");
+        assert!(note.contains("8080") && note.contains("example.com"), "{note}");
     }
 }

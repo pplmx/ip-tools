@@ -52,6 +52,7 @@ fn test_get_json_output() {
     let output = cmd.arg("get").arg("--json").assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
     assert!(value["ip"].is_string(), "JSON output should contain 'ip' string field");
 }
 
@@ -61,8 +62,8 @@ fn test_list_json_output() {
     let output = cmd.arg("list").arg("--json").assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert!(value.is_array(), "JSON output should be an array");
-    let interfaces = value.as_array().unwrap();
+    assert_eq!(value["schema_version"], 1);
+    let interfaces = value["interfaces"].as_array().expect("interfaces array");
     assert!(!interfaces.is_empty(), "at least one interface in JSON output");
     for iface in interfaces {
         assert!(iface["name"].is_string(), "each entry should have 'name' string");
@@ -77,6 +78,7 @@ fn test_get_json_global_flag() {
     let output = cmd.args(["--json", "get"]).assert().success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
     assert!(value["ip"].is_string());
 }
 
@@ -87,6 +89,16 @@ fn test_help_flag_shows_usage() {
         .assert()
         .success()
         .stdout(contains("list").and(contains("get")));
+}
+
+#[test]
+fn diagnose_help_documents_reverse_for_hostnames() {
+    Command::cargo_bin("ip-tools")
+        .unwrap()
+        .args(["diagnose", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("IP literals and hostname addresses"));
 }
 
 #[test]

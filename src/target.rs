@@ -1,24 +1,15 @@
-//! Target parsing: split CLI inputs like `github.com`, `github.com:443`,
-//! `1.2.3.4:443` or `[2001:db8::1]:443` into a hostname and a port.
-
 use crate::error::{DiagError, Result};
 
-/// A resolved target: a hostname (or literal IP) plus a port.
+/// Parsed target `host[:port]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Hostname, or an IP literal in its input spelling; an IPv6 literal keeps
-    /// brackets when supplied as `[addr]` and stays bare when supplied bare.
-    /// Use [`strip_host_brackets`] before address/SNI processing.
+    /// Hostname or IP literal, possibly bracketed.
     pub host: String,
-    /// Port to probe.
+    /// Destination port.
     pub port: u16,
 }
 
-/// Strip one matching pair of square brackets from a host literal.
-///
-/// Unbracketed inputs and unbalanced brackets are returned unchanged, unlike
-/// repeated `trim_start_matches('[')`/`trim_end_matches(']')` calls which
-/// silently rewrite malformed values such as `[[::1]]`.
+/// Strip one bracket pair from an IPv6 literal.
 #[must_use]
 pub fn strip_host_brackets(host: &str) -> &str {
     host.strip_prefix('[')
@@ -27,33 +18,24 @@ pub fn strip_host_brackets(host: &str) -> &str {
 }
 
 impl Target {
-    /// Parse `input` into a host + port, using `default_port` when no explicit
-    /// port is present.
+    /// Parse `host[:port]` with `default_port` fallback.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagError::InvalidTarget`] when the port is non-numeric or
-    /// the input is malformed.
+    /// Returns a parse error for invalid hosts, ports, or unsafe characters.
     pub fn parse(input: &str, default_port: u16) -> Result<Self> {
-        // Control characters are never valid in a host or port and would
-        // otherwise flow unescaped into DNS errors and human/CSV reports.
-        // Check the raw input before trimming so a trailing tab/newline is not
-        // silently normalized away.
-        if input.chars().any(char::is_control) {
-            return Err(invalid(input.trim(), "contains control characters"));
+        if input
+            .chars()
+            .any(|c| c.is_control() || crate::text::is_unsafe_format_char(c))
+        {
+            return Err(invalid(
+                input.trim(),
+                "contains control characters or invisible format characters",
+            ));
         }
 
-        // Normalize surrounding whitespace up front: the stored `host` is what
-        // later hits DNS/resolution, so `" example.com "` (a paste/quote slip
-        // from a library caller — the CLI trims before this) must not keep its
-        // padding only to fail with a baffling "hostname  example.com  did not
-        // resolve". Trimming here is idempotent for the already-trimmed CLI.
         let input = input.trim();
 
-        // A pasted URL (`https://example.com`) is the most common caller
-        // mistake: it has exactly one colon, so the generic branch would
-        // reject it with "expected '<host>:<port>'" and leave the operator
-        // wondering why. Name the scheme directly instead.
         for scheme in ["http://", "https://"] {
             if input
                 .get(..scheme.len())
@@ -65,10 +47,6 @@ impl Target {
                 return Err(invalid(input, &reason));
             }
         }
-        // Bracket form: "[addr]:port" or "[addr]". An empty `addr` is
-        // malformed whether or not a port follows (`[]` and `[]:443` both name
-        // no address — otherwise the failure only surfaces later, deep in the
-        // TLS layer, as `cannot use "[]" as a server name`).
         if let Some(rest) = input.strip_prefix('[') {
             return match rest.split_once(']') {
                 Some(("", _port_part)) => Err(invalid(input, "empty address in brackets")),
@@ -91,10 +69,6 @@ impl Target {
             };
         }
 
-        // A `user@` prefix is the other common paste (from an scp/curl-style
-        // URL). It would otherwise be accepted as part of the hostname and
-        // fail later with a baffling "hostname user@example.com did not
-        // resolve". Point at the '@' up front instead.
         if let Some((userinfo, _)) = input.rsplit_once('@')
             && !userinfo.is_empty()
         {
@@ -103,8 +77,6 @@ impl Target {
             return Err(invalid(input, &reason));
         }
 
-        // Exactly one colon => host:port, unless it looks like a bare IPv6
-        // literal (which has multiple colons).
         if input.matches(':').count() == 1 {
             if let Some((host, port)) = input.rsplit_once(':')
                 && !host.is_empty()
@@ -118,10 +90,6 @@ impl Target {
             return Err(invalid(input, "expected '<host>:<port>'"));
         }
 
-        // Hostname or bare IP literal (no port). More than one colon is only
-        // valid for a bare IPv6 literal; anything else is a malformed
-        // host:port (e.g. a pasted `host:443:extra`) and must fail here rather
-        // than becoming an unresolvable hostname with a default port.
         if input.contains(':') && input.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(invalid(
                 input,
@@ -139,10 +107,6 @@ impl Target {
 }
 
 fn parse_port(s: &str, input: &str) -> Result<u16> {
-    // `u16::from_str` accepts a leading `+`; an authority port must be plain
-    // decimal digits (`port = *DIGIT`, RFC 3986 §3.2.3), and 0 is not a valid
-    // destination port. Enforce both so bracketed IPv6 and host:port forms
-    // accept exactly the same syntax.
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(invalid(input, "port must be a decimal number in 1..=65535"));
     }
@@ -239,13 +203,8 @@ mod tests {
 
     #[test]
     fn rejects_unterminated_or_empty_brackets() {
-        // A stray '[' with no closing bracket is malformed.
         assert!(Target::parse("[", 443).is_err());
         assert!(Target::parse("[::1", 443).is_err());
-        // "[]" and "[]:443" claim to be a literal but name no address: accept
-        // them and the failure would only surface later, deep in the TLS layer
-        // (`cannot use "[]" as a server name`), so reject them up front with an
-        // InvalidTarget naming the input.
         for input in ["[]", "[]:443", "[]:8080"] {
             let err = Target::parse(input, 443).unwrap_err().to_string();
             assert!(
@@ -257,20 +216,21 @@ mod tests {
 
     #[test]
     fn rejects_control_characters_in_targets() {
-        for bad in ["example.com\n:443", "exa\x1bmple.com", "example.com\t"] {
+        for bad in [
+            "example.com\n:443",
+            "exa\x1bmple.com",
+            "example.com\t",
+            "exa\u{202e}mple.com",
+        ] {
             assert!(
                 Target::parse(bad, 443).is_err(),
-                "control input must be rejected: {bad:?}"
+                "control/format input must be rejected: {bad:?}"
             );
         }
     }
 
     #[test]
     fn surrounding_whitespace_is_trimmed_from_the_stored_host() {
-        // A library caller passing `" github.com "` (padding from a paste or a
-        // shell split) would otherwise keep the spaces in `host` and fail later
-        // with a baffling "hostname  github.com  did not resolve"; the parser
-        // boundary normalizes them instead.
         assert_eq!(
             Target::parse(" github.com ", 443).unwrap(),
             Target {
@@ -285,18 +245,12 @@ mod tests {
                 port: 8080
             }
         );
-        // Whitespace-only is still the empty input.
         assert!(Target::parse("   ", 443).is_err());
-        // Whitelist-internal whitespace (invalid hostname) is NOT silently
-        // collapsed.
         assert_eq!(Target::parse("a b.example.com", 443).unwrap().host, "a b.example.com");
     }
 
     #[test]
     fn pasted_url_gets_a_scheme_hint() {
-        // A pasted `https://example.com` is the classic caller mistake: name
-        // the scheme and suggest the bare host instead of a generic
-        // "expected '<host>:<port>'".
         for input in ["https://example.com", "HTTP://example.com:8080", "HTTPS://[::1]:443"] {
             let err = Target::parse(input, 443).unwrap_err().to_string();
             assert!(
@@ -314,7 +268,6 @@ mod tests {
                 "malformed input must be rejected: {input}"
             );
         }
-        // A bare IPv6 literal keeps working.
         assert_eq!(
             Target::parse("2001:db8::1", 443).unwrap(),
             Target {
@@ -335,13 +288,40 @@ mod tests {
 
     #[test]
     fn userinfo_prefix_gets_an_at_hint() {
-        // `user@example.com:443` would otherwise resolve as a hostname
-        // containing '@' and fail later with a baffling DNS error; point at
-        // the '@' up front.
         let err = Target::parse("user@example.com:443", 443).unwrap_err().to_string();
         assert!(
             err.contains("user@host") && err.contains("user@"),
             "userinfo hint missing: {err}"
         );
+    }
+
+    #[test]
+    fn parse_survives_arbitrary_fuzz_inputs() {
+        const ALPHABET: &[char] = &[
+            '[', ']', ':', '@', '.', '0', '9', 'a', 'z', '/', ' ', '\t', '\n', '+', '%', '-', '\u{202e}', 'é', '?', '#',
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..5000 {
+            let mut next = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state >> 32
+            };
+            let len = (next() % 24) as usize;
+            let input: String = (0..len).map(|_| ALPHABET[(next() as usize) % ALPHABET.len()]).collect();
+            if let Ok(target) = Target::parse(&input, 443) {
+                assert!(!target.host.is_empty(), "accepted empty host for {input:?}");
+                assert_ne!(target.port, 0, "accepted port 0 for {input:?}");
+                assert!(
+                    !target
+                        .host
+                        .chars()
+                        .any(|c| c.is_control() || crate::text::is_unsafe_format_char(c)),
+                    "accepted unsafe host for {input:?}: {:?}",
+                    target.host
+                );
+            }
+        }
     }
 }

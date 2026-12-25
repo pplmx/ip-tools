@@ -1,33 +1,9 @@
-//! TCP connectivity probes.
-//!
-//! Each probe is a single `connect()` to one destination socket address with
-//! an explicit, configurable timeout. Failure modes are classified into
-//! distinct categories (timeout, refused, reset, unreachable, …) — they are
-//! never collapsed together.
-
-use crate::model::{FailureKind, ProbeError, TcpObservation};
+use crate::model::{FailureKind, ProbeError, ProbeStage, TcpObservation};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-/// Perform a single TCP connect probe to `destination`, bounded by `timeout`.
-///
-/// # Examples
-///
-/// ```no_run
-/// use ip_tools::tcp;
-/// use std::net::SocketAddr;
-/// use std::time::Duration;
-///
-/// # tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-/// let addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
-/// let obs = tcp::probe(addr, Duration::from_secs(2)).await;
-/// println!("reachable={} latency_ms={:?}", obs.success, obs.latency_ms);
-/// # });
-/// ```
-///
-/// Returns the observation; it never returns an `Err` — failures are captured
-/// inside the observation as a classified [`ProbeError`].
+/// Probe one TCP destination.
 pub async fn probe(destination: SocketAddr, timeout: Duration) -> TcpObservation {
     let start = Instant::now();
     let outcome = tokio::time::timeout(timeout, TcpStream::connect(destination)).await;
@@ -48,6 +24,7 @@ pub async fn probe(destination: SocketAddr, timeout: Duration) -> TcpObservation
                 failure: Some(ProbeError {
                     kind,
                     message: e.to_string(),
+                    stage: Some(ProbeStage::Tcp),
                 }),
             }
         }
@@ -58,32 +35,12 @@ pub async fn probe(destination: SocketAddr, timeout: Duration) -> TcpObservation
             failure: Some(ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("connect to {destination} timed out after {timeout:?}"),
+                stage: Some(ProbeStage::Tcp),
             }),
         },
     }
 }
 
-/// Classify an OS I/O error into a [`FailureKind`].
-///
-/// Standard `ErrorKind`s cover refused/reset/aborted/timeout/down/unreachable.
-/// The raw OS error fallback recovers the local-stack denial codes that std
-/// maps to a different variant (for example `AddrNotAvailable`,
-/// `PermissionDenied` or `Uncategorized`), using each platform's own constants
-/// rather than a single cross-platform number table: errno values differ
-/// between Linux and macOS (e.g. `ENETUNREACH` is 101 vs 51 and `ETIMEDOUT` is
-/// 110 vs 60), and Windows socket errors use WSA codes.
-///
-/// The neighbouring local-stack denial codes — "no local source address for
-/// this family/scope" (EADDRNOTAVAIL), "address family not supported"
-/// (EAFNOSUPPORT), "host is down" (EHOSTDOWN), and local egress policy
-/// denials (EACCES/EPERM) — are folded into the local-unreachable kinds on
-/// the same grounds the engine documents for ENETUNREACH/EHOSTUNREACH: they
-/// are reported by the local stack *before any packet is sent to the
-/// destination*, so they are evidence about the host's own addressing/routing
-/// state, not about the destination path. Keeping them out of `Other` lets
-/// the diagnostic engine's local-condition exclusions (which match these two
-/// kinds) avoid raising a false HIGH total-loss verdict or a false `--strict`
-/// failure that would blame the destination.
 pub(crate) fn classify_io_error(e: &std::io::Error) -> FailureKind {
     use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Timeout};
     match e.kind() {
@@ -121,7 +78,6 @@ const fn classify_raw_os_error(code: Option<i32>) -> FailureKind {
 #[cfg(windows)]
 const fn classify_raw_os_error(code: Option<i32>) -> FailureKind {
     use FailureKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, Other, Timeout};
-    // Winsock error codes (not present in libc's Windows bindings).
     const WSAEACCES: i32 = 10_013;
     const WSAEADDRNOTAVAIL: i32 = 10_049;
     const WSAEAFNOSUPPORT: i32 = 10_047;
@@ -201,9 +157,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn classifies_unreachable_by_os_code() {
-        // Platform constants, not hard-coded numbers: Linux and macOS disagree
-        // on ENETUNREACH (101 vs 51) and ETIMEDOUT (110 vs 60), and macOS's
-        // 64 is EHOSTDOWN, not ENETUNREACH.
         assert_eq!(
             classify_io_error(&err(libc::ENETUNREACH)),
             FailureKind::NetworkUnreachable
@@ -225,12 +178,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn classifies_local_stack_denials_as_local_unreachability() {
-        // EADDRNOTAVAIL (no local source address for this family/scope),
-        // EAFNOSUPPORT (family unsupported), EHOSTDOWN and the egress-policy
-        // codes EACCES/EPERM are all reported by the local stack before any
-        // packet is sent — they must classify as local-unreachable (not
-        // `Other`), or the diagnostic engine would read them as destination
-        // path failures and raise a false HIGH total-loss verdict.
         assert_eq!(
             classify_io_error(&err(libc::EADDRNOTAVAIL)),
             FailureKind::NetworkUnreachable
@@ -253,12 +200,10 @@ mod tests {
         assert_eq!(classify_io_error(&err(10_065)), FailureKind::HostUnreachable); // WSAEHOSTUNREACH
         assert_eq!(classify_io_error(&err(10_064)), FailureKind::HostUnreachable); // WSAEHOSTDOWN
         assert_eq!(classify_io_error(&err(10_013)), FailureKind::HostUnreachable);
-        // WSAEACCES
     }
 
     #[test]
     fn unknown_os_error_is_other() {
-        // 9999 is outside the Unix errno, WSA, and NTSTATUS error namespaces.
         assert_eq!(classify_io_error(&err(9999)), FailureKind::Other);
     }
 }

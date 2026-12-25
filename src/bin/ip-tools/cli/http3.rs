@@ -1,5 +1,3 @@
-//! `http3` subcommand handler.
-
 use super::http_args::{HttpProbeArgs, parse_http_probe_args};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
@@ -9,12 +7,7 @@ use ip_tools::report::render_http;
 use ip_tools::style::Style;
 use std::process::ExitCode;
 
-/// Resolve a target's addresses and perform an HTTPS/HTTP3 (QUIC) request to
-/// each in parallel (bounded by `--concurrency`).
 pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
-    // `target -` / `--header -` / `--body -` all read the same stdin; reject
-    // requesting more than one source up front (the header parser runs before
-    // the target list and would otherwise eat the user's target stdin).
     if let Err(e) = super::check_stdin_conflict(sub_m) {
         return super::usage_error(e);
     }

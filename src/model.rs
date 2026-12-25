@@ -17,9 +17,26 @@ pub use diagnosis::{Confidence, Diagnosis, DiagnosticCategory, Evidence, Severit
 pub use dns::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, ResolverKind};
 pub use http::HttpObservation;
 pub use latency::{LatencyStats, LatencySummary};
-pub use probe::{FailureCount, ProbeResult};
+pub use probe::{FailureCount, ProbeResult, StatusCount};
 pub use tcp::TcpObservation;
 pub use tls::{CertificateSummary, TlsObservation};
+
+/// Stage of the probe at which a failure occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbeStage {
+    /// DNS resolution.
+    Dns,
+    /// TCP connect.
+    Tcp,
+    /// TLS/QUIC handshake and certificate validation.
+    Tls,
+    /// HTTP request, response, or body handling.
+    Http,
+    /// QUIC/HTTP/3 transport setup.
+    Quic,
+    /// Stage not recorded by the caller.
+    Other,
+}
 
 /// A classified low-level failure with a human-readable context message.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -28,6 +45,9 @@ pub struct ProbeError {
     pub kind: FailureKind,
     /// Human-readable context, e.g. `connection refused by 1.2.3.4:443`.
     pub message: String,
+    /// Structured stage used by diagnostics; not serialized.
+    #[serde(skip)]
+    pub stage: Option<ProbeStage>,
 }
 
 /// Classification of a network failure into a distinct, observable mode.
@@ -66,6 +86,33 @@ pub enum FailureKind {
     Unknown,
 }
 
+impl FailureKind {
+    /// Stable `snake_case` identifier used by machine-readable formats (JSON,
+    /// CSV). Matches the serde representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        use FailureKind::{
+            Certificate, ConnectionRefused, ConnectionReset, Dns, HostUnreachable, Http, NetworkUnreachable, Other,
+            Protocol, Quic, Timeout, TlsHandshake, Unknown,
+        };
+        match self {
+            Timeout => "timeout",
+            ConnectionRefused => "connection_refused",
+            ConnectionReset => "connection_reset",
+            NetworkUnreachable => "network_unreachable",
+            HostUnreachable => "host_unreachable",
+            Dns => "dns",
+            TlsHandshake => "tls_handshake",
+            Certificate => "certificate",
+            Protocol => "protocol",
+            Http => "http",
+            Quic => "quic",
+            Other => "other",
+            Unknown => "unknown",
+        }
+    }
+}
+
 impl std::fmt::Display for FailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use FailureKind::{
@@ -99,4 +146,20 @@ pub enum IpVersion {
     V4,
     /// IPv6.
     V6,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FailureKind;
+
+    #[test]
+    fn failure_kind_as_str_is_stable_snake_case() {
+        assert_eq!(FailureKind::ConnectionRefused.as_str(), "connection_refused");
+        assert_eq!(FailureKind::ConnectionReset.as_str(), "connection_reset");
+        assert_eq!(FailureKind::NetworkUnreachable.as_str(), "network_unreachable");
+        assert_eq!(FailureKind::HostUnreachable.as_str(), "host_unreachable");
+        assert_eq!(FailureKind::TlsHandshake.as_str(), "tls_handshake");
+        assert_eq!(FailureKind::Timeout.as_str(), "timeout");
+        assert_eq!(FailureKind::ConnectionRefused.to_string(), "connection refused");
+    }
 }

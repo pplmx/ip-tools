@@ -138,9 +138,9 @@ fn response(query: &[u8], ipv4: &[IpAddr], ipv6: &[IpAddr]) -> Option<Vec<u8>> {
 }
 
 /// A minimal in-process DNS server answering every query with a single CNAME
-/// whose target name embeds a raw ANSI ESC byte (`\x1b[31mEVIL`) — the wire
-/// arranges for `dns`'s hand-rolled `read_name` decoder to pass a control byte
-/// through; the report must escape it, never emit a live terminal sequence.
+/// whose target name embeds a raw ANSI ESC byte (`\x1b[31mEVIL`) — a control
+/// byte on the wire; the report must escape it, never emit a live terminal
+/// sequence.
 fn cname_escape_server() -> SocketAddr {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind dns server");
     let addr = sock.local_addr().expect("dns server address");
@@ -239,7 +239,10 @@ fn tcp_cli_csv_export_renders_rows() {
             .success(),
     );
     let mut lines = out.lines();
-    assert_eq!(lines.next(), Some("host,destination,success,latency_ms,failure"));
+    assert_eq!(
+        lines.next(),
+        Some("host,destination,success,latency_ms,failure_kind,failure_message")
+    );
     assert!(
         lines.any(|l| l.starts_with(&format!("127.0.0.1,{addr},1,"))),
         "expected a reachable row for {addr}: {out}"
@@ -1109,7 +1112,7 @@ fn dns_cli_multi_server_rows_are_deterministically_ordered() {
     // vary run to run, so only the row order is compared).
     let server_a = local_dns_server(&["192.0.2.71"], &[]);
     let server_b = local_dns_server(&["192.0.2.72"], &[]);
-    let run = || {
+    let run = || -> Vec<String> {
         let out = stdout(
             &cmd()
                 .args([
@@ -1129,10 +1132,11 @@ fn dns_cli_multi_server_rows_are_deterministically_ordered() {
                 .success(),
         );
         let value: serde_json::Value = serde_json::from_str(&out).expect("dns --json must parse");
-        value.as_array().map_or_else(
-            || vec![value["resolver"].to_string()],
-            |rows| rows.iter().map(|r| r["resolver"].to_string()).collect(),
-        )
+        assert_eq!(value["schema_version"], 1);
+        let rows = value["targets"][0]["observations"]
+            .as_array()
+            .expect("single DNS target observations");
+        rows.iter().map(|r| r["resolver"].to_string()).collect()
     };
     assert_eq!(run(), run(), "multi-resolver rows must not flip between runs");
     // Both custom resolvers must be present and stable — the system resolver
@@ -1153,11 +1157,10 @@ fn dns_cli_multi_server_rows_are_deterministically_ordered() {
 fn dns_cli_escapes_control_bytes_in_wire_decoded_names() {
     // A CNAME answer whose target label begins with a raw ANSI ESC byte must
     // render escaped — never as a live terminal sequence — on BOTH resolution
-    // paths. This exercises the `--server`/hickory path (which already
-    // octal-escapes, spelling the ESC `\033` and other hostname-unsafe bytes
-    // like `[` as `\[`); the DoH/DoT hand-rolled wire path is pinned by the
-    // fixture-gated `dns_cli_doh_escapes_control_bytes_in_wire_decoded_names`
-    // test, whose `read_name` decoder previously passed the raw byte through.
+    // paths. This exercises the `--server`/hickory path (which octal-escapes
+    // the ESC as `\033` and other hostname-unsafe printable bytes like `[` as
+    // `\[`); the DoH/DoT wire path is pinned by the fixture-gated
+    // `dns_cli_doh_escapes_control_bytes_in_wire_decoded_names` test.
     let server = cname_escape_server();
     let human = stdout(
         &cmd()
@@ -1233,7 +1236,9 @@ fn dns_cli_nodata_is_a_successful_empty_answer() {
 
     let json = stdout(&cmd().args(base).arg("--json").assert().success());
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("dns JSON output");
-    let rows = parsed.as_array().expect("dns JSON array");
+    let rows = parsed["targets"][0]["observations"]
+        .as_array()
+        .expect("DNS observations array");
     let custom = rows
         .iter()
         .find(|row| row["resolver"].as_str() == Some(server_label.as_str()) && row["record_type"] == "AAAA")
@@ -1272,7 +1277,9 @@ fn dns_cli_custom_resolver_nxdomain_is_a_failure_observation() {
 
     let json = stdout(&cmd().args(base).arg("--json").assert().success());
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("dns JSON output");
-    let rows = parsed.as_array().expect("dns JSON array");
+    let rows = parsed["targets"][0]["observations"]
+        .as_array()
+        .expect("DNS observations array");
     let custom = rows
         .iter()
         .find(|row| row["resolver"].as_str() == Some(server_label.as_str()) && row["record_type"] == "A")
@@ -2392,7 +2399,11 @@ fn tcp_failure_json_contract_serializes_the_failure_object() {
         .success();
     let stdout = stdout(&out);
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("tcp --json must parse");
-    let obs = value.as_array().and_then(|a| a.first()).expect("single observation");
+    assert_eq!(value["schema_version"], 1);
+    let obs = value["targets"][0]["results"]
+        .as_array()
+        .and_then(|a| a.first())
+        .expect("single observation");
     let failure = obs.get("failure").expect("a refused probe must carry a failure object");
     assert_eq!(
         failure.get("kind").and_then(serde_json::Value::as_str),
@@ -2476,4 +2487,38 @@ fn concurrency_above_the_cap_is_noted_on_stderr() {
         !err.contains("capped at"),
         "a within-cap --concurrency stays silent: {err}"
     );
+}
+
+#[test]
+fn cli_rejects_unbounded_count_and_max_body_values() {
+    cmd()
+        .args(["probe", "127.0.0.1:1", "--count", "1000001"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(contains("--count").and(contains("at most 1000000")));
+    cmd()
+        .args(["http", "127.0.0.1:1", "--max-body-bytes", "67108865"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(contains("--max-body-bytes").and(contains("maximum")));
+}
+
+#[test]
+fn cli_rejects_output_body_with_zero_body_cap() {
+    let tmp = std::env::temp_dir().join(format!("ip-tools-zero-cap-conflict-{}.bin", std::process::id()));
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1:1",
+            "--output-body",
+            tmp.to_str().unwrap(),
+            "--max-body-bytes",
+            "0",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(contains("--output-body").and(contains("--max-body-bytes 0")));
 }

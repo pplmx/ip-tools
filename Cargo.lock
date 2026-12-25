@@ -817,7 +817,6 @@ dependencies = [
  "prefix-trie",
  "rand",
  "ring",
- "serde",
  "thiserror",
  "tinyvec",
  "tracing",
@@ -843,7 +842,6 @@ dependencies = [
  "parking_lot",
  "rand",
  "resolv-conf",
- "serde",
  "smallvec",
  "system-configuration",
  "thiserror",
@@ -2238,7 +2236,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]

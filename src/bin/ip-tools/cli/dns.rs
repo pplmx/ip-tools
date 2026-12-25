@@ -1,27 +1,21 @@
-//! `dns` subcommand handler.
-
-use super::output::{csv_field, opt_u64, print_stdout};
+use super::output::{JsonEnvelope, csv_field, failure_counts_csv, print_json, print_stdout, push_latency_csv};
 use super::parallel::{note_concurrency_cap, parallel_map};
 use super::parse_custom_servers;
 use clap::ArgMatches;
 use ip_tools::dns::{DnsClient, aggregate_repeat};
-use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, ResolverKind};
-use ip_tools::report::{render_dns, render_dns_repeat, to_json};
+use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, LatencyStats, ResolverKind};
+use ip_tools::report::{render_dns, render_dns_repeat};
 use ip_tools::style::Style;
 use ip_tools::target::{Target, strip_host_brackets};
+use serde::Serialize;
 use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Resolve one or more hostnames and report the DNS observations for each
-/// record type. `dns` accepts many targets (a DNS health sweep); single-target
-/// output is unchanged, `--json` with >1 target emits an array keyed by target,
-/// and `--strict` aggregates failed lookups across every target.
 #[allow(clippy::too_many_lines)] // orchestration: parse, loop hosts, render
 pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    // `--json` before the subcommand name escapes the clap conflict.
     if let Err(e) = super::ensure_json_csv_not_both(sub_m) {
         let _ = e.print();
         return ExitCode::from(2);
@@ -43,13 +37,6 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     if targets.is_empty() {
         return super::usage_error("no targets to probe (the target list is empty)");
     }
-    // DNS resolution queries a resolver's port (53 / 853 / the tunneled DoH
-    // endpoint), not the target's own port: a `host:port` target's port is
-    // never the thing queried, so silently dropping it (as resolution does)
-    // would send the operator's `dns example.com:5353` to the *system*
-    // resolver with no indication. Note it on stderr like the IP-literal
-    // `--count` note, so a mistaken custom-port intent is surfaced instead of
-    // assumed to have worked.
     for t in &targets {
         if t.port != super::DEFAULT_PORT {
             eprintln!(
@@ -73,20 +60,13 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         .get_many::<String>("dot")
         .map_or_default(|vals| vals.cloned().collect());
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
-    // `--concurrency` parallelizes a multi-target DNS health sweep (default 1
-    // preserves the original sequential ordering/semantics).
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
     note_concurrency_cap(sub_m);
 
-    // `--record-type` requests one specific type; `--ipv4`/`--ipv6` restrict
-    // to A-only / AAAA-only; else both A and AAAA (the historical default).
     let record_types = if let Some(rt) = sub_m.get_one::<String>("record-type") {
-        if let Some(rt) = parse_record_type(rt) {
-            vec![rt]
-        } else {
-            return super::usage_error(format!(
-                "unsupported record type {rt:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)"
-            ));
+        match rt.parse::<DnsRecordType>() {
+            Ok(rt) => vec![rt],
+            Err(e) => return super::usage_error(e),
         }
     } else if only_v4 {
         vec![DnsRecordType::A]
@@ -95,27 +75,20 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     } else {
         vec![DnsRecordType::A, DnsRecordType::Aaaa]
     };
-    // Build the resolver pools once for the sweep (created only after all
-    // command arguments validate).
     let has_custom_resolvers = !custom.is_empty();
     let dns_client = std::sync::Arc::new(DnsClient::new(&custom, timeout, 1));
 
-    // Resolve every target, parallelizing across hosts when `--concurrency` > 1.
-    // `parallel_map` returns results in completion order, so each item carries
-    // its input index and the outputs are re-sorted back to target order to keep
-    // the human/JSON/CSV rendering deterministic. A TTY-gated per-host counter
-    // keeps a large health sweep watchable on stderr (silent when piped).
     let progress = std::sync::Arc::new(super::Progress::new(targets.len(), sub_m.get_flag("no-color")));
     let progress_for_tasks = progress.clone();
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
-    let mut indexed: Vec<(usize, TargetDns)> = parallel_map(targets_with_index, concurrency, move |(idx, target)| {
+    let mut indexed: Vec<(usize, DnsTarget)> = parallel_map(targets_with_index, concurrency, move |(idx, target)| {
         let record_types = record_types.clone();
         let dns_client = dns_client.clone();
         let doh_endpoints = doh_endpoints.clone();
         let dot_eps = dot_eps.clone();
         let progress = progress_for_tasks.clone();
         async move {
-            let result = dns_compute(DnsComputeRequest {
+            let result = resolve_target(ResolveRequest {
                 target: &target,
                 record_types: &record_types,
                 client: &dns_client,
@@ -134,38 +107,23 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await;
     progress.finish();
     indexed.sort_by_key(|(idx, _)| *idx);
-    let outputs: Vec<TargetDns> = indexed.into_iter().map(|(_, o)| o).collect();
+    let outputs: Vec<DnsTarget> = indexed.into_iter().map(|(_, o)| o).collect();
 
     let out_ok = if csv {
         print_stdout(&render_dns_csv(&outputs))
     } else if json {
-        if outputs.len() == 1 {
-            let o = &outputs[0];
-            if o.repeat {
-                print_stdout(&format!("{}\n", to_json(&o.results)))
-            } else {
-                print_stdout(&format!("{}\n", to_json(&o.observations)))
-            }
-        } else {
-            let items: Vec<serde_json::Value> = outputs
-                .iter()
-                .map(|o| {
-                    if o.repeat {
-                        serde_json::json!({ "target": o.host, "results": o.results })
-                    } else {
-                        serde_json::json!({ "target": o.host, "observations": o.observations })
-                    }
-                })
-                .collect();
-            print_stdout(&format!("{}\n", to_json(&items)))
-        }
+        let targets: Vec<DnsJsonTarget<'_>> = outputs.iter().map(DnsTarget::json).collect();
+        print_json(&JsonEnvelope::new(&targets))
     } else {
         let mut text = String::new();
-        for o in &outputs {
-            if o.repeat {
-                text.push_str(&render_dns_repeat(&style, &o.host, &o.results));
-            } else {
-                text.push_str(&render_dns(&style, &o.host, &o.observations));
+        for target in &outputs {
+            match target {
+                DnsTarget::Single { host, observations } => {
+                    text.push_str(&render_dns(&style, host, observations));
+                }
+                DnsTarget::Repeat { host, results } => {
+                    text.push_str(&render_dns_repeat(&style, host, results));
+                }
             }
         }
         print_stdout(&text)
@@ -174,12 +132,6 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // `--strict`: a failed lookup / failed repeat row is an observation, but
-    // scripting/CI wants a non-zero exit when a resolver could not answer.
-    // Mirrors the probe family's split-horizon rule: a system-resolver error
-    // is suppressed when an explicit resolver answered the same record type,
-    // while any configured-resolver failure still counts. Output is still
-    // rendered in full either way.
     if strict {
         let failed: usize = outputs.iter().map(strict_failure_count).sum();
         if failed > 0 {
@@ -190,33 +142,67 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The per-target DNS result: whether the target used the repeat view and the
-/// matching observations (`!repeat`) or aggregated results (`repeat`).
-struct TargetDns {
-    host: String,
-    repeat: bool,
-    observations: Vec<DnsObservation>,
-    results: Vec<DnsRepeatResult>,
+enum DnsTarget {
+    Single {
+        host: String,
+        observations: Vec<DnsObservation>,
+    },
+    Repeat {
+        host: String,
+        results: Vec<DnsRepeatResult>,
+    },
 }
 
-/// Count strict-mode DNS failures for one target.
-///
-/// Mirrors the probe family's split-horizon rule: a system-resolver error is
-/// suppressed when an explicit custom/encrypted resolver produced a valid
-/// answer for the same record type, while any configured-resolver failure
-/// still counts (even if the system resolver answered). NODATA is a valid
-/// empty answer, not a failure.
-fn strict_failure_count(target: &TargetDns) -> usize {
-    if target.repeat {
-        return target
-            .results
+impl DnsTarget {
+    fn json(&self) -> DnsJsonTarget<'_> {
+        match self {
+            Self::Single { host, observations } => DnsJsonTarget::Single {
+                target: host,
+                observations,
+            },
+            Self::Repeat { host, results } => DnsJsonTarget::Repeat { target: host, results },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum DnsJsonTarget<'a> {
+    Single {
+        target: &'a str,
+        observations: &'a [DnsObservation],
+    },
+    Repeat {
+        target: &'a str,
+        results: &'a [DnsRepeatResult],
+    },
+}
+
+fn strict_failure_count(target: &DnsTarget) -> usize {
+    match target {
+        DnsTarget::Single { observations, .. } => observations
+            .iter()
+            .filter(|obs| {
+                if obs.error.is_none() {
+                    return false;
+                }
+                let system_with_custom_answer = matches!(obs.resolver, ResolverKind::System)
+                    && observations.iter().any(|other| {
+                        !matches!(other.resolver, ResolverKind::System)
+                            && other.record_type == obs.record_type
+                            && other.error.is_none()
+                    });
+                !system_with_custom_answer
+            })
+            .count(),
+        DnsTarget::Repeat { results, .. } => results
             .iter()
             .filter(|result| {
                 if result.failures == 0 {
                     return false;
                 }
                 let system_with_custom_answer = matches!(result.resolver, ResolverKind::System)
-                    && target.results.iter().any(|other| {
+                    && results.iter().any(|other| {
                         !matches!(other.resolver, ResolverKind::System)
                             && other.record_type == result.record_type
                             && other.successes > 0
@@ -224,28 +210,11 @@ fn strict_failure_count(target: &TargetDns) -> usize {
                 !system_with_custom_answer
             })
             .map(|result| result.failures)
-            .sum();
+            .sum(),
     }
-
-    target
-        .observations
-        .iter()
-        .filter(|obs| {
-            if obs.error.is_none() {
-                return false;
-            }
-            let system_with_custom_answer = matches!(obs.resolver, ResolverKind::System)
-                && target.observations.iter().any(|other| {
-                    !matches!(other.resolver, ResolverKind::System)
-                        && other.record_type == obs.record_type
-                        && other.error.is_none()
-                });
-            !system_with_custom_answer
-        })
-        .count()
 }
 
-struct DnsComputeRequest<'a> {
+struct ResolveRequest<'a> {
     target: &'a Target,
     record_types: &'a [DnsRecordType],
     client: &'a std::sync::Arc<DnsClient>,
@@ -257,12 +226,9 @@ struct DnsComputeRequest<'a> {
     insecure: bool,
 }
 
-/// Resolve one target (system + `--server` + `--doh` + `--dot`) for each
-/// record type, either as single-shot observations or (for a non-literal
-/// hostname with `--count N > 1`) as the aggregated repeat view.
 #[allow(clippy::too_many_lines)] // literal PTR/repeat/forward dispatch is cohesive
-async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
-    let DnsComputeRequest {
+async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
+    let ResolveRequest {
         target,
         record_types,
         client,
@@ -273,28 +239,16 @@ async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
         timeout,
         insecure,
     } = request;
-    // An IP-literal target is already an address: it is reported as its own
-    // record for the matching family and an empty (no-records, no-error)
-    // answer for the other — like a NODATA reply, never a lookup error.
     let literal = strip_host_brackets(&target.host).parse::<IpAddr>().ok();
-    // A DNS repeat is hostname-centric (aggregate per-resolver/per-record-type
-    // latency + failure stats over `--count`), so IP-literal targets skip it.
     let repeat = literal.is_none() && count > 1;
 
     if let Some(literal) = literal {
-        // Reverse lookup: `--record-type PTR <ip>` builds the reverse-zone
-        // name of the literal and queries PTR through the normal resolver
-        // pipeline, reporting the user's literal target as the hostname so
-        // the output stays stable.
         if record_types.len() == 1 && record_types[0] == DnsRecordType::Ptr {
             let query_name = reverse_zone(literal);
-            // `--count N` repeats the reverse lookup and aggregates
-            // per-resolver latency/failure statistics exactly like any other
-            // record type; the user's IP target labels the report.
             if count > 1 {
                 let mut results = client.resolve_repeat(&query_name, DnsRecordType::Ptr, count).await;
                 results.extend(
-                    encrypted_repeat(
+                    encrypted_repeat_lookup(
                         doh_endpoints,
                         dot_eps,
                         &query_name,
@@ -305,10 +259,8 @@ async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
                     )
                     .await,
                 );
-                return TargetDns {
+                return DnsTarget::Repeat {
                     host: target.host.clone(),
-                    repeat: true,
-                    observations: Vec::new(),
                     results,
                 };
             }
@@ -325,39 +277,24 @@ async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
             for o in &mut observations {
                 o.hostname.clone_from(&target.host);
             }
-            return TargetDns {
+            return DnsTarget::Single {
                 host: target.host.clone(),
-                repeat: false,
                 observations,
-                results: Vec::new(),
             };
         }
-        // A forward-record IP-literal target is reported straight from the
-        // address itself — no resolver is consulted — but an operator may
-        // have configured one (`--server`/`--doh`/`--dot`). Say so instead of
-        // silently dropping it: the PTR branch above *does* use the resolver,
-        // so the same flags do opposite things across record types and the
-        // gap is easy to trip by accident.
         if has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty() {
             eprintln!(
                 "Note: --server/--doh/--dot are ignored for an IP-literal forward lookup (the address is reported directly, nothing is resolved); use --record-type PTR <ip> to query a resolver for the reverse zone"
             );
         }
-        // An IP literal with `--count N` (N>1) is re-queried only in the
-        // reverse-PTR branch above; for a forward record type `--count` has no
-        // aggregation to apply (there is nothing to resolve repeatedly), so it
-        // would silently degrade to a single shot. Warn instead of pretending
-        // the count was honored, matching the fail-fast spirit of `--count 0`.
         if count > 1 {
             eprintln!(
                 "Note: --count {count} is ignored for an IP-literal target (no repeat aggregation applies); use --record-type PTR <ip> to repeat a reverse lookup"
             );
         }
-        return TargetDns {
+        return DnsTarget::Single {
             host: target.host.clone(),
-            repeat: false,
             observations: literal_observations(&target.host, literal, record_types),
-            results: Vec::new(),
         };
     }
 
@@ -365,12 +302,12 @@ async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
         let mut results = Vec::new();
         for &rt in record_types {
             results.extend(client.resolve_repeat(&target.host, rt, count).await);
-            results.extend(encrypted_repeat(doh_endpoints, dot_eps, &target.host, rt, count, timeout, insecure).await);
+            results.extend(
+                encrypted_repeat_lookup(doh_endpoints, dot_eps, &target.host, rt, count, timeout, insecure).await,
+            );
         }
-        TargetDns {
+        DnsTarget::Repeat {
             host: target.host.clone(),
-            repeat: true,
-            observations: Vec::new(),
             results,
         }
     } else {
@@ -384,19 +321,14 @@ async fn dns_compute(request: DnsComputeRequest<'_>) -> TargetDns {
             insecure,
         )
         .await;
-        TargetDns {
+        DnsTarget::Single {
             host: target.host.clone(),
-            repeat: false,
             observations,
-            results: Vec::new(),
         }
     }
 }
 
-/// Repeatedly query each encrypted-DNS endpoint `count` times and aggregate
-/// each endpoint's results into a per-(endpoint, record type) row, mirroring
-/// the `dns --count` repeat view.
-async fn encrypted_repeat(
+async fn encrypted_repeat_lookup(
     https_endpoints: &[String],
     tls_endpoints: &[String],
     host: &str,
@@ -423,80 +355,77 @@ async fn encrypted_repeat(
     out
 }
 
-/// Render every DNS row across every target as CSV: a header then one
-/// `host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl,records`
-/// row per (resolver, record type). Single-shot rows are attempts=1; repeat
-/// rows use the aggregated latency statistics and carry the minimum record
-/// TTL observed across the successful answers (the caching-relevant bound).
-/// A `records` column carries the actual resolved values (addresses, CNAME,
-/// MX, TXT, ...) on single-shot rows; repeat rows leave it empty because the
-/// aggregation does not retain which records each attempt answered.
-fn render_dns_csv(outputs: &[TargetDns]) -> String {
+fn render_dns_csv(outputs: &[DnsTarget]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl,records\n",
+        "host,resolver,record_type,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,failures,failure_counts,ttl,records,failure_kind,failure_message\n",
     );
-    for o in outputs {
-        if o.repeat {
-            for r in &o.results {
-                out.push_str(&csv_field(&o.host));
-                out.push(',');
-                out.push_str(&csv_field(&r.resolver.label()));
-                out.push(',');
-                out.push_str(&csv_field(&r.record_type.to_string()));
-                out.push(',');
-                out.push_str(&r.attempts.to_string());
-                out.push(',');
-                let _ = write!(out, "{:.4}", r.success_rate);
-                out.push(',');
-                out.push_str(&opt_u64(r.latency.p50));
-                out.push(',');
-                out.push_str(&opt_u64(r.latency.p95));
-                out.push(',');
-                out.push_str(&opt_u64(r.latency.max));
-                out.push(',');
-                out.push_str(&r.failures.to_string());
-                out.push(',');
-                out.push_str(&r.ttl.map_or_else(String::new, |t| t.to_string()));
-                out.push(','); // repeat rows aggregate; no per-answer records
-                out.push('\n');
+    for target in outputs {
+        match target {
+            DnsTarget::Repeat { host, results } => {
+                for r in results {
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&r.resolver.label()));
+                    out.push(',');
+                    out.push_str(&csv_field(&r.record_type.to_string()));
+                    out.push(',');
+                    out.push_str(&r.attempts.to_string());
+                    out.push(',');
+                    let _ = write!(out, "{:.4}", r.success_rate);
+                    out.push(',');
+                    push_latency_csv(&mut out, &r.latency);
+                    out.push_str(&r.failures.to_string());
+                    out.push(',');
+                    out.push_str(&csv_field(&failure_counts_csv(&r.failure_counts)));
+                    out.push(',');
+                    out.push_str(&r.ttl.map_or_else(String::new, |t| t.to_string()));
+                    out.push(',');
+                    out.push(',');
+                    out.push(',');
+                    out.push('\n');
+                }
             }
-        } else {
-            for obs in &o.observations {
-                out.push_str(&csv_field(&o.host));
-                out.push(',');
-                out.push_str(&csv_field(&obs.resolver.label()));
-                out.push(',');
-                out.push_str(&csv_field(&obs.record_type.to_string()));
-                out.push(',');
-                out.push('1');
-                out.push(',');
-                out.push_str(if obs.error.is_none() { "1.0000" } else { "0.0000" });
-                out.push(',');
-                out.push_str(&opt_u64(obs.latency_ms));
-                out.push(',');
-                out.push_str(&opt_u64(obs.latency_ms));
-                out.push(',');
-                out.push_str(&opt_u64(obs.latency_ms));
-                out.push(',');
-                out.push(if obs.error.is_some() { '1' } else { '0' });
-                out.push(',');
-                out.push_str(&obs.ttl.map_or_else(String::new, |t| t.to_string()));
-                out.push(',');
-                let records: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
-                out.push_str(&csv_field(&records.join(", ")));
-                out.push('\n');
+            DnsTarget::Single { host, observations } => {
+                for obs in observations {
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&obs.resolver.label()));
+                    out.push(',');
+                    out.push_str(&csv_field(&obs.record_type.to_string()));
+                    out.push(',');
+                    out.push_str("1,");
+                    out.push_str(if obs.error.is_none() { "1.0000" } else { "0.0000" });
+                    out.push(',');
+                    let mut stats = LatencyStats::default();
+                    if let Some(ms) = obs.latency_ms {
+                        stats.push(ms);
+                    }
+                    push_latency_csv(&mut out, &stats.summarize());
+                    out.push_str(if obs.error.is_some() { "1" } else { "0" });
+                    out.push(',');
+                    out.push_str(&csv_field(
+                        &obs.error
+                            .as_ref()
+                            .map_or_else(String::new, |e| format!("{}=1", e.kind.as_str())),
+                    ));
+                    out.push(',');
+                    out.push_str(&obs.ttl.map_or_else(String::new, |t| t.to_string()));
+                    out.push(',');
+                    let records: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
+                    out.push_str(&csv_field(&records.join(", ")));
+                    out.push(',');
+                    out.push_str(&csv_field(obs.error.as_ref().map_or("", |e| e.kind.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(obs.error.as_ref().map_or("", |e| e.message.as_str())));
+                    out.push('\n');
+                }
             }
         }
     }
     out
 }
 
-/// Observations for an IP-literal target: the literal is its own record for
-/// the matching address family and an empty (no-records) observation for the
-/// other family. No resolver is consulted, so the answer is deterministic and
-/// never a lookup error. Reported under [`ResolverKind::System`] purely as the
-/// "no resolver involved" label; the observation itself carries no ambiguity.
 fn literal_observations(host: &str, literal: IpAddr, record_types: &[DnsRecordType]) -> Vec<DnsObservation> {
     record_types
         .iter()
@@ -516,26 +445,6 @@ fn literal_observations(host: &str, literal: IpAddr, record_types: &[DnsRecordTy
         .collect()
 }
 
-/// Parse a `--record-type` argument into a [`DnsRecordType`].
-pub(super) fn parse_record_type(s: &str) -> Option<DnsRecordType> {
-    match s.to_ascii_uppercase().as_str() {
-        "A" => Some(DnsRecordType::A),
-        "AAAA" => Some(DnsRecordType::Aaaa),
-        "CNAME" => Some(DnsRecordType::Cname),
-        "MX" => Some(DnsRecordType::Mx),
-        "TXT" => Some(DnsRecordType::Txt),
-        "NS" => Some(DnsRecordType::Ns),
-        "SOA" => Some(DnsRecordType::Soa),
-        "CAA" => Some(DnsRecordType::Caa),
-        "SRV" => Some(DnsRecordType::Srv),
-        "PTR" => Some(DnsRecordType::Ptr),
-        _ => None,
-    }
-}
-
-/// Build the reverse-zone name for an IP address: RFC 1035 `in-addr.arpa`
-/// for IPv4 (reversed octets) and RFC 3596 `ip6.arpa` for IPv6 (reversed hex
-/// nibbles), so a PTR (reverse DNS) lookup can be issued for a literal target.
 pub(super) fn reverse_zone(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => {
@@ -545,8 +454,6 @@ pub(super) fn reverse_zone(ip: IpAddr) -> String {
         IpAddr::V6(v6) => {
             let mut s = String::with_capacity(32 * 2 + 9);
             for &b in v6.octets().iter().rev() {
-                // Low nibble first, then high: reverse-DNS reads the nibbles
-                // of the address from least-significant to most.
                 for n in [b & 0x0F, b >> 4] {
                     s.push(char::from_digit(u32::from(n), 16).expect("nibble in 0..=15"));
                     s.push('.');
@@ -561,8 +468,8 @@ pub(super) fn reverse_zone(ip: IpAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ip_tools::report::to_json;
 
-    /// Wrap an already-parsed IP literal as an address record (A/AAAA).
     fn rec_from_ip(ip: IpAddr) -> DnsRecord {
         match ip {
             IpAddr::V4(v) => DnsRecord::A(v),
@@ -589,7 +496,6 @@ mod tests {
         assert!(aaaa.records.is_empty(), "other family is NODATA: {aaaa:?}");
         assert!(aaaa.error.is_none(), "other family is NODATA, not an error");
 
-        // An IPv6 literal reports AAAA; its (absent) A row is empty NODATA.
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         let obs6 = literal_observations("[2001:db8::1]", v6, &[DnsRecordType::A, DnsRecordType::Aaaa]);
         let aaaa6 = obs6
@@ -604,7 +510,6 @@ mod tests {
         assert_eq!(a6.records, Vec::<DnsRecord>::new());
         assert!(obs6.iter().all(|o| o.error.is_none()));
 
-        // `--ipv6` (AAAA-only) still yields a per-record-type observation.
         let obs_v6_only = literal_observations("1.1.1.1", v4, &[DnsRecordType::Aaaa]);
         assert_eq!(obs_v6_only.len(), 1);
         assert_eq!(obs_v6_only[0].records, Vec::<DnsRecord>::new());
@@ -612,11 +517,9 @@ mod tests {
 
     #[test]
     fn reverse_zone_builds_ipv4_and_ipv6_arpa_names() {
-        // RFC 1035: IPv4 octets reversed under `.in-addr.arpa`.
         let v4: IpAddr = "192.0.2.77".parse().unwrap();
         assert_eq!(reverse_zone(v4), "77.2.0.192.in-addr.arpa");
 
-        // RFC 3596: IPv6 hex nibbles reversed under `.ip6.arpa` (32 nibbles).
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         assert_eq!(
             reverse_zone(v6),
@@ -625,11 +528,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_record_type_accepts_ptr() {
-        assert_eq!(parse_record_type("PTR"), Some(DnsRecordType::Ptr));
-        assert_eq!(parse_record_type("ptr"), Some(DnsRecordType::Ptr));
-        assert_eq!(parse_record_type("A"), Some(DnsRecordType::A));
-        assert_eq!(parse_record_type("PT"), None);
+    fn record_type_parses_case_insensitively() {
+        assert_eq!("PTR".parse::<DnsRecordType>().unwrap(), DnsRecordType::Ptr);
+        assert_eq!("ptr".parse::<DnsRecordType>().unwrap(), DnsRecordType::Ptr);
+        assert_eq!("A".parse::<DnsRecordType>().unwrap(), DnsRecordType::A);
+        assert!("PT".parse::<DnsRecordType>().is_err());
     }
 
     fn strict_obs(resolver: ResolverKind, record_type: DnsRecordType, failed: bool) -> DnsObservation {
@@ -643,6 +546,7 @@ mod tests {
             error: failed.then(|| ip_tools::model::ProbeError {
                 kind: ip_tools::model::FailureKind::Timeout,
                 message: "timed out".into(),
+                stage: None,
             }),
         }
     }
@@ -650,15 +554,11 @@ mod tests {
     #[test]
     fn strict_failure_count_matches_probe_split_horizon_rule() {
         let custom = || ResolverKind::Custom("192.0.2.53:53".parse().unwrap());
-        let target = |observations| TargetDns {
+        let target = |observations| DnsTarget::Single {
             host: "host.example".into(),
-            repeat: false,
             observations,
-            results: Vec::new(),
         };
 
-        // System NXDOMAIN with a custom answer for the same type is split-horizon:
-        // the custom resolver answered, so strict mode stays quiet.
         assert_eq!(
             strict_failure_count(&target(vec![
                 strict_obs(ResolverKind::System, DnsRecordType::A, true),
@@ -666,7 +566,6 @@ mod tests {
             ])),
             0
         );
-        // A custom answer for A does not mask a system AAAA failure.
         assert_eq!(
             strict_failure_count(&target(vec![
                 strict_obs(ResolverKind::System, DnsRecordType::Aaaa, true),
@@ -674,7 +573,6 @@ mod tests {
             ])),
             1
         );
-        // A custom resolver failure still fails even when the system answered.
         assert_eq!(
             strict_failure_count(&target(vec![
                 strict_obs(ResolverKind::System, DnsRecordType::A, false),
@@ -682,12 +580,10 @@ mod tests {
             ])),
             1
         );
-        // No custom answer: system failure counts.
         assert_eq!(
             strict_failure_count(&target(vec![strict_obs(ResolverKind::System, DnsRecordType::A, true,)])),
             1
         );
-        // NODATA (error-free empty answer) is a valid custom answer.
         assert_eq!(
             strict_failure_count(&target(vec![
                 strict_obs(ResolverKind::System, DnsRecordType::Aaaa, true),
@@ -695,5 +591,94 @@ mod tests {
             ])),
             0
         );
+    }
+
+    fn repeat_result(failures: usize) -> DnsRepeatResult {
+        let mut stats = LatencyStats::default();
+        stats.push(4);
+        stats.push(8);
+        DnsRepeatResult {
+            resolver: ResolverKind::System,
+            record_type: DnsRecordType::A,
+            attempts: 3,
+            successes: 3 - failures,
+            failures,
+            success_rate: (3 - failures) as f64 / 3.0,
+            latency: stats.summarize(),
+            failure_counts: if failures == 0 {
+                Vec::new()
+            } else {
+                vec![ip_tools::model::FailureCount {
+                    kind: ip_tools::model::FailureKind::Timeout,
+                    count: failures,
+                }]
+            },
+            ttl: Some(30),
+        }
+    }
+
+    #[test]
+    fn json_envelope_is_stable_for_single_and_mixed_targets() {
+        let outputs = [
+            DnsTarget::Single {
+                host: "1.1.1.1".into(),
+                observations: literal_observations("1.1.1.1", "1.1.1.1".parse().unwrap(), &[DnsRecordType::A]),
+            },
+            DnsTarget::Repeat {
+                host: "example.com".into(),
+                results: vec![repeat_result(1)],
+            },
+        ];
+        let targets: Vec<DnsJsonTarget<'_>> = outputs.iter().map(DnsTarget::json).collect();
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&JsonEnvelope::new(&targets)).expect("serialize envelope"))
+                .expect("envelope JSON");
+        assert_eq!(value["schema_version"], 1);
+        let entries = value["targets"].as_array().expect("targets array");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["mode"], "single");
+        assert_eq!(entries[0]["target"], "1.1.1.1");
+        assert!(entries[0]["observations"].is_array());
+        assert!(entries[0].get("results").is_none());
+        assert_eq!(entries[1]["mode"], "repeat");
+        assert_eq!(entries[1]["target"], "example.com");
+        assert!(entries[1]["results"].is_array());
+        assert!(entries[1].get("observations").is_none());
+    }
+
+    #[test]
+    fn csv_rows_include_full_latency_failure_and_message_columns() {
+        let failed = strict_obs(ResolverKind::System, DnsRecordType::A, true);
+        let single = DnsTarget::Single {
+            host: "host.example".into(),
+            observations: vec![failed],
+        };
+        let repeat = DnsTarget::Repeat {
+            host: "example.com".into(),
+            results: vec![repeat_result(2)],
+        };
+        let csv = render_dns_csv(&[single, repeat]);
+        let mut lines = csv.lines();
+        let header = lines.next().expect("header");
+        assert_eq!(header.split(',').count(), 19, "header columns: {header}");
+        assert!(header.contains("latency_mean_ms") && header.contains("latency_jitter_ms"));
+        assert!(header.contains("failure_counts") && header.contains("failure_message"));
+
+        let single_row: Vec<&str> = lines.next().expect("single row").split(',').collect();
+        assert_eq!(single_row.len(), 19, "single row columns: {single_row:?}");
+        assert_eq!(single_row[13], "1");
+        assert_eq!(single_row[14], "timeout=1");
+        assert_eq!(single_row[17], "timeout");
+        assert_eq!(single_row[18], "timed out");
+
+        let repeat_row: Vec<&str> = lines.next().expect("repeat row").split(',').collect();
+        assert_eq!(repeat_row.len(), 19, "repeat row columns: {repeat_row:?}");
+        assert_eq!(repeat_row[0], "example.com");
+        assert_eq!(repeat_row[13], "2");
+        assert_eq!(repeat_row[14], "timeout=2");
+        assert_eq!(repeat_row[15], "30");
+        assert_eq!(repeat_row[16], "");
+        assert_eq!(repeat_row[17], "");
+        assert_eq!(repeat_row[18], "");
     }
 }

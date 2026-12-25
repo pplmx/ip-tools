@@ -1,5 +1,3 @@
-//! `tcp` subcommand handler.
-
 use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
@@ -9,13 +7,7 @@ use ip_tools::style::Style;
 use ip_tools::tcp as ip_tcp;
 use std::process::ExitCode;
 
-/// Resolve a target's addresses and probe TCP connectivity to each in
-/// parallel (bounded by `--concurrency`).
 pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
-    // `tcp` itself has no TLS handshake, but `--insecure` governs certificate
-    // validation for `--doh`/`--dot` resolver endpoints (parity with
-    // `probe --protocol tcp --insecure --doh/--dot`). Reject it only when no
-    // encrypted resolver is configured, where it would be a silent no-op.
     let no_encrypted_resolver = sub_m.get_many::<String>("doh").is_none() && sub_m.get_many::<String>("dot").is_none();
     if sub_m.get_flag("insecure") && no_encrypted_resolver {
         eprintln!(
@@ -40,9 +32,8 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-/// Render a TCP fleet sweep as CSV: a header then one row per destination.
 fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)]) -> String {
-    let mut out = String::from("host,destination,success,latency_ms,failure\n");
+    let mut out = String::from("host,destination,success,latency_ms,failure_kind,failure_message\n");
     for (host, results) in per_target {
         for o in results {
             out.push_str(&csv_field(host));
@@ -53,11 +44,36 @@ fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)]) -> String {
             out.push(',');
             out.push_str(&csv_field(&opt_u64(o.latency_ms)));
             out.push(',');
-            out.push_str(&csv_field(
-                &o.failure.as_ref().map_or_else(String::new, |e| e.kind.to_string()),
-            ));
+            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
+            out.push(',');
+            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
             out.push('\n');
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_tcp_csv;
+    use ip_tools::model::{FailureKind, ProbeError, TcpObservation};
+
+    #[test]
+    fn render_tcp_csv_uses_machine_failure_kind() {
+        let obs = TcpObservation {
+            destination: "192.0.2.1:443".parse().unwrap(),
+            success: false,
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind: FailureKind::ConnectionRefused,
+                message: "connection refused".into(),
+                stage: None,
+            }),
+        };
+        let out = render_tcp_csv(&[("example.com".into(), vec![obs])]);
+        assert_eq!(
+            out.lines().nth(1),
+            Some("example.com,192.0.2.1:443,0,,connection_refused,connection refused")
+        );
+    }
 }

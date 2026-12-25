@@ -5,8 +5,14 @@ default:
 # Install local dev tools; husky-rs installs .husky/ hooks during this build.
 init:
     uv tool install rumdl==0.4.3
+    rustup component add llvm-tools
+    rustup toolchain install nightly-2026-11-23 --profile minimal
+    cargo install cargo-llvm-cov --locked
+    cargo install cargo-audit --locked
+    cargo install cargo-deny --locked
+    cargo install cargo-public-api --version 0.52.0 --locked
     cargo test --no-run --workspace
-    @echo "Setup complete. Run 'just quick' to run all local checks."
+    @echo "Setup complete. Run 'just quick' for fast checks or 'just ci' for the full gate."
 
 # Build release binary
 build:
@@ -54,18 +60,13 @@ ci: quick coverage msrv audit deny public-api-check
 msrv:
     cargo +1.100 check --all-targets --all-features --workspace
 
-# Check public API hasn't changed (fails if baseline differs)
-# Compared as text against `api-baseline.txt` (-sss = simplified, low-noise
-# output). `cargo public-api diff` with no args compares against the last
-# *published* version instead, which is wrong before a release. The pinned
-# toolchain matches `.github/workflows/ci.yml` (cargo-public-api 0.52.0); the
-# test-only `test-server` feature module is intentionally outside this baseline.
+# Check public API against `api-baseline.txt`.
 public-api-check:
     RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
 
 # Regenerate public API baseline (run after intentional API changes)
 public-api-baseline:
-    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt
+    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt.tmp && mv api-baseline.txt.tmp api-baseline.txt || { rm -f api-baseline.txt.tmp; exit 1; }
 
 # Auto-fix clippy + format
 fix:

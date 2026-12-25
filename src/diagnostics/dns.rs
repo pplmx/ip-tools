@@ -12,8 +12,6 @@ use std::net::IpAddr;
 struct ResolverOutcome {
     /// Whether this resolver was explicitly configured (not the system one).
     explicit: bool,
-    /// Number of successful A/AAAA lookups.
-    successes: usize,
     /// Failed lookups as (record type, error message).
     failures: Vec<(DnsRecordType, String)>,
 }
@@ -34,7 +32,6 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
     // compared as if it returned an empty A+AAAA set — a partial failure is
     // not resolver disagreement.
     let mut per_type: [BTreeMap<String, BTreeSet<IpAddr>>; 2] = [BTreeMap::new(), BTreeMap::new()];
-    let mut type_had_records = [false; 2];
     let mut outcomes: BTreeMap<String, ResolverOutcome> = BTreeMap::new();
 
     for obs in input.dns {
@@ -52,7 +49,6 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
         let label = obs.resolver.label();
         let outcome = outcomes.entry(label.clone()).or_insert_with(|| ResolverOutcome {
             explicit,
-            successes: 0,
             failures: Vec::new(),
         });
         if let Some(err) = &obs.error {
@@ -61,10 +57,6 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
             outcome.failures.push((obs.record_type, err.message.clone()));
         } else {
             any_success = true;
-            outcome.successes += 1;
-            if !obs.records.is_empty() {
-                type_had_records[idx] = true;
-            }
             per_type[idx]
                 .entry(label)
                 .or_default()
@@ -76,17 +68,11 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
         if !outcome.explicit {
             continue;
         }
-        // A host-wide NODATA for one record type is normal (e.g. an A-only
-        // host's AAAA answer). Suppress only that exact condition; a timeout,
-        // SERVFAIL, NXDOMAIN or any other configured-resolver failure must
-        // still surface even when no resolver returned records of that type.
-        // Suppressing every partial failure made an AAAA timeout disappear on
-        // A-only hosts, hiding an unhealthy configured resolver.
+        // NODATA is a successful empty observation (`error: None`), so every
+        // entry here is a real resolver failure (timeout, NXDOMAIN, SERVFAIL,
+        // transport error) and must surface even when no resolver returned
+        // records of that type.
         for (ty, message) in &outcome.failures {
-            let idx = usize::from(*ty == DnsRecordType::Aaaa);
-            if !type_had_records[idx] && is_no_records_message(message, *ty) {
-                continue;
-            }
             explicit_failures.push(format!("{label} ({ty}): {message}"));
         }
     }
@@ -120,24 +106,17 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
         }
     }
 
-    let substantive_failed: Vec<&DnsObservation> = failed
-        .iter()
-        .copied()
-        .filter(|f| {
-            let message = f.error.as_ref().map_or("", |e| e.message.as_str());
-            !is_no_records_message(message, f.record_type)
-        })
-        .collect();
-    if any_failure && !any_success && !substantive_failed.is_empty() {
-        // Nothing resolved anywhere and at least one failure was a real
-        // lookup/resolver failure (not merely a normal NODATA answer).
-        let ids: Vec<String> = substantive_failed
+    if any_failure && !any_success && !failed.is_empty() {
+        // Nothing resolved anywhere and every observation carried a real
+        // lookup/resolver failure (NODATA is represented as `error: None`).
+        let ids: Vec<String> = failed
             .iter()
             .map(|f| f.error.as_ref().map_or_default(|e| e.message.clone()))
             .collect();
         out.push(Diagnosis {
             severity: Severity::High,
             category: DiagnosticCategory::Dns,
+            rule: "dns_total_failure",
             confidence: Confidence::High,
             summary: format!("DNS resolution failed for {} from every resolver", input.hostname),
             evidence: vec![
@@ -158,6 +137,7 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
             out.push(Diagnosis {
                 severity: Severity::Medium,
                 category: DiagnosticCategory::Dns,
+                rule: "dns_partial_resolver_failure",
                 confidence: Confidence::Medium,
                 summary: format!("Some configured DNS resolvers failed for {}", input.hostname),
                 evidence: vec![Evidence {
@@ -175,6 +155,7 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
             out.push(Diagnosis {
                 severity: Severity::Low,
                 category: DiagnosticCategory::Dns,
+                rule: "dns_resolver_disagreement",
                 confidence: Confidence::Low,
                 summary: format!("Resolvers disagree on {}'s addresses", input.hostname),
                 evidence: disagreement_details
@@ -192,10 +173,4 @@ pub(super) fn dns_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) -> bo
         }
     }
     disagreement
-}
-
-/// Whether a DNS failure message is the normal "no records of this type"
-/// (NODATA) answer rather than a resolver path/configuration failure.
-fn is_no_records_message(message: &str, record_type: DnsRecordType) -> bool {
-    message.starts_with(&format!("no {record_type} records found for "))
 }

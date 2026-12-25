@@ -1,5 +1,3 @@
-//! `tls` subcommand handler.
-
 use super::output::{csv_field, opt_u64};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
@@ -9,8 +7,6 @@ use ip_tools::style::Style;
 use ip_tools::tls as ip_tls;
 use std::process::ExitCode;
 
-/// Resolve a target's addresses and perform a TLS handshake (with the target
-/// hostname as SNI) to each in parallel.
 pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let insecure = sub_m.get_flag("insecure");
     let protocol = super::parse_tls_protocol(sub_m);
@@ -35,11 +31,9 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-/// Render a TLS call sweep as CSV: a header then one row per destination,
-/// with handshake details (version/cipher/ALPN/certificate) when present.
 fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
     let mut out = String::from(
-        "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,latency_ms,failure\n",
+        "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message\n",
     );
     for (host, results) in per_target {
         for o in results {
@@ -62,19 +56,12 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
             out.push(',');
             out.push_str(&csv_field(cert.map_or("", |c| c.issuer.as_str())));
             out.push(',');
+            out.push_str(&csv_field(cert.and_then(|c| c.not_before_utc.as_deref()).unwrap_or("")));
+            out.push(',');
             out.push_str(&csv_field(cert.and_then(|c| c.not_after_utc.as_deref()).unwrap_or("")));
             out.push(',');
-            // The certificate's Subject Alternative Names (which hostnames/IPs
-            // it is valid for) and the derived `covers <sni>` verdict — the
-            // wrong-host / wildcard-mismatch signal the human report and JSON
-            // show but the CSV export dropped.
             out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
             out.push(',');
-            // The `covers <sni>` verdict: "yes" when the SANs cover the SNI,
-            // "no" when a certificate was presented but does not cover it
-            // (wrong-host / wildcard mismatch), empty when no certificate was
-            // observed at all — so a spreadsheet can tell the mismatch from a
-            // failed handshake, as the human `covers ...: no` row does.
             out.push_str(match cert {
                 Some(c) if cert_covers_hostname(&o.sni, &c.sans) => "yes",
                 Some(_) => "no",
@@ -83,9 +70,9 @@ fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)]) -> String {
             out.push(',');
             out.push_str(&csv_field(&opt_u64(o.latency_ms)));
             out.push(',');
-            out.push_str(&csv_field(
-                &o.failure.as_ref().map_or_else(String::new, |e| e.kind.to_string()),
-            ));
+            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
+            out.push(',');
+            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
             out.push('\n');
         }
     }
@@ -114,8 +101,9 @@ mod tests {
             }),
             latency_ms: success.then_some(7),
             failure: (!success).then(|| ProbeError {
-                kind: FailureKind::Timeout,
-                message: "timed out".into(),
+                kind: FailureKind::ConnectionRefused,
+                message: "connection refused".into(),
+                stage: None,
             }),
         }
     }
@@ -134,19 +122,20 @@ mod tests {
         assert_eq!(
             lines.next(),
             Some(
-                "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,latency_ms,failure"
+                "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message"
             )
         );
         assert_eq!(
             lines.next(),
             Some(
-                "example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,2027-01-01T00:00:00Z,example.com,yes,7,"
+                "example.com,192.0.2.1:443,example.com,1,TLSv1.3,AES_256_GCM,h2,CN=example.com,CN=CA,,2027-01-01T00:00:00Z,example.com,yes,7,,"
             )
         );
-        // Failed hop: success=0, empty cert fields, failure kind in last column.
         assert_eq!(
             lines.next(),
-            Some("example.com,192.0.2.2:443,example.com,0,,AES_256_GCM,h2,,,,,,,timeout")
+            Some(
+                "example.com,192.0.2.2:443,example.com,0,,AES_256_GCM,h2,,,,,,,,connection_refused,connection refused"
+            )
         );
         assert!(lines.next().is_none());
     }

@@ -70,6 +70,28 @@ pub enum DnsRecordType {
     Ptr,
 }
 
+impl std::str::FromStr for DnsRecordType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "A" => Ok(Self::A),
+            "AAAA" => Ok(Self::Aaaa),
+            "CNAME" => Ok(Self::Cname),
+            "MX" => Ok(Self::Mx),
+            "TXT" => Ok(Self::Txt),
+            "NS" => Ok(Self::Ns),
+            "SOA" => Ok(Self::Soa),
+            "CAA" => Ok(Self::Caa),
+            "SRV" => Ok(Self::Srv),
+            "PTR" => Ok(Self::Ptr),
+            _ => Err(format!(
+                "unsupported record type {s:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)"
+            )),
+        }
+    }
+}
+
 impl std::fmt::Display for DnsRecordType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -152,22 +174,27 @@ impl DnsRecord {
 
 /// Present a name-bearing record value for terminal/CSV safety: printable
 /// bytes (including non-ASCII UTF-8 labels) verbatim, every control byte as
-/// hickory's `\NNN` octal escape (0x1b ESC → `\033`, LF → `\012`). The wire
-/// decoders (`dns::read_name`/`read_txt`) pass raw bytes through
-/// `from_utf8_lossy`, so a hostile DNS answer can place a live ANSI ESC, CR or
-/// LF into a CNAME/NS/PTR/SOA label — rendered raw in the human report a
-/// terminal would reinterpret, or un-quoted into a CSV cell a spreadsheet
-/// would split. Escaping once on the shared `Display` funnel both resolution
-/// paths use keeps the invariant both now honor: no resolution path emits a
-/// raw control byte — hickory additionally backslash-escapes a few
-/// hostname-unsafe *printable* bytes (`[` → `\[`) and appends the root dot,
-/// but that cosmetic difference is independent of the safety property here.
+/// hickory's `\NNN` octal escape (0x1b ESC → `\033`, LF → `\012`), and
+/// invisible bidi/format controls as `\u{...}`. A hostile DNS answer can place
+/// a live ANSI ESC, CR, LF or bidi override into a CNAME/NS/PTR/SOA label —
+/// rendered raw in the human report a terminal would reinterpret, or
+/// un-quoted into a CSV cell a spreadsheet would split. Escaping once on the
+/// shared `Display` funnel both resolution paths use keeps the invariant both
+/// honor: no resolution path emits a raw control or bidi format byte — hickory
+/// additionally backslash-escapes a few hostname-unsafe *printable* bytes
+/// (`[` → `\[`) and appends the root dot, but that cosmetic difference is
+/// independent of the safety property here.
 fn esc_present(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if ch.is_control() {
             let _ = write!(out, "\\{:03o}", ch as u32);
+        } else if crate::text::is_unsafe_format_char(ch) {
+            // Bidi overrides/isolates and other invisible format controls are
+            // not Unicode `Cc` controls, but they can still visually spoof a
+            // terminal or spreadsheet cell; escape them alongside C0/C1.
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
         } else {
             out.push(ch);
         }
@@ -256,15 +283,6 @@ pub struct DnsRepeatResult {
     pub ttl: Option<u32>,
 }
 
-impl DnsRepeatResult {
-    /// Success rate in `0.0..=1.0` (the serialized [`Self::success_rate`]
-    /// field; kept as an accessor for callers that predate the field).
-    #[must_use]
-    pub const fn success_rate(&self) -> f64 {
-        self.success_rate
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,10 +303,6 @@ mod tests {
 
     #[test]
     fn resolver_json_is_a_stable_string_not_a_type_swapping_tagged_object() {
-        // The derived externally-tagged shape mixed `"System"` (unit → string)
-        // with `{"Custom": "…"}` (newtype → object) in ONE document, so no
-        // single `.[] | .resolver` filter survived both. Every variant must
-        // serialize to the same plain-string label the human/CSV renderers use.
         assert_eq!(serde_json::to_string(&ResolverKind::System).unwrap(), "\"system\"");
         assert_eq!(
             serde_json::to_string(&ResolverKind::Custom("127.0.0.1:5399".parse().unwrap())).unwrap(),
@@ -305,23 +319,20 @@ mod tests {
     }
 
     #[test]
+    fn dns_record_display_escapes_bidi_format_characters() {
+        let evil = DnsRecord::Cname("safe\u{202e}txt.example".into());
+        assert_eq!(evil.to_string(), "safe\\u{202e}txt.example");
+        assert!(!evil.to_string().contains('\u{202e}'));
+    }
+
+    #[test]
     fn dns_record_display_escapes_control_bytes_like_hickory() {
-        // A hostile DNS answer can carry a control byte (ANSI ESC) in a
-        // CNAME/NS/PTR label — the wire decoders pass the raw byte through —
-        // and the human report / CSV render via `Display`. Control bytes must
-        // render as hickory's octal `\NNN` spelling (ESC 0x1b → `\033`),
-        // never as a live terminal sequence, while printable ASCII survives.
         let evil = DnsRecord::Cname("\u{1b}[31mEVIL.example".to_string());
         assert_eq!(evil.to_string(), "\\033[31mEVIL.example");
-        // Printable (incl. non-ASCII IDN labels) must stay verbatim.
         let idn = DnsRecord::Ns("例子.测试".to_string());
         assert_eq!(idn.to_string(), "例子.测试");
-        // Newline and carriage return are also escaped (CSV-cell safety).
         assert_eq!(DnsRecord::Ptr("a\r\nb".to_string()).to_string(), "a\\015\\012b");
-        // TXT already Debug-escapes; ensure it stays that way.
         assert_eq!(DnsRecord::Txt("x\u{1b}y".to_string()).to_string(), "\"x\\u{1b}y\"");
-        // JSON serializes through Display (collect_str) → the CSV/human-safe
-        // spelling, no raw control byte in the document.
         let json = serde_json::to_string(&DnsRecord::Cname("\u{1b}red".to_string())).unwrap();
         assert!(!json.contains('\u{1b}'), "JSON must not carry a raw 0x1b: {json}");
     }

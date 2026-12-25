@@ -1,11 +1,6 @@
-//! Example: print the local IP address and all network interfaces.
-//!
-//! Run with:
-//!
-//! ```shell
-//! cargo run --example ip_info
-//! ```
+//! Print the local IP address and network interfaces.
 
+use ip_tools::text::escape_control_chars;
 use ip_tools::{get_local_ip, list_net_ifs};
 
 fn main() {
@@ -18,7 +13,7 @@ fn main() {
         Ok(interfaces) => {
             println!("network interfaces:");
             for (name, ip) in &interfaces {
-                println!("  {name}: {ip}");
+                println!("  {}: {ip}", escape_control_chars(name));
             }
         }
         Err(e) => eprintln!("error: {e}"),

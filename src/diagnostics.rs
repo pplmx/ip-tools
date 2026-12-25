@@ -1,24 +1,14 @@
-//! Deterministic diagnostic engine.
-//!
-//! This module performs **no network I/O**. It takes normalized observations
-//! and produces a set of evidence-based [`Diagnosis`]. It never claims
-//! censorship from a single failure mode; it only raises
-//! [`DiagnosticCategory::PossibleNetworkFiltering`] with low/medium confidence
-//! when several independent signals align, and always lists the mundane
-//! alternatives that also fit the evidence.
-//!
-//! The rule families live in submodules: `dns` (resolution), `connectivity`
-//! (TCP reachability), `layer` (TLS/HTTP/QUIC/intermittent) and `filtering`
-//! (conservative multi-signal analysis).
+//! Deterministic, I/O-free diagnostic engine over normalized observations.
+//! Rule families: `dns`, `connectivity`, `protocol` and `filtering`.
 
 mod connectivity;
 mod dns;
 mod filtering;
-mod layer;
+mod protocol;
 
 use crate::model::{
-    Confidence, Diagnosis, DiagnosticCategory, DnsObservation, Evidence, HttpObservation, ProbeResult, Severity,
-    TcpObservation, TlsObservation,
+    Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecordType, Evidence, HttpObservation, ProbeResult,
+    Severity, TcpObservation, TlsObservation,
 };
 
 /// Inputs to the diagnostic engine: the observations collected by the probe
@@ -39,26 +29,25 @@ pub struct DiagnosticInput<'a> {
     pub probes: &'a [ProbeResult],
 }
 
-/// Evaluate all rules against the observations and return the resulting
-/// diagnoses, ordered deterministically. Returns a single healthy diagnosis
-/// when nothing anomalous is found.
+/// Evaluate all rules deterministically; returns one healthy diagnosis when clean.
 #[must_use]
 pub fn diagnose(input: &DiagnosticInput) -> Vec<Diagnosis> {
     let mut out = Vec::new();
     let dns_signal = dns::dns_rules(input, &mut out);
     connectivity::connectivity_rules(input, &mut out);
     connectivity::family_rules(input, &mut out);
-    layer::tls_layer_rules(input, &mut out);
-    layer::certificate_lifetime_rules(input, &mut out);
-    layer::certificate_coverage_rules(input, &mut out);
-    layer::http_layer_rules(input, &mut out);
-    layer::redirect_rules(input, &mut out);
-    layer::http_consistency_rules(input, &mut out);
-    layer::truncated_body_rules(input, &mut out);
-    layer::quic_rules(input, &mut out);
-    layer::intermittent_rules(input, &mut out);
-    layer::http_status_flapping_rules(input, &mut out);
-    layer::latency_instability_rules(input, &mut out);
+    protocol::tls_layer_rules(input, &mut out);
+    protocol::certificate_lifetime_rules(input, &mut out);
+    protocol::certificate_coverage_rules(input, &mut out);
+    protocol::http_layer_rules(input, &mut out);
+    protocol::redirect_rules(input, &mut out);
+    protocol::http_consistency_rules(input, &mut out);
+    protocol::truncated_body_rules(input, &mut out);
+    protocol::quic_rules(input, &mut out);
+    let mut intermittent_targets = std::collections::BTreeSet::new();
+    protocol::intermittent_rules(input, &mut out, &mut intermittent_targets);
+    protocol::status_flapping_rules(input, &mut out, &mut intermittent_targets);
+    protocol::latency_instability_rules(input, &mut out, &mut intermittent_targets);
     filtering::filtering_rules(input, dns_signal, &mut out);
 
     if out.is_empty() {
@@ -71,44 +60,134 @@ pub fn diagnose(input: &DiagnosticInput) -> Vec<Diagnosis> {
             out.push(Diagnosis {
                 severity: Severity::Info,
                 category: DiagnosticCategory::Unknown,
+                rule: "unknown_no_observations",
                 confidence: Confidence::Unknown,
                 summary: format!("No protocol observations were provided for {}", input.hostname),
                 evidence: Vec::new(),
                 possible_causes: Vec::new(),
             });
         } else {
-            let (confidence, detail) = if observed_layers >= 2 {
-                (
-                    Confidence::High,
-                    "Every observed protocol layer succeeded or showed only expected behavior.",
-                )
+            // Unclassified failures must not be presented as Healthy.
+            let failures = unclassified_failures(input);
+            if failures.is_empty() {
+                let (confidence, detail) = if observed_layers >= 2 {
+                    (
+                        Confidence::High,
+                        "Every observed protocol layer succeeded or showed only expected behavior.",
+                    )
+                } else {
+                    (
+                        Confidence::Low,
+                        "Only one protocol layer was observed; confidence is limited.",
+                    )
+                };
+                out.push(Diagnosis {
+                    severity: Severity::Info,
+                    category: DiagnosticCategory::Healthy,
+                    rule: "healthy",
+                    confidence,
+                    summary: format!("No significant connectivity anomaly observed for {}", input.hostname),
+                    evidence: vec![Evidence {
+                        detail: detail.to_string(),
+                    }],
+                    possible_causes: Vec::new(),
+                });
             } else {
-                (
-                    Confidence::Low,
-                    "Only one protocol layer was observed; confidence is limited.",
-                )
-            };
-            out.push(Diagnosis {
-                severity: Severity::Info,
-                category: DiagnosticCategory::Healthy,
-                confidence,
-                summary: format!("No significant connectivity anomaly observed for {}", input.hostname),
-                evidence: vec![Evidence {
-                    detail: detail.to_string(),
-                }],
-                possible_causes: Vec::new(),
-            });
+                out.push(Diagnosis {
+                    severity: Severity::Low,
+                    category: DiagnosticCategory::Unknown,
+                    rule: "unknown_unclassified_failure",
+                    confidence: Confidence::Low,
+                    summary: format!(
+                        "One or more probes for {} failed without a more specific diagnosis",
+                        input.hostname
+                    ),
+                    evidence: failures.into_iter().map(|detail| Evidence { detail }).collect(),
+                    possible_causes: vec![
+                        "transient failure in a probe stage not covered by a dedicated rule".into(),
+                        "local environment or caller-input problem before the network path".into(),
+                        "a probe failed while a separate phase succeeded".into(),
+                    ],
+                });
+            }
         }
     }
     out
 }
 
+/// Describe failed/incomplete observations that no rule family classified.
+/// Only called when the rule output is empty, so any entry here is a real
+/// fall-through that would otherwise be reported as Healthy.
+fn unclassified_failures(input: &DiagnosticInput) -> Vec<String> {
+    let mut details = Vec::new();
+    for obs in input.dns {
+        // Reverse PTR lookups are optional `--reverse` evidence: an absent PTR
+        // is normal for many addresses and must not turn a healthy run into an
+        // Unknown anomaly (which would also trip `--strict`).
+        if obs.record_type == DnsRecordType::Ptr {
+            continue;
+        }
+        if let Some(err) = &obs.error {
+            details.push(format!(
+                "DNS {} ({}): {}",
+                obs.resolver.label(),
+                obs.record_type,
+                err.message
+            ));
+        }
+    }
+    for obs in input.tcp {
+        if !obs.success {
+            let reason = obs
+                .failure
+                .as_ref()
+                .map_or_else(|| "failed".to_string(), |e| e.kind.to_string());
+            details.push(format!("TCP {}: {reason}", obs.destination));
+        }
+    }
+    for obs in input.tls {
+        if !obs.success {
+            let reason = obs
+                .failure
+                .as_ref()
+                .map_or_else(|| "failed".to_string(), |e| e.kind.to_string());
+            details.push(format!("TLS {}: {reason}", obs.destination));
+        }
+    }
+    for obs in input.http {
+        if let Some(err) = &obs.failure {
+            details.push(format!(
+                "{} {}: {}",
+                obs.protocol.as_deref().unwrap_or("HTTP"),
+                obs.destination,
+                err.kind
+            ));
+        } else if obs.body_bytes.is_none() {
+            details.push(format!(
+                "{} {}: body did not complete",
+                obs.protocol.as_deref().unwrap_or("HTTP"),
+                obs.destination
+            ));
+        }
+    }
+    for probe in input.probes {
+        if probe.failures > 0 {
+            details.push(format!(
+                "repeat probe {}: {}/{} failed",
+                probe.destination, probe.failures, probe.attempts
+            ));
+        }
+    }
+    details
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DnsRecord, DnsRecordType, FailureCount, FailureKind, LatencyStats, ProbeError, ResolverKind};
+    use crate::model::{
+        DnsRecord, DnsRecordType, FailureCount, FailureKind, LatencyStats, ProbeError, ProbeStage, ResolverKind,
+    };
 
-    /// Wrap an IP string as an address record (A/AAAA).
     fn addr_rec(ip: &str) -> DnsRecord {
         match ip.parse::<std::net::IpAddr>().unwrap() {
             std::net::IpAddr::V4(v) => DnsRecord::A(v),
@@ -124,6 +203,7 @@ mod tests {
             failure: (!ok).then(|| ProbeError {
                 kind: FailureKind::Timeout,
                 message: "timeout".into(),
+                stage: None,
             }),
         }
     }
@@ -151,6 +231,7 @@ mod tests {
             error: Some(ProbeError {
                 kind: FailureKind::Dns,
                 message: "no answer".into(),
+                stage: None,
             }),
         }
     }
@@ -190,6 +271,30 @@ mod tests {
         let out = diagnose(&input(&[], &[], &[], &[], &[]));
         assert_eq!(categories(&out), vec![DiagnosticCategory::Unknown]);
         assert_eq!(out[0].confidence, Confidence::Unknown);
+        assert_eq!(out[0].rule, "unknown_no_observations");
+    }
+
+    #[test]
+    fn diagnoses_expose_stable_snake_case_rule_ids() {
+        let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1")];
+        let tcp = [tp("1.1.1.1:443", true)];
+        let healthy = diagnose(&input(&dns, &tcp, &[], &[], &[]));
+        assert_eq!(healthy[0].rule, "healthy");
+
+        let failed_tcp = [tp("1.1.1.1:443", false)];
+        let out = diagnose(&input(&[], &failed_tcp, &[], &[], &[]));
+        let loss = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::TotalConnectivityLoss)
+            .expect("total-loss diagnosis");
+        assert_eq!(loss.rule, "total_connectivity_loss");
+        assert!(
+            loss.rule.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "rule id must be stable snake_case: {}",
+            loss.rule
+        );
+        let json = serde_json::to_value(loss).expect("serialize diagnosis");
+        assert_eq!(json["rule"], "total_connectivity_loss");
     }
 
     #[test]
@@ -210,9 +315,6 @@ mod tests {
 
     #[test]
     fn total_loss_confidence_scales_with_number_of_failing_addresses() {
-        // A single observation must not claim High confidence (the model doc
-        // forbids High from a single observation type): one address down is
-        // a Medium verdict.
         let single = [tp("1.1.1.1:443", false)];
         let out = diagnose(&input(&[], &single, &[], &[], &[]));
         let d = out
@@ -225,7 +327,6 @@ mod tests {
             "single address down is not High: {out:?}"
         );
 
-        // Several addresses failing identically corroborate each other → High.
         let multi = [tp("1.1.1.1:443", false), tp("1.1.1.2:443", false)];
         let out = diagnose(&input(&[], &multi, &[], &[], &[]));
         let d = out
@@ -256,9 +357,6 @@ mod tests {
 
     #[test]
     fn address_family_fires_in_both_orientations() {
-        // The reverse asymmetry (IPv4 fails while IPv6 works — an IPv6-only
-        // host) must be diagnosed with the *failing* family named in the
-        // evidence, not just the IPv6-fails/IPv4-works direction.
         let tcp = [
             TcpObservation {
                 destination: "192.0.2.1:443".parse().unwrap(),
@@ -267,6 +365,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "timeout".into(),
+                    stage: None,
                 }),
             },
             tp("[2001:db8::1]:443", true),
@@ -292,13 +391,6 @@ mod tests {
 
     #[test]
     fn single_family_input_never_raises_address_family() {
-        // `diagnose --ipv4/--ipv6` scopes the pipeline to one address family,
-        // so the engine only ever sees that family's observations. The
-        // address-family rule compares v4 vs v6 groups; with a single family
-        // present it must stay silent — an operator who explicitly chose one
-        // family is not asking for an asymmetry verdict. Within-family rules
-        // (partial connectivity between addresses of the same family) still
-        // fire, because scoping the family does not excuse a real failure.
         let tcp = [tp("1.1.1.1:443", true), tp("2.2.2.2:443", false)];
         let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
         assert!(
@@ -310,10 +402,6 @@ mod tests {
 
     #[test]
     fn ipv4_locally_unreachable_reports_family_asymmetry_only() {
-        // Reverse of `partial_connectivity_not_raised_*`: an IPv6-only host
-        // whose IPv4 fails with NetworkUnreachable (a local no-route verdict,
-        // not path evidence) must NOT be read as destination partial
-        // connectivity; the address-family rule names the asymmetry instead.
         let tcp = [
             TcpObservation {
                 destination: "192.0.2.1:443".parse().unwrap(),
@@ -322,6 +410,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             tp("[2001:db8::1]:443", true),
@@ -336,14 +425,6 @@ mod tests {
 
     #[test]
     fn partial_connectivity_not_raised_when_all_failures_are_local_unreachability() {
-        // A healthy dual-stack host whose IPv6 has no route (this machine's
-        // exact condition): the IPv6 TCP observations fail with
-        // NetworkUnreachable, which the host's own stack reports before any
-        // packet is sent — a local routing verdict, not evidence about the
-        // destination. The reachability rule must not read it as "only some
-        // destination addresses work" (its causes are CDN node failure /
-        // destination filtering / routing asymmetry): the address-family rule
-        // already reports the local cause. See `ipv6_locally_unreachable_does_*`.
         let tcp = [
             tp("1.1.1.1:443", true),
             TcpObservation {
@@ -353,6 +434,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -362,6 +444,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -370,16 +453,11 @@ mod tests {
             !categories(&out).contains(&DiagnosticCategory::PartialConnectivity),
             "locally-unroutable family must not be read as destination partial connectivity: {out:?}"
         );
-        // The correct, honest diagnosis for the failed family is still raised.
         assert!(categories(&out).contains(&DiagnosticCategory::AddressFamily));
     }
 
     #[test]
     fn both_families_locally_unreachable_are_not_reported_healthy() {
-        // A dual-stack target probed from a host with no usable route for
-        // either family: every TCP connect fails locally with ENETUNREACH.
-        // The total-loss rule suppresses destination blame, so the family
-        // rule must name the local no-route condition instead of Healthy.
         let tcp = [
             TcpObservation {
                 destination: "192.0.2.1:443".parse().unwrap(),
@@ -388,6 +466,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -397,6 +476,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -417,13 +497,6 @@ mod tests {
 
     #[test]
     fn single_family_locally_unreachable_is_not_reported_healthy() {
-        // `diagnose --ipv6 <v6>` from a v4-only-routed host: every observation
-        // is IPv6 (single family) and every one fails with a LOCAL no-route
-        // verdict (NetworkUnreachable — no packet ever sent). Neither the
-        // total-loss rule (its local-unreachability exclusion) nor the
-        // two-family asymmetry rule (needs both families) fires, so the engine
-        // must still name the local condition instead of falling through to
-        // Healthy.
         let tcp = [
             TcpObservation {
                 destination: "[2001:db8::1]:443".parse().unwrap(),
@@ -432,6 +505,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -441,6 +515,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -461,13 +536,6 @@ mod tests {
 
     #[test]
     fn total_connectivity_loss_not_raised_when_all_failures_are_local_unreachability() {
-        // The total-loss branch previously ignored the local-unreachability
-        // exclusion the partial branch honors: an IPv6-only hostname probed
-        // from a v4-only-routed host (every address failing with ENETUNREACH
-        // *before any packet is sent*) raised a false HIGH
-        // `TotalConnectivityLoss` — "destination server down / wrong port /
-        // firewall" — plus a `--strict` failure, when the correct verdict is
-        // the local address-family one.
         let tcp = [
             TcpObservation {
                 destination: "[2001:db8::1]:443".parse().unwrap(),
@@ -476,6 +544,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -485,6 +554,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -493,7 +563,6 @@ mod tests {
             !categories(&out).contains(&DiagnosticCategory::TotalConnectivityLoss),
             "a locally-unroutable family must not be read as total destination loss: {out:?}"
         );
-        // But genuine path failures (packets sent, no answer) still raise it.
         let path_failures = [
             TcpObservation {
                 destination: "1.1.1.1:443".parse().unwrap(),
@@ -502,6 +571,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "timed out".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -511,6 +581,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "timed out".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -523,11 +594,6 @@ mod tests {
 
     #[test]
     fn partial_local_unreachability_with_same_family_failure_is_not_healthy() {
-        // One IPv4 address answers, another IPv4 address is locally
-        // unreachable. The family counts as reachable for `family_rules`, so
-        // neither the total/partial path rule nor the family rule names the
-        // failed address unless connectivity_rules emits the local partial
-        // condition itself.
         let tcp = [
             tp("1.1.1.1:443", true),
             TcpObservation {
@@ -537,6 +603,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::HostUnreachable,
                     message: "host unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -565,10 +632,6 @@ mod tests {
 
     #[test]
     fn partial_connectivity_fires_when_any_failure_is_path_evidence() {
-        // As soon as one failing address shows a genuine path failure (a
-        // timeout — a packet was sent and no answer came back), partial
-        // connectivity is real and must still fire even if other failures on
-        // the same destination are locally unreachable.
         let tcp = [
             tp("1.1.1.1:443", true),
             TcpObservation {
@@ -578,6 +641,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -587,14 +651,12 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "timed out".into(),
+                    stage: None,
                 }),
             },
         ];
         let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
         assert!(categories(&out).contains(&DiagnosticCategory::PartialConnectivity));
-        // With more than one failing address the reachability rule still
-        // claims High confidence — the local-unreachability addresses are also
-        // genuinely unreachable, and at least one path failure is real.
         let p = out
             .iter()
             .find(|d| d.category == DiagnosticCategory::PartialConnectivity)
@@ -618,6 +680,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::TlsHandshake,
                 message: "hs".into(),
+                stage: None,
             }),
         }];
         let out = diagnose(&input(&[], &tcp, &tls, &[], &[]));
@@ -626,10 +689,6 @@ mod tests {
 
     #[test]
     fn http3_quic_path_failure_is_not_an_http_layer_error() {
-        // An HTTP/3 probe whose QUIC handshake times out (e.g. a silent UDP
-        // peer) is the QUIC path failing — `quic_rules`' verdict — not an
-        // HTTP-layer error. It must not be double-counted as an Http
-        // diagnosis while the healthy TCP+HTTPS path succeeds.
         let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1")];
         let tcp = [tp("1.1.1.1:443", true)];
         let http = [
@@ -668,6 +727,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "quic handshake to 1.1.1.1:443 timed out".into(),
+                    stage: Some(ProbeStage::Quic),
                 }),
             },
         ];
@@ -684,10 +744,6 @@ mod tests {
 
     #[test]
     fn http1_tls_handshake_stall_is_not_an_http_layer_error() {
-        // An HTTP/1.1 row whose TLS handshake stalled past the bound is a
-        // `Timeout`, but its `tls handshake to ...` stage message keeps it
-        // attributable to the TLS rule rather than double-counting it as an
-        // HTTP-layer error on the embedded h1/h2 row.
         let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1")];
         let tcp = [tp("1.1.1.1:443", true)];
         let tls = [TlsObservation {
@@ -702,6 +758,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::Timeout,
                 message: "tls handshake to 1.1.1.1:443 with SNI example.com timed out after 2s".into(),
+                stage: Some(ProbeStage::Tls),
             }),
         }];
         let http = [HttpObservation {
@@ -722,6 +779,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::Timeout,
                 message: "tls handshake to 1.1.1.1:443 with SNI example.com timed out after 2s".into(),
+                stage: Some(ProbeStage::Tls),
             }),
         }];
         let out = diagnose(&input(&dns, &tcp, &tls, &http, &[]));
@@ -798,10 +856,6 @@ mod tests {
 
     #[test]
     fn partial_aaaa_failure_is_not_disagreement_or_filtering_signal() {
-        // System resolves A but fails AAAA; a configured resolver resolves
-        // both. Comparing combined address sets used to call this resolver
-        // disagreement and feed the filtering analysis. It is a partial
-        // lookup failure, not contradictory answers.
         let custom = ResolverKind::Custom("10.0.0.53:53".parse().unwrap());
         let dns = [
             dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
@@ -813,8 +867,9 @@ mod tests {
                 ttl: None,
                 latency_ms: None,
                 error: Some(ProbeError {
-                    kind: FailureKind::Dns,
-                    message: "no AAAA records found for example.com".into(),
+                    kind: FailureKind::Timeout,
+                    message: "dns lookup of example.com (AAAA) timed out".into(),
+                    stage: None,
                 }),
             },
             dns_ok_for(custom.clone(), DnsRecordType::A, "1.1.1.1"),
@@ -827,6 +882,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::ConnectionReset,
                 message: "reset".into(),
+                stage: None,
             }),
         }];
         let out = diagnose(&input(&dns, &tcp, &[], &[], &[]));
@@ -855,8 +911,9 @@ mod tests {
                 ttl: None,
                 latency_ms: None,
                 error: Some(ProbeError {
-                    kind: FailureKind::Dns,
-                    message: "no AAAA records found for example.com".into(),
+                    kind: FailureKind::Timeout,
+                    message: "dns lookup of example.com (AAAA) timed out".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -878,9 +935,6 @@ mod tests {
 
     #[test]
     fn configured_resolver_aaaa_timeout_is_flagged_even_without_any_aaaa_records() {
-        // An A-only host naturally has no AAAA records anywhere, but a
-        // configured resolver timing out on AAAA is still a real resolver
-        // failure and must not be suppressed as "host-wide NODATA".
         let custom = ResolverKind::Custom("10.0.0.53:53".parse().unwrap());
         let dns = [
             dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
@@ -890,11 +944,8 @@ mod tests {
                 record_type: DnsRecordType::Aaaa,
                 records: vec![],
                 ttl: None,
-                latency_ms: None,
-                error: Some(ProbeError {
-                    kind: FailureKind::Dns,
-                    message: "no AAAA records found for example.com".into(),
-                }),
+                latency_ms: Some(1),
+                error: None,
             },
             dns_ok_for(custom.clone(), DnsRecordType::A, "1.1.1.1"),
             DnsObservation {
@@ -907,6 +958,7 @@ mod tests {
                 error: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "dns lookup of example.com (AAAA) timed out".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -922,19 +974,14 @@ mod tests {
             "evidence must name the configured resolver and AAAA timeout: {d:?}"
         );
 
-        // A configured resolver's normal NODATA answer (no other resolver
-        // returned records of that type) remains suppressed.
         let nodata_custom = [DnsObservation {
             hostname: "example.com".into(),
             resolver: ResolverKind::Custom("10.0.0.53:53".parse().unwrap()),
             record_type: DnsRecordType::Aaaa,
             records: vec![],
             ttl: None,
-            latency_ms: None,
-            error: Some(ProbeError {
-                kind: FailureKind::Dns,
-                message: "no AAAA records found for example.com".into(),
-            }),
+            latency_ms: Some(1),
+            error: None,
         }];
         let out = diagnose(&input(&nodata_custom, &[], &[], &[], &[]));
         assert!(
@@ -974,11 +1021,6 @@ mod tests {
 
     #[test]
     fn single_resolver_a_and_aaaa_do_not_count_as_disagreement() {
-        // A single resolver returning both A and AAAA is answering normally,
-        // not disagreeing with itself. Before this was fixed, the IPv4 set and
-        // the IPv6 set were compared as separate "resolvers", flagging every
-        // dual-stack hostname as disagreement and feeding a false filtering
-        // signal.
         let dns = [
             dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
             dns_ok("example.com", DnsRecordType::Aaaa, "2001:db8::1"),
@@ -992,10 +1034,6 @@ mod tests {
 
     #[test]
     fn ipv6_locally_unreachable_does_not_raise_filtering() {
-        // A healthy dual-stack host whose IPv6 has no route (this machine's
-        // exact condition): all IPv4 layers pass, IPv6 fails with
-        // NetworkUnreachable at TCP/TLS/repeat. The single mundane cause must
-        // not be read as "multiple independent filtering signals".
         let dns = [
             dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
             dns_ok("example.com", DnsRecordType::Aaaa, "2001:db8::1"),
@@ -1009,6 +1047,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::NetworkUnreachable,
                     message: "network unreachable".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -1024,6 +1063,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::NetworkUnreachable,
                 message: "network unreachable".into(),
+                stage: None,
             }),
         }];
         let stats = LatencyStats::default();
@@ -1050,7 +1090,6 @@ mod tests {
 
     #[test]
     fn filtering_requires_multiple_signals() {
-        // A single reset must NOT trigger a filtering conclusion.
         let tcp = [TcpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             success: false,
@@ -1058,6 +1097,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::ConnectionReset,
                 message: "r".into(),
+                stage: None,
             }),
         }];
         let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
@@ -1075,9 +1115,6 @@ mod tests {
 
     #[test]
     fn partial_configured_resolver_failure_is_flagged_but_system_split_horizon_is_not() {
-        // A configured DoH resolver failing while the system answer succeeds
-        // is a real anomaly: the encrypted path the operator asked to verify
-        // was not actually exercised.
         let failed_doh = DnsObservation {
             hostname: "example.com".into(),
             resolver: ResolverKind::Doh("https://doh.example/dns-query".into()),
@@ -1088,6 +1125,7 @@ mod tests {
             error: Some(ProbeError {
                 kind: FailureKind::Dns,
                 message: "DoH request timed out".into(),
+                stage: None,
             }),
         };
         let dns = [dns_ok("example.com", DnsRecordType::A, "1.1.1.1"), failed_doh];
@@ -1107,9 +1145,6 @@ mod tests {
             "evidence must identify the failed resolver: {d:?}"
         );
 
-        // The reverse situation — the system resolver cannot see an internal
-        // name but the configured server resolves it — is normal split-horizon
-        // DNS and must not be reported as a resolver outage.
         let custom_ok = DnsObservation {
             hostname: "internal.example".into(),
             resolver: ResolverKind::Custom("10.0.0.53:53".parse().unwrap()),
@@ -1128,9 +1163,6 @@ mod tests {
     }
     #[test]
     fn certificate_coverage_uses_http_embedded_tls_evidence() {
-        // An HTTP/3 observation can carry a certificate different from the
-        // standalone TCP TLS probe (or be the only TLS evidence in a synthetic
-        // input). The coverage rule must inspect both sources.
         let dest: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
         let cert = crate::model::CertificateSummary {
             subject: "CN=wrong.example".into(),
@@ -1164,13 +1196,6 @@ mod tests {
 
     #[test]
     fn ptr_failure_alone_does_not_raise_resolution_failure() {
-        // `diagnose <ip-literal> --reverse` on an address with no PTR record
-        // reverse-resolves the literal to nothing (NXDOMAIN / no records), so
-        // the DNS evidence stack holds only failed PTR observations with no
-        // forward A/AAAA pair. An absent PTR is normal for many addresses, so
-        // this must not be mistaken for "the hostname did not resolve" — no
-        // HIGH Dns resolution-failure verdict, and `--strict` (keyed on HIGH)
-        // stays unaffected.
         let dns = [DnsObservation {
             hostname: "192.0.2.1".into(),
             resolver: ResolverKind::System,
@@ -1181,6 +1206,7 @@ mod tests {
             error: Some(ProbeError {
                 kind: FailureKind::Dns,
                 message: "192.0.2.1.in-addr.arpa does not exist (NXDOMAIN)".into(),
+                stage: None,
             }),
         }];
         let out = diagnose(&input(&dns, &[], &[], &[], &[]));
@@ -1188,16 +1214,22 @@ mod tests {
             !categories(&out).contains(&DiagnosticCategory::Dns),
             "a failed PTR lookup is normal, not a resolution failure: {out:?}"
         );
-        // A genuine forward A/AAAA failure still fires (regression guard).
+        assert!(
+            out.iter().all(|d| d.category == DiagnosticCategory::Healthy),
+            "a failed PTR lookup alone must not produce an anomaly: {out:?}"
+        );
+        let tcp = [tp("192.0.2.1:443", true)];
+        let out = diagnose(&input(&dns, &tcp, &[], &[], &[]));
+        assert!(
+            out.iter().all(|d| d.category == DiagnosticCategory::Healthy),
+            "optional PTR failure must not mask healthy TCP: {out:?}"
+        );
         let out = diagnose(&input(&[dns_fail("example.com")], &[], &[], &[], &[]));
         assert!(categories(&out).contains(&DiagnosticCategory::Dns));
     }
 
     #[test]
     fn filtering_fires_with_multiple_signals_but_low_confidence() {
-        // Resolver disagreement + address-specific reachability together are
-        // consistent with possible filtering, but confidence must stay Low
-        // (never High) and mundane causes must be listed.
         let dns = [
             dns_ok("example.com", DnsRecordType::A, "1.1.1.1"),
             DnsObservation {
@@ -1222,11 +1254,6 @@ mod tests {
 
     #[test]
     fn filtering_does_not_double_count_one_flaky_address() {
-        // The same flaky address can trip both the address-specific signal
-        // (its single-shot path failure alongside another address's success)
-        // and the repeat-flapping signal (2/3 in its own repeat). That is one
-        // cause — the unreliable path — not two independent signals, so the
-        // filtering verdict must not fire.
         let tcp = [tp("1.1.1.1:443", true), tp("2.2.2.2:443", false)];
         let mut stats = LatencyStats::default();
         stats.push(100);
@@ -1251,8 +1278,6 @@ mod tests {
 
     #[test]
     fn redirect_rule_ignores_304_revalidation() {
-        // A 304 Not Modified is a cache-revalidation response with no redirect
-        // target; it must not produce an "HTTP ... which redirected" verdict.
         let http = [HttpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             host: "example.com".into(),
@@ -1279,10 +1304,6 @@ mod tests {
 
     #[test]
     fn intermittent_verdict_is_deduped_per_destination() {
-        // `diagnose` feeds both the TCP repeat and an HTTP repeat per
-        // destination into `input.probes`; both can show flakiness for the
-        // same address. One flaky destination yields one Intermittent verdict,
-        // not a stacked pair of identical rows.
         let mut stats = LatencyStats::default();
         stats.push(100);
         stats.push(200);
@@ -1320,10 +1341,6 @@ mod tests {
 
     #[test]
     fn mixed_family_addresses_are_not_read_as_family_loss() {
-        // IPv4 = {one ok, one timeout}, IPv6 = {one ok}: the failing IPv4
-        // address is a partial-connectivity event (the address-level rule
-        // names it), not "IPv4 connectivity fails" — which must mean no
-        // address of the family answered at all.
         let tcp = [
             tp("1.1.1.1:443", true),
             tp("2.2.2.2:443", false),
@@ -1335,5 +1352,174 @@ mod tests {
             "a mixed family must not be read as whole-family loss: {out:?}"
         );
         assert!(categories(&out).contains(&DiagnosticCategory::PartialConnectivity));
+    }
+
+    fn http_obs(dest: &str, protocol: &str, status: Option<u16>, failure: Option<ProbeError>) -> HttpObservation {
+        HttpObservation {
+            destination: dest.parse().unwrap(),
+            host: "example.com".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            tls: None,
+            protocol: Some(protocol.into()),
+            status,
+            location: None,
+            headers: Vec::new(),
+            body_bytes: status.map(|_| 2),
+            body_capped: false,
+            body_snippet: status.map(|_| "ok".into()),
+            ttfb_ms: Some(2),
+            latency_ms: Some(5),
+            failure,
+        }
+    }
+
+    fn tls_fail(dest: &str, kind: FailureKind, message: &str) -> TlsObservation {
+        TlsObservation {
+            destination: dest.parse().unwrap(),
+            sni: "example.com".into(),
+            success: false,
+            version: None,
+            cipher: None,
+            alpn: None,
+            certificate: None,
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind,
+                message: message.into(),
+                stage: None,
+            }),
+        }
+    }
+
+    fn assert_unknown_not_healthy(out: &[Diagnosis]) {
+        assert!(
+            !categories(out).contains(&DiagnosticCategory::Healthy),
+            "failed observations must never be reported Healthy: {out:?}"
+        );
+        assert!(
+            categories(out).contains(&DiagnosticCategory::Unknown),
+            "unclassified failures should fall back to Unknown: {out:?}"
+        );
+    }
+
+    #[test]
+    fn http3_local_failure_is_unknown_not_healthy() {
+        let tcp = [tp("192.0.2.1:443", true)];
+        let http = [
+            http_obs("192.0.2.1:443", "HTTP/1.1", Some(200), None),
+            http_obs(
+                "192.0.2.1:443",
+                "HTTP/3",
+                None,
+                Some(ProbeError {
+                    kind: FailureKind::Other,
+                    message: "could not bind QUIC endpoint".into(),
+                    stage: None,
+                }),
+            ),
+        ];
+        let out = diagnose(&input(&[], &tcp, &[], &http, &[]));
+        assert_unknown_not_healthy(&out);
+    }
+
+    #[test]
+    fn http_internal_tcp_timeout_with_tcp_success_is_unknown_not_healthy() {
+        let tcp = [tp("192.0.2.1:443", true)];
+        let http = [http_obs(
+            "192.0.2.1:443",
+            "HTTP/1.1",
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: "tcp connect to 192.0.2.1:443 timed out after 5s".into(),
+                stage: Some(ProbeStage::Tcp),
+            }),
+        )];
+        let out = diagnose(&input(&[], &tcp, &[], &http, &[]));
+        assert_unknown_not_healthy(&out);
+    }
+
+    #[test]
+    fn isolated_tls_protocol_failure_is_unknown_not_healthy() {
+        let tls = [tls_fail("192.0.2.1:443", FailureKind::Protocol, "bad server name")];
+        let out = diagnose(&input(&[], &[], &tls, &[], &[]));
+        assert_unknown_not_healthy(&out);
+    }
+
+    #[test]
+    fn all_fail_repeat_without_single_shot_is_unknown_not_healthy() {
+        let probes = [ProbeResult {
+            destination: "192.0.2.1:443".parse().unwrap(),
+            attempts: 3,
+            successes: 0,
+            failures: 3,
+            success_rate: 0.0,
+            latency: LatencyStats::default().summarize(),
+            ttfb: LatencyStats::default().summarize(),
+            failure_counts: vec![FailureCount {
+                kind: FailureKind::Timeout,
+                count: 3,
+            }],
+            status_counts: vec![],
+        }];
+        let out = diagnose(&input(&[], &[], &[], &[], &probes));
+        assert_unknown_not_healthy(&out);
+    }
+
+    #[test]
+    fn address_family_causes_name_the_failing_family() {
+        let tcp = [
+            TcpObservation {
+                destination: "192.0.2.1:443".parse().unwrap(),
+                success: false,
+                latency_ms: None,
+                failure: Some(ProbeError {
+                    kind: FailureKind::Timeout,
+                    message: "timeout".into(),
+                    stage: None,
+                }),
+            },
+            tp("[2001:db8::1]:443", true),
+        ];
+        let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
+        let af = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::AddressFamily)
+            .expect("address-family diagnosis");
+        let causes = af.possible_causes.join(" ");
+        assert!(
+            causes.contains("IPv4"),
+            "failing family must be named in causes: {causes}"
+        );
+        assert!(
+            !causes.contains("IPv6"),
+            "working family must not be blamed in causes: {causes}"
+        );
+    }
+
+    #[test]
+    fn locally_unreachable_family_causes_mention_local_route() {
+        let tcp = [
+            TcpObservation {
+                destination: "192.0.2.1:443".parse().unwrap(),
+                success: false,
+                latency_ms: None,
+                failure: Some(ProbeError {
+                    kind: FailureKind::NetworkUnreachable,
+                    message: "network unreachable".into(),
+                    stage: None,
+                }),
+            },
+            tp("[2001:db8::1]:443", true),
+        ];
+        let out = diagnose(&input(&[], &tcp, &[], &[], &[]));
+        let af = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::AddressFamily)
+            .expect("address-family diagnosis");
+        let causes = af.possible_causes.join(" ");
+        assert!(causes.contains("IPv4 route"), "local no-route cause expected: {causes}");
+        assert!(!causes.contains("destination has no working IPv4"), "{causes}");
     }
 }

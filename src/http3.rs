@@ -1,16 +1,11 @@
-//! HTTP/3 / QUIC probing over the UDP path.
-//!
-//! A completely separate transport path: UDP + QUIC (TLS 1.3 inside) +
-//! HTTP/3, via `quinn` and `h3`. Keeping this distinct from the TCP path makes
-//! `TCP/HTTPS PASS / QUIC/HTTP3 FAIL` (and the reverse) observable.
-
-use crate::http::common::{
-    BODY_SNIPPET_BYTES, MAX_BODY_BYTES, body_snippet_string, collect_response_headers, parse_content_length,
-    push_bounded_body,
+use crate::http::shared::{
+    BodyCollector, MAX_BODY_BYTES, collect_response_headers, parse_content_length, response_has_no_body,
+    validate_probe_inputs, validate_request_authority, write_body_file_async,
 };
+use crate::http::{HttpProbeOptions, HttpTrust};
 use crate::model::http::HttpObservation;
 use crate::model::tls::TlsObservation;
-use crate::model::{FailureKind, ProbeError};
+use crate::model::{FailureKind, ProbeError, ProbeStage};
 use bytes::Buf;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
@@ -22,31 +17,26 @@ use std::time::{Duration, Instant};
 static QUIC_CONFIGS: std::sync::LazyLock<std::sync::RwLock<HashMap<bool, QuinnClientConfig>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
-fn build_quic_client_config(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
-    let rustls_cfg = match mode {
-        crate::tls::TlsMode::Roots(roots) => {
-            let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-                .with_safe_default_protocol_versions()
-                .expect("ring supports the default TLS protocols")
-                .with_root_certificates(roots.clone())
-                .with_no_client_auth();
-            cfg.alpn_protocols = vec![b"h3".to_vec()];
-            cfg
-        }
-        crate::tls::TlsMode::Insecure => {
-            let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Auto);
-            (*cfg).clone()
-        }
+fn quic_client_config(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
+    let build = || -> Result<QuinnClientConfig, String> {
+        let rustls_cfg = match mode {
+            crate::tls::TlsMode::Roots(roots) => {
+                let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .expect("ring supports the default TLS protocols")
+                    .with_root_certificates(roots.clone())
+                    .with_no_client_auth();
+                cfg.alpn_protocols = vec![b"h3".to_vec()];
+                cfg
+            }
+            crate::tls::TlsMode::Insecure => {
+                let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Auto);
+                (*cfg).clone()
+            }
+        };
+        let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
+        Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
     };
-    let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
-    Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
-}
-
-/// Build a QUIC client configuration for the given trust mode (insecure skips
-/// certificate validation, per the `--insecure` CLI flag). Default-roots and
-/// insecure configurations are cached per mode so repeated probes do not
-/// rebuild rustls roots/VERIFY state.
-fn quic_client_config_from(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
     let cache_key = match mode {
         crate::tls::TlsMode::Roots(roots) if std::ptr::eq(roots, crate::tls::roots_ref()) => Some(false),
         crate::tls::TlsMode::Insecure => Some(true),
@@ -60,14 +50,13 @@ fn quic_client_config_from(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientC
         {
             return Ok(config.clone());
         }
-        let config = build_quic_client_config(mode)?;
+        let config = build()?;
         let mut cache = QUIC_CONFIGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         return Ok(cache.entry(insecure).or_insert(config).clone());
     }
-    build_quic_client_config(mode)
+    build()
 }
 
-/// Bind a client QUIC endpoint on an ephemeral port suitable for `destination`.
 fn client_endpoint(destination: SocketAddr) -> Result<Endpoint, String> {
     let bind_addr: SocketAddr = match destination.ip() {
         IpAddr::V4(_) => "0.0.0.0:0".parse().expect("static ipv4 bind"),
@@ -76,11 +65,7 @@ fn client_endpoint(destination: SocketAddr) -> Result<Endpoint, String> {
     Endpoint::client(bind_addr).map_err(|e| format!("could not bind QUIC endpoint {bind_addr}: {e}"))
 }
 
-/// Perform a single HTTP/3 request over QUIC to `destination` (its IP)
-/// presenting `host` as the server name, bounded by `timeout`.
-///
-/// `path` is the request target (e.g. `/`, `/healthz`). Extra `headers`
-/// (each `name`, `value`) are sent verbatim on the request.
+/// Probe one destination over HTTP/3/QUIC.
 pub async fn probe(
     destination: SocketAddr,
     host: &str,
@@ -105,8 +90,8 @@ pub async fn probe(
     .await
 }
 
-/// [`probe`] trusting an explicit root store, for verifying QUIC fixtures.
-#[allow(clippy::too_many_arguments)] // destination/host/method/path/headers/body/timeout/roots
+#[allow(clippy::too_many_arguments)]
+/// [`probe`] trusting an explicit root store.
 pub async fn probe_with_roots(
     destination: SocketAddr,
     host: &str,
@@ -132,7 +117,7 @@ pub async fn probe_with_roots(
     .await
 }
 
-/// [`probe`] without certificate validation (the `--insecure` CLI flag).
+/// [`probe`] without certificate validation.
 pub async fn probe_insecure(
     destination: SocketAddr,
     host: &str,
@@ -157,9 +142,8 @@ pub async fn probe_insecure(
     .await
 }
 
-/// [`probe`] with a configurable body-read cap and optional `--output-body`
-/// capture.
-#[allow(clippy::too_many_arguments)] // destination/host/method/path/headers/body/timeout/max/output
+#[allow(clippy::too_many_arguments)]
+/// [`probe`] with body cap and optional capture path.
 pub async fn probe_output(
     destination: SocketAddr,
     host: &str,
@@ -186,9 +170,8 @@ pub async fn probe_output(
     .await
 }
 
-/// [`probe_insecure`] with a configurable body-read cap and optional
-/// `--output-body` capture.
-#[allow(clippy::too_many_arguments)] // destination/host/method/path/headers/body/timeout/max/output
+#[allow(clippy::too_many_arguments)]
+/// [`probe_insecure`] with body cap and optional capture path.
 pub async fn probe_insecure_output(
     destination: SocketAddr,
     host: &str,
@@ -215,8 +198,30 @@ pub async fn probe_insecure_output(
     .await
 }
 
-/// Shared probe body for the given trust mode.
+/// Probe one destination over HTTP/3/QUIC using shared options.
+pub async fn probe_with_options(destination: SocketAddr, options: HttpProbeOptions<'_>) -> HttpObservation {
+    let mode = match options.trust {
+        HttpTrust::SystemRoots => crate::tls::TlsMode::Roots(crate::tls::roots_ref()),
+        HttpTrust::CustomRoots(roots) => crate::tls::TlsMode::Roots(roots),
+        HttpTrust::Insecure => crate::tls::TlsMode::Insecure,
+    };
+    probe_impl(
+        destination,
+        options.host,
+        options.method,
+        options.path,
+        options.headers,
+        options.body,
+        options.timeout,
+        mode,
+        options.max_body_bytes,
+        options.output,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)] // one request/response exchange sharing the probe deadline
 async fn probe_impl(
     destination: SocketAddr,
     host: &str,
@@ -231,65 +236,65 @@ async fn probe_impl(
 ) -> HttpObservation {
     let start = Instant::now();
     let deadline = start.checked_add(timeout);
-    // Name the protocol up front so a *failed* observation keeps its identity:
-    // the QUIC diagnostics and the QUIC-only filtering signal match on
-    // `protocol == "HTTP/3"`, so a failed h3 probe that lost its protocol
-    // would be invisible to them.
     let mut base = HttpObservation {
         protocol: Some("HTTP/3".to_string()),
         ..HttpObservation::base(destination, host, method, path)
     };
-    if let Err(message) = crate::http::common::validate_h2_h3_request_headers(headers) {
+    if let Err(message) = crate::http::shared::validate_h2_h3_request_headers(headers) {
         return base.with_failure(ProbeError {
             kind: FailureKind::Protocol,
             message,
+            stage: Some(ProbeStage::Http),
         });
     }
-    // Validate the presented name before binding a UDP socket, matching the
-    // TLS/H1/H2 paths: an invalid SNI is a caller error, not a QUIC failure
-    // after network setup.
+    if let Err(message) = validate_probe_inputs(method, path, headers, body, max_body_bytes) {
+        return base.with_failure(failure(FailureKind::Protocol, message));
+    }
     if crate::tls::server_name(host).is_none() {
         return base.with_failure(failure(
             FailureKind::Protocol,
             format!("cannot use {host:?} as a server name"),
         ));
     }
+    let custom_host = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| *v);
+    let effective_host = custom_host.unwrap_or(host);
+    if let Err(message) = validate_request_authority(effective_host, destination.port()) {
+        return base.with_failure(failure(FailureKind::Protocol, message));
+    }
 
     let mut endpoint = match client_endpoint(destination) {
         Ok(e) => e,
         Err(msg) => return base.with_failure(failure(FailureKind::Other, msg)),
     };
-    let config = match quic_client_config_from(mode) {
+    let config = match quic_client_config(mode) {
         Ok(c) => c,
         Err(msg) => return base.with_failure(failure(FailureKind::Other, msg)),
     };
     endpoint.set_default_client_config(config);
 
-    // QUIC handshake (UDP), bounded. The server name is bracket-stripped: a
-    // bracketed IPv6-literal target (`Target::parse("[::1]", _)`) would
-    // otherwise reach quinn's crypto layer as `ServerName::try_from("[::1]")`
-    // → `InvalidServerName`, breaking HTTP/3 before any packet is sent.
-    let connecting = match endpoint.connect(destination, crate::http::common::wire_host(host)) {
+    let connecting = match endpoint.connect(destination, crate::http::shared::wire_host(host)) {
         Ok(c) => c,
         Err(e) => return base.with_failure(failure(FailureKind::Quic, format!("quic connect failed: {e}"))),
     };
-    // The QUIC handshake time is measurable relative to just before the
-    // connect future is driven, and is recorded on the TLS observation (the
-    // h1/h2 TLS observations carry their handshake latency too).
     let handshake_start = Instant::now();
     let quic_conn = match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), connecting).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            let kind = classify_quic_handshake_error(&e);
-            return base.with_failure(failure(kind, format!("quic handshake failed: {e}")));
+            let kind = classify_quic_error(&e);
+            let stage = if kind == FailureKind::Certificate {
+                ProbeStage::Tls
+            } else {
+                ProbeStage::Quic
+            };
+            return base.with_failure(failure_at(kind, stage, format!("quic handshake failed: {e}")));
         }
         Err(_) => {
-            // A QUIC handshake timeout is almost always "the endpoint does not
-            // speak HTTP/3" or "UDP/443 is filtered" (both silent), while TCP/
-            // TLS may be fine — say so, or the operator cannot tell a missing
-            // h3 deployment from a blocked UDP path.
-            return base.with_failure(failure(
+            return base.with_failure(failure_at(
                 FailureKind::Timeout,
+                ProbeStage::Quic,
                 format!(
                     "quic handshake to {destination} timed out after {timeout:?} \
                      (the endpoint may not support HTTP/3, or UDP/443 may be filtered)"
@@ -298,11 +303,8 @@ async fn probe_impl(
         }
     };
     let tls_handshake_ms = handshake_start.elapsed().as_millis() as u64;
-    // The QUIC/TLS handshake is complete at this point; record it before any
-    // later HTTP/3-layer failure so the observation retains the TLS evidence.
     base.tls = Some(quic_tls_summary(&quic_conn, destination, host, tls_handshake_ms));
 
-    // HTTP/3 connection over the QUIC connection.
     let h3_quinn = h3_quinn::Connection::new(quic_conn.clone());
     let (driver, mut send_request) = match tokio::time::timeout(
         crate::time::remaining_timeout(deadline, timeout),
@@ -324,28 +326,14 @@ async fn probe_impl(
         let _ = driver.wait_idle().await;
     });
 
-    // An explicit `host` header replaces the default in both the URI authority
-    // (which drives h3's :authority) and the `host` header, instead of stacking
-    // a second malformed Host on top of the default (RFC 7230 §5.4).
-    let custom_host = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| *v);
-    let effective_host = custom_host.unwrap_or(host);
-    // Both the URI authority (which drives h3's `:authority`) and the `host`
-    // header re-bracket an IPv6 literal (`https://[::1]/`, `host: [::1]:8443`)
-    // through the shared authority helpers, so the two wire forms agree
-    // (RFC 9114 §4.3.1 requires them to match). An override already naming a
-    // port is honored verbatim by both. Each names the destination port when
-    // it is not 443, so host+port vhosting routes.
     let uri = format!(
         "https://{}{path}",
-        crate::http::common::uri_authority_at(effective_host, destination.port())
+        crate::http::shared::uri_authority_at(effective_host, destination.port())
     );
     let has_custom = |name: &str| headers.iter().any(|(header, _)| header.eq_ignore_ascii_case(name));
     let mut builder = hyper::Request::builder().method(method).uri(uri).header(
         "host",
-        crate::http::common::wire_authority(effective_host, destination.port(), true),
+        crate::http::shared::wire_authority(effective_host, destination.port(), true),
     );
     if !has_custom("user-agent") {
         builder = builder.header("user-agent", "ip-tools");
@@ -354,17 +342,11 @@ async fn probe_impl(
         builder = builder.header("accept", "*/*");
     }
     for (name, value) in headers {
-        // An explicit `content-length` header is always skipped: the probe is
-        // the single authority for framing (computed from the actual body, or
-        // omitted when there is no body). Otherwise a user-supplied value either
-        // stacks a second header (RFC 9114 §4.1) or announces bytes that are
-        // never sent, hanging the server.
         if (custom_host.is_none() || !name.eq_ignore_ascii_case("host")) && !name.eq_ignore_ascii_case("content-length")
         {
             builder = builder.header(*name, *value);
         }
     }
-    // A request body is announced with an explicit content-length.
     let builder = match body {
         Some(bytes) => builder.header("content-length", bytes.len().to_string()),
         None => builder,
@@ -374,6 +356,7 @@ async fn probe_impl(
         Err(e) => return base.with_failure(failure(FailureKind::Protocol, format!("could not build request: {e}"))),
     };
 
+    let ttfb_start = Instant::now();
     let req_stream = match tokio::time::timeout(
         crate::time::remaining_timeout(deadline, timeout),
         send_request.send_request(request),
@@ -390,64 +373,52 @@ async fn probe_impl(
         }
     };
     let (mut send_stream, mut recv_stream) = req_stream.split();
-    // TTFB is measured from the start of the request (matching HTTP/1.1 and
-    // HTTP/2, whose TTFB includes request upload) until the final response
-    // headers arrive. The upload runs concurrently with response reception so
-    // an early 413/401/302 response is observed instead of being hidden behind
-    // a body-send that stalls on QUIC flow control.
-    let ttfb_start = Instant::now();
-    let response = {
-        let upload = async {
-            if let Some(bytes) = body {
-                match tokio::time::timeout(
-                    crate::time::remaining_timeout(deadline, timeout),
-                    send_stream.send_data(bytes::Bytes::copy_from_slice(bytes)),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        return Err(failure(FailureKind::Http, format!("http/3 body send failed: {e}")));
-                    }
-                    Err(_) => {
-                        return Err(failure(
-                            FailureKind::Timeout,
-                            format!("http/3 body send to {destination} timed out after {timeout:?}"),
-                        ));
-                    }
+    let upload = async {
+        if let Some(bytes) = body {
+            match tokio::time::timeout(
+                crate::time::remaining_timeout(deadline, timeout),
+                send_stream.send_data(bytes::Bytes::copy_from_slice(bytes)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(failure(FailureKind::Http, format!("http/3 body send failed: {e}")));
+                }
+                Err(_) => {
+                    return Err(failure(
+                        FailureKind::Timeout,
+                        format!("http/3 body send to {destination} timed out after {timeout:?}"),
+                    ));
                 }
             }
-            // Finalize the request stream (FIN). A failure or a stall here means
-            // the request side never completed — blame the request, not a later
-            // response timeout (which would otherwise mislabel an un-flushable
-            // upload).
-            match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), send_stream.finish()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(failure(FailureKind::Http, format!("http/3 request finish failed: {e}"))),
-                Err(_) => Err(failure(
-                    FailureKind::Timeout,
-                    format!("http/3 request finish to {destination} timed out after {timeout:?}"),
-                )),
-            }
-        };
+        }
+        match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), send_stream.finish()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(failure(FailureKind::Http, format!("http/3 request finish failed: {e}"))),
+            Err(_) => Err(failure(
+                FailureKind::Timeout,
+                format!("http/3 request finish to {destination} timed out after {timeout:?}"),
+            )),
+        }
+    };
+    tokio::pin!(upload);
+    let mut upload_done = false;
+    let mut upload_error: Option<ProbeError> = None;
+    let response = {
         let response_future = async {
             loop {
                 let response = recv_stream
                     .recv_response()
                     .await
                     .map_err(|e| failure(FailureKind::Http, format!("http/3 response failed: {e}")))?;
-                // 1xx interim responses (e.g. 103 Early Hints, 100 Continue) are
-                // not the final response; keep waiting for the first non-1xx head.
                 if response.status().is_informational() {
                     continue;
                 }
                 return Ok::<_, ProbeError>(response);
             }
         };
-        tokio::pin!(upload);
         tokio::pin!(response_future);
-        let mut upload_done = false;
-        let mut upload_error: Option<ProbeError> = None;
 
         loop {
             if upload_done {
@@ -456,8 +427,6 @@ async fn probe_impl(
                 {
                     Ok(Ok(response)) => break response,
                     Ok(Err(err)) => {
-                        // Preserve the more specific upload error when the peer
-                        // reset the request stream without serving a response.
                         return base.with_failure(upload_error.unwrap_or(err));
                     }
                     Err(_) => {
@@ -477,13 +446,9 @@ async fn probe_impl(
                     Ok(response) => break response,
                     Err(err) => return base.with_failure(upload_error.unwrap_or(err)),
                 },
-                upload = &mut upload => {
+                upload_result = &mut upload => {
                     upload_done = true;
-                    if let Err(err) = upload {
-                        // A server may answer early (e.g. 413) and reset its
-                        // receive side while the upload is still in flight;
-                        // keep polling the separate receive half for that
-                        // response before surfacing the send error.
+                    if let Err(err) = upload_result {
                         upload_error = Some(err);
                     }
                 }
@@ -496,10 +461,10 @@ async fn probe_impl(
     let location = response
         .headers()
         .get(hyper::header::LOCATION)
-        .and_then(crate::http::common::header_text)
+        .and_then(crate::http::shared::header_text)
         .map(str::to_string);
     let headers = collect_response_headers(response.headers());
-    let failure_observation = |message: String, snippet: Option<String>, body_capped: bool| {
+    let failure_observation = |kind: FailureKind, message: String, snippet: Option<String>, body_capped: bool| {
         let mut obs = base.clone();
         obs.status = Some(status);
         obs.location.clone_from(&location);
@@ -507,115 +472,114 @@ async fn probe_impl(
         obs.body_capped = body_capped;
         obs.body_snippet = snippet;
         obs.ttfb_ms = ttfb_ms;
-        obs.failure = Some(failure(FailureKind::Http, message));
+        obs.failure = Some(failure(kind, message));
         obs
     };
     let declared_length = match parse_content_length(response.headers()) {
         Ok(length) => length,
         Err(msg) => {
-            return failure_observation(format!("invalid content-length in HTTP/3 response: {msg}"), None, false);
+            return failure_observation(
+                FailureKind::Http,
+                format!("invalid content-length in HTTP/3 response: {msg}"),
+                None,
+                false,
+            );
         }
     };
-    // HEAD, 204, 205 and 304 responses carry no response body; any DATA frame
-    // is a framing violation regardless of Content-Length (which may describe
-    // the would-be GET body for HEAD/304).
-    let no_body = method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 205 | 304);
+    let no_body = response_has_no_body(method, status);
     let expected_actual_length = if no_body { Some(0) } else { declared_length };
 
-    // Read the (bounded) response body. `ended` distinguishes a body that
-    // completed (end-of-stream reached, or the cap) from one that stalled:
-    // a read that times out mid-body must leave the response visibly
-    // incomplete (`None`) rather than appearing as a full reply. A transport
-    // error mid-body is a failed observation, already returned above.
-    let mut bytes_read: u64 = 0;
-    let mut ended = false;
+    let header_only = max_body_bytes == 0;
+    let mut collector = BodyCollector::new(max_body_bytes, body_output.is_some(), no_body || header_only);
     let mut stream_ended = false;
-    let mut body_capped = false;
-    let mut snippet: Vec<u8> = Vec::with_capacity(BODY_SNIPPET_BYTES);
-    let mut full_body: Vec<u8> = Vec::new();
-    // The whole request + body exchange shares the probe's one wall-clock
-    // deadline: a slow handshake leaves less time for the body, and a
-    // slow-dripping body cannot keep extending the timeout.
-    let mut cap_reached = false;
-    loop {
-        let remaining = crate::time::remaining_timeout(deadline, timeout);
-        if remaining.is_zero() {
-            break;
-        }
-        let chunk = match tokio::time::timeout(remaining, recv_stream.recv_data()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) => {
-                ended = true;
-                stream_ended = true;
+    if !collector.ended() {
+        loop {
+            let remaining = crate::time::remaining_timeout(deadline, timeout);
+            if remaining.is_zero() {
                 break;
             }
-            Err(_) => break, // body read timed out before completion
-            Ok(Err(e)) => {
-                return failure_observation(
-                    format!("http/3 body failed: {e}"),
-                    body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len()),
-                    body_capped,
-                );
+            let step = tokio::time::timeout(remaining, async {
+                tokio::select! {
+                    biased;
+                    received = recv_stream.recv_data() => Some(received),
+                    upload_result = &mut upload, if !upload_done => {
+                        upload_done = true;
+                        if let Err(err) = upload_result {
+                            upload_error = Some(err);
+                        }
+                        None
+                    }
+                }
+            })
+            .await;
+            let chunk = match step {
+                Err(_) => {
+                    if let Some(err) = upload_error.take() {
+                        return failure_observation(
+                            err.kind,
+                            err.message,
+                            collector.snippet_string(),
+                            collector.body_capped(),
+                        );
+                    }
+                    break;
+                }
+                Ok(None) => continue,
+                Ok(Some(Ok(Some(chunk)))) => chunk,
+                Ok(Some(Ok(None))) => {
+                    collector.mark_stream_ended();
+                    stream_ended = true;
+                    break;
+                }
+                Ok(Some(Err(e))) => {
+                    let (kind, message) = upload_error.take().map_or_else(
+                        || (FailureKind::Http, format!("http/3 body failed: {e}")),
+                        |err| (err.kind, err.message),
+                    );
+                    return failure_observation(kind, message, collector.snippet_string(), collector.body_capped());
+                }
+            };
+            let data = chunk.chunk();
+            if let Some(expected) = expected_actual_length {
+                let incoming = data.len() as u64;
+                if incoming > 0 && collector.bytes_read().saturating_add(incoming) > expected {
+                    return failure_observation(
+                        FailureKind::Http,
+                        format!("HTTP/3 response body exceeds content-length ({expected} bytes)"),
+                        collector.snippet_string(),
+                        collector.body_capped(),
+                    );
+                }
             }
-        };
-        let data = chunk.chunk();
-        if let Some(expected) = expected_actual_length {
-            let incoming = data.len() as u64;
-            if incoming > 0 && bytes_read.saturating_add(incoming) > expected {
-                return failure_observation(
-                    format!("HTTP/3 response body exceeds content-length ({expected} bytes)"),
-                    body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len()),
-                    body_capped,
-                );
+            if collector.accept(data) {
+                break;
             }
         }
-        if cap_reached {
-            // The previous chunk landed exactly on the cap. Only a further
-            // non-empty frame proves the body is longer than the cap.
-            if data.is_empty() {
-                continue;
-            }
-            body_capped = true;
-            ended = true;
-            break;
-        }
-        let status = push_bounded_body(
-            &mut snippet,
-            body_output.is_some().then_some(&mut full_body),
-            &mut bytes_read,
-            max_body_bytes,
-            data,
-        );
-        if status.overflowed {
-            ended = true;
-            body_capped = true;
-            break;
-        }
-        cap_reached = status.cap_reached;
     }
-    // A Content-Length that declared more bytes than arrived at stream end is
-    // a framing failure, not a completed response. A body stopped early by
-    // `max_body_bytes` is instead reported as capped and is not an underflow.
     if stream_ended
         && let Some(expected) = expected_actual_length
-        && bytes_read != expected
+        && collector.bytes_read() != expected
     {
         return failure_observation(
+            FailureKind::Http,
             format!(
-                "HTTP/3 response body length mismatch: content-length declared {expected} bytes, received {bytes_read}"
+                "HTTP/3 response body length mismatch: content-length declared {expected} bytes, received {}",
+                collector.bytes_read()
             ),
-            body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len()),
-            body_capped,
+            collector.snippet_string(),
+            collector.body_capped(),
         );
     }
 
-    let body_snippet = body_snippet_string(&snippet, body_capped || (bytes_read as usize) > snippet.len());
-    // Snapshot the probe latency before the optional file write: the capture
-    // artifact is an output side effect, not part of the network round trip.
+    let ended = collector.ended();
+    let body_bytes = ended.then_some(collector.bytes_read());
+    let body_snippet = collector.snippet_string();
+    let body_capped = collector.body_capped();
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
     if ended
+        && !header_only
         && let Some(path) = body_output
-        && let Err(e) = crate::http::common::write_body_to_file(path, &full_body)
+        && let Err(e) = write_body_file_async(path, collector.into_full_body()).await
     {
         eprintln!("Warning: could not write response body to {}: {e}", path.display());
     }
@@ -624,7 +588,7 @@ async fn probe_impl(
         protocol: Some("HTTP/3".to_string()),
         location,
         headers,
-        body_bytes: ended.then_some(bytes_read),
+        body_bytes,
         body_capped,
         body_snippet,
         latency_ms,
@@ -633,20 +597,13 @@ async fn probe_impl(
     }
 }
 
-/// Map a QUIC handshake failure to a [`FailureKind`], preserving a local peer
-/// certificate validation failure as `Certificate` instead of lumping it into
-/// the generic transport/QUIC bucket (parity with the TLS probe).
-fn classify_quic_handshake_error(error: &quinn::ConnectionError) -> FailureKind {
+fn classify_quic_error(error: &quinn::ConnectionError) -> FailureKind {
     let classify_crypto_alert = |code: u64| {
         if !(0x100..=0x1ff).contains(&code) {
             return None;
         }
         let alert = (code & 0xff) as u8;
-        matches!(
-            alert,
-            0x29 | 0x2a..=0x2e | 0x30 | 0x6f..=0x72 | 0x74
-        )
-        .then_some(FailureKind::Certificate)
+        matches!(alert, 0x2a..=0x2e | 0x30 | 0x71..=0x72 | 0x74).then_some(FailureKind::Certificate)
     };
     match error {
         quinn::ConnectionError::TimedOut => FailureKind::Timeout,
@@ -654,9 +611,6 @@ fn classify_quic_handshake_error(error: &quinn::ConnectionError) -> FailureKind 
             if let Some(kind) = classify_crypto_alert(u64::from(t.code)) {
                 return kind;
             }
-            // A locally generated rustls verification error surfaces as a
-            // PROTOCOL_VIOLATION transport error whose reason names the
-            // rejected certificate rather than a crypto alert code.
             if t.reason.to_ascii_lowercase().contains("certificate") {
                 return FailureKind::Certificate;
             }
@@ -669,7 +623,8 @@ fn classify_quic_handshake_error(error: &quinn::ConnectionError) -> FailureKind 
     }
 }
 
-/// Capture the (minimal) TLS/QUIC negotiated parameters for the observation.
+const QUIC_TLS_VERSION: &str = "TLSv1.3";
+
 fn quic_tls_summary(
     conn: &quinn::Connection,
     destination: SocketAddr,
@@ -681,12 +636,6 @@ fn quic_tls_summary(
         .and_then(|hd| hd.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
         .and_then(|hd| hd.protocol.clone())
         .map(|p| String::from_utf8_lossy(&p).into_owned());
-    // The peer's certificate chain: quinn exposes it only via `peer_identity()`
-    // (the rustls `TlsSession` identity is a `Vec<CertificateDer>`). Surfacing
-    // it gives the h3 report the same `cert :` row and `covers <host>: yes/no`
-    // verdict the README promises and h1/h2 already show — and under
-    // `--insecure`, where chain validation is skipped, coverage is the only
-    // wrong-host/wildcard-mismatch signal on the QUIC path too.
     let certificate = conn
         .peer_identity()
         .and_then(|ident| ident.downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>().ok())
@@ -694,12 +643,9 @@ fn quic_tls_summary(
         .and_then(|der| crate::tls::cert_summary(&der));
     TlsObservation {
         destination,
-        // The SNI actually presented on the wire is the bracket-stripped form
-        // (`[::1]` would be rejected by quinn's ServerName), so record that
-        // rather than the raw (possibly bracketed) target host.
-        sni: crate::http::common::wire_host(host).to_string(),
+        sni: crate::http::shared::wire_host(host).to_string(),
         success: true,
-        version: Some("TLSv1.3".to_string()),
+        version: Some(QUIC_TLS_VERSION.to_string()),
         cipher: None,
         alpn,
         certificate,
@@ -708,8 +654,21 @@ fn quic_tls_summary(
     }
 }
 
+const fn failure_at(kind: FailureKind, stage: ProbeStage, message: String) -> ProbeError {
+    ProbeError {
+        kind,
+        message,
+        stage: Some(stage),
+    }
+}
+
 const fn failure(kind: FailureKind, message: String) -> ProbeError {
-    ProbeError { kind, message }
+    let stage = match kind {
+        FailureKind::Quic => ProbeStage::Quic,
+        FailureKind::TlsHandshake | FailureKind::Certificate => ProbeStage::Tls,
+        _ => ProbeStage::Http,
+    };
+    failure_at(kind, stage, message)
 }
 
 #[cfg(test)]
@@ -719,8 +678,34 @@ mod tests {
     #[test]
     fn quic_idle_timeout_is_classified_as_timeout() {
         assert_eq!(
-            classify_quic_handshake_error(&quinn::ConnectionError::TimedOut),
+            classify_quic_error(&quinn::ConnectionError::TimedOut),
             FailureKind::Timeout
         );
+    }
+
+    #[test]
+    fn crypto_alerts_classify_only_certificate_failures() {
+        let closed = |alert: u8| {
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::crypto(alert),
+                frame_type: None,
+                reason: bytes::Bytes::new(),
+            })
+        };
+        for alert in [42, 43, 44, 45, 46, 48, 113, 114, 116] {
+            assert_eq!(
+                classify_quic_error(&closed(alert)),
+                FailureKind::Certificate,
+                "alert {alert} is certificate-related"
+            );
+        }
+        for alert in [41, 112, 115] {
+            assert_eq!(
+                classify_quic_error(&closed(alert)),
+                FailureKind::Quic,
+                "alert {alert} is not a certificate-validation failure"
+            );
+        }
+        assert_eq!(QUIC_TLS_VERSION, "TLSv1.3");
     }
 }

@@ -139,8 +139,6 @@ mod tests {
 
     #[test]
     fn auto_gate_truth_table_color_only_for_tty_without_escapes() {
-        // Color requires all three inputs to allow it: no `--no-color` flag,
-        // a terminal, and no `NO_COLOR` environment variable.
         let gate = Style::from_parts;
         assert!(gate(false, true, false).colored(), "TTY, no escapes -> colored");
         assert!(!gate(true, true, false).colored(), "--no-color disables on a TTY");

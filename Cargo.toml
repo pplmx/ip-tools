@@ -4,7 +4,6 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Network observability and diagnostics: DNS, TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, route and repeated-probe probes with evidence-based diagnosis"
-authors = ["Mystic"]
 repository = "https://github.com/pplmx/ip-tools"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -32,7 +31,7 @@ clap_complete = "4.6.12"
 h2 = "0.4.21"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-hickory-resolver = { version = "0.26.4", features = ["serde"] }
+hickory-resolver = "0.26.4"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
@@ -66,10 +65,6 @@ cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
 cast_lossless = "allow"
-# `DiagError::Dns` embeds hickory's NetError, whose size grew in hickory
-# 0.26.4; boxing it would change the public error enum. Keep the context
-# intact and silence the size-only pedantic lint.
-result_large_err = "allow"
 
 # `libc` is only used by the raw-ICMP route probe (Linux) and the raw errno
 # classifier (Linux/macOS); Windows uses hardcoded Winsock error codes.

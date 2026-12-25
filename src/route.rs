@@ -1,45 +1,31 @@
-//! Route diagnostics (traceroute).
-//!
-//! This is the one truly platform-gated probe family. The current
-//! implementation is **Linux-only** and requires privileges to open a raw
-//! ICMP socket (i.e. `CAP_NET_RAW` / root). On other platforms or without
-//! privileges it returns a clear error rather than pretending to work.
-//!
-//! A missing hop does *not* imply packet loss: routers routinely deprioritize
-//! or filter TTL-expired responses, so the report records `lost` hops without
-//! over-interpreting them.
-
 use crate::model::{LatencyStats, LatencySummary};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
-/// One hop in a route.
+/// One traceroute hop.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RouteHop {
-    /// Time-to-live of this hop (1-based).
+    /// Hop TTL.
     pub ttl: u8,
-    /// Router address responding for this hop, if any.
+    /// Responding router, if any.
     pub addr: Option<IpAddr>,
-    /// Reverse hostname populated by reporting/CLI layers when resolved; the
-    /// library `traceroute` leaves this `None` (it performs no reverse DNS).
+    /// Reverse-DNS name, if resolved.
     pub hostname: Option<String>,
     /// Round-trip time in milliseconds.
     pub rtt_ms: Option<u64>,
-    /// Whether this hop produced no reply within the timeout.
+    /// Whether the hop timed out.
     pub lost: bool,
 }
 
-/// Configuration for a traceroute run.
+/// Traceroute parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct TracerouteConfig {
-    /// Maximum number of hops to try.
+    /// Maximum hop count.
     pub max_hops: u8,
     /// Per-probe timeout.
     pub timeout: Duration,
-    /// Maximum probes attempted per hop: a silent hop is retried up to this
-    /// many times, while a hop that answers stops immediately after its first
-    /// reply (so this is not a per-hop loss ratio).
+    /// Probes per hop.
     pub probes_per_hop: u8,
 }
 
@@ -53,43 +39,33 @@ impl Default for TracerouteConfig {
     }
 }
 
-/// Aggregated observations for one TTL across a [`traceroute_repeat`] run.
+/// Aggregated statistics for one hop across repeated runs.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RouteHopStats {
-    /// Time-to-live of this hop (1-based).
+    /// Hop TTL.
     pub ttl: u8,
-    /// How many of the repeated runs this hop answered in (0 = every run lost).
+    /// Number of runs with a response.
     pub answered: u16,
-    /// Distinct router addresses observed across the runs (empty if never answered).
+    /// Distinct responder addresses.
     pub addrs: Vec<IpAddr>,
-    /// Best-effort reverse hostname of the reported address, when resolvable.
+    /// Resolved hostname, if any.
     pub hostname: Option<String>,
-    /// Round-trip latency distribution across the answered runs.
+    /// Latency statistics.
     pub rtt: LatencySummary,
-    /// Whether more than one distinct router address was observed at this hop
-    /// — the path (or a load-balanced next-hop) changed between runs.
+    /// Whether the responder changed between runs.
     pub path_changed: bool,
 }
 
-/// The result of repeating a traceroute: per-hop aggregates over `runs` traces.
+/// Aggregated repeated traceroute.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RouteRepeat {
-    /// Number of traces aggregated.
+    /// Number of runs.
     pub runs: usize,
-    /// Per-hop aggregates in TTL order (the union of hops seen across runs).
+    /// Per-hop statistics.
     pub hops: Vec<RouteHopStats>,
 }
 
-/// Fold per-run hop lists into per-hop aggregates.
-///
-/// Pure, so unit-testable without a raw ICMP socket. A hop that answered in
-/// some runs and was lost in others counts toward `answered` with the
-/// latencies it produced; a hop never seen in a run is simply absent.
-///
-/// `answered` saturates at `u16::MAX` rather than wrapping: the CLI already
-/// rejects a `--count` above that (a wrap would silently report a fully
-/// answered hop as "0 runs answered" — false 100% loss), and this public
-/// function applies the same guard for library callers who by-pass the CLI.
+/// Aggregate repeated traceroute runs per hop.
 #[must_use]
 pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
     let mut by_ttl: BTreeMap<u8, (u16, Vec<IpAddr>, Option<String>, LatencyStats)> = BTreeMap::new();
@@ -133,18 +109,11 @@ pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
     RouteRepeat { runs, hops }
 }
 
-/// Repeat a traceroute `count` times and aggregate the per-hop observations.
-///
-/// A single unstable hop (a flapping next-hop, a load-balanced router, BGP /
-/// MPLS churn) becomes visible instead of whichever address answered last.
-/// `count` is clamped to at least 1; `count == 1` yields the single-trace
-/// shape (one address per answered hop, no path-change signal).
+/// Run `count` traces and aggregate them per hop.
 ///
 /// # Errors
 ///
-/// Returns an error string when route diagnostics are unsupported on the
-/// platform or the raw ICMP socket cannot be opened (the same gating as
-/// [`traceroute`]).
+/// Returns a platform or socket error from the trace.
 pub fn traceroute_repeat(target: IpAddr, cfg: TracerouteConfig, count: usize) -> Result<RouteRepeat, String> {
     let mut runs = Vec::with_capacity(count.max(1));
     for _ in 0..count.max(1) {
@@ -153,12 +122,11 @@ pub fn traceroute_repeat(target: IpAddr, cfg: TracerouteConfig, count: usize) ->
     Ok(aggregate_runs(&runs))
 }
 
-/// Perform a UDP/ICMP traceroute to `target`, returning per-hop observations.
+/// Trace the route to `target`.
 ///
 /// # Errors
 ///
-/// Returns an error string when route diagnostics are unsupported on the
-/// platform or the raw ICMP socket cannot be opened.
+/// Returns a platform or socket error, or an unsupported-platform message.
 pub fn traceroute(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop>, String> {
     #[cfg(target_os = "linux")]
     {
@@ -177,10 +145,9 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
         return Err("route diagnostics are currently IPv4-only on Linux".to_string());
     };
 
-    // RAII guard so the raw ICMP socket is closed even on early-return error
-    // paths (bind/set_ttl failures), not just on the happy path.
     let icmp_fd = open_icmp_socket()?;
     let mut hops = Vec::new();
+    let mut recv_buf = [0u8; ICMP_RECV_BUFFER];
 
     for ttl in 1..=cfg.max_hops {
         let mut terminal_reply = false;
@@ -193,16 +160,10 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
         };
 
         for probe in 0..cfg.probes_per_hop {
-            // Bind a fresh UDP socket per probe; its local port is embedded in
-            // the ICMP echo so replies can be matched to the right probe.
             let udp = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)) {
                 Ok(u) => u,
                 Err(e) => return Err(format!("failed to bind UDP probe socket: {e}")),
             };
-            // The local port is embedded in each probe so ICMP replies can be
-            // matched back; if it cannot be read (a just-bound socket going
-            // half-dead) the match below could never succeed, so fail loudly
-            // instead of silently losing every hop with `map_or(0, ..)`.
             let local_port = match udp.local_addr() {
                 Ok(a) => a.port(),
                 Err(e) => return Err(format!("failed to read UDP probe socket port: {e}")),
@@ -211,56 +172,36 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
                 return Err(format!("failed to set TTL {ttl}: {e}"));
             }
             let probe_dest = SocketAddr::new(target, 33_434 + u16::from(probe));
-            // A failed send is a local transport error (e.g. the socket went
-            // dead), not "the hop timed out": fail loudly so the run does not
-            // spin the full per-hop timeout on a probe that never left.
-            if let Err(e) = udp.send_to(&[0u8; 8], probe_dest) {
+            let probe_payload = next_probe_payload();
+            if let Err(e) = udp.send_to(&probe_payload, probe_dest) {
                 return Err(format!("failed to send traceroute probe to {probe_dest}: {e}"));
             }
 
-            // Read ICMP replies until we match this probe, or time out. A
-            // library caller can pass a huge `Duration`; clamp an unrepresentable
-            // deadline to one year instead of panicking in `Instant::add`.
             let start = std::time::Instant::now();
             let deadline = start
                 .checked_add(cfg.timeout)
                 .unwrap_or_else(|| start + Duration::from_hours(365 * 24));
-            let mut buf = [0u8; 512];
             while std::time::Instant::now() < deadline {
-                match recv_icmp(icmp_fd.0, &mut buf, deadline) {
+                match recv_icmp(icmp_fd.0, &mut recv_buf, deadline) {
                     Ok(None) => break, // timeout
                     Ok(Some((src, reply))) => {
-                        if reply.src_port == local_port
-                            && reply.dst_port == probe_dest.port()
-                            && reply.quoted_dst == target_v4
-                        {
+                        if icmp_reply_matches(&reply, target_v4, local_port, probe_dest.port(), probe_payload) {
                             hop.addr = Some(src);
                             hop.rtt_ms = Some(start.elapsed().as_millis() as u64);
                             hop.lost = false;
-                            terminal_reply = reply.icmp_type == 3 || src == target;
+                            terminal_reply = is_terminal_icmp_reply(&reply, src, target_v4);
                             break;
                         }
                     }
-                    // A persistent receive error (e.g. a descriptor/socket
-                    // failure) is a local transport error, not a lost hop:
-                    // propagating it stops the caller from busy-spinning on
-                    // the error until the per-probe deadline expires.
                     Err(e) => return Err(format!("failed to receive ICMP reply: {e}")),
                 }
             }
-            // The hop answered: sending the remaining probes is wasted work —
-            // routers commonly rate-limit TTL-exceeded replies, so the extra
-            // probes would each spin the full timeout for no new information.
             if !hop.lost {
                 break;
             }
         }
 
         hops.push(hop);
-        // Stop once the destination (or a router) returned destination
-        // unreachable, or the destination itself answered a probe. Without
-        // this, a type-3 reply would be recorded as an ordinary hop and the
-        // trace would continue to `max_hops` even though it already ended.
         if terminal_reply {
             break;
         }
@@ -269,36 +210,32 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
     Ok(hops)
 }
 
-/// Owns a raw socket fd and closes it on drop (RAII).
 #[cfg(target_os = "linux")]
 struct RawSocket(i32);
 
 #[cfg(target_os = "linux")]
 impl Drop for RawSocket {
     fn drop(&mut self) {
-        // SAFETY: `RawSocket` uniquely owns this descriptor and no other code
-        // closes it after construction.
+        // SAFETY: `self.0` is an open raw-socket descriptor owned by this RAII guard.
         unsafe {
             libc::close(self.0);
         }
     }
 }
 
-/// Open a raw ICMP socket with a short receive timeout per read.
 #[cfg(target_os = "linux")]
 fn open_icmp_socket() -> Result<RawSocket, String> {
-    use libc::{AF_INET, IPPROTO_ICMP, SOCK_RAW, socket};
+    use libc::{AF_INET, IPPROTO_ICMP, socket};
     use std::io;
 
-    // SAFETY: plain FFI call with valid constants; no pointers are involved.
-    let fd = unsafe { socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) };
+    // SAFETY: `socket` takes no pointers and the constants are valid for an ICMP socket.
+    let fd = unsafe { socket(AF_INET, ICMP_SOCKET_TYPE, IPPROTO_ICMP) };
     if fd < 0 {
         return Err(format!(
             "failed to open raw ICMP socket (requires root/CAP_NET_RAW): {}",
             io::Error::last_os_error()
         ));
     }
-    // Wrap immediately so every error path below drops (closes) the fd.
     let socket = RawSocket(fd);
     if let Err(e) = set_icmp_recv_timeout(socket.0, Duration::from_millis(100)) {
         return Err(format!("failed to configure raw ICMP socket receive timeout: {e}"));
@@ -306,23 +243,16 @@ fn open_icmp_socket() -> Result<RawSocket, String> {
     Ok(socket)
 }
 
-/// Apply a receive timeout to the raw ICMP socket. `recv_icmp` refreshes this
-/// to the remaining probe deadline before every read, so a short `--timeout`
-/// (or the tail of a longer one) is honored instead of waiting a fixed 100 ms.
 #[cfg(target_os = "linux")]
 fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
     use libc::{SO_RCVTIMEO, SOL_SOCKET, setsockopt, timeval};
 
-    // A zero `timeval` means "wait forever" to `SO_RCVTIMEO`; the remaining
-    // probe deadline can be sub-microsecond near the end of a 1 ms timeout,
-    // which would otherwise turn a bounded receive into an indefinite block.
     let timeout = timeout.max(Duration::from_micros(1));
     let tv = timeval {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_usec: timeout.subsec_micros() as libc::suseconds_t,
     };
-    // SAFETY: `fd` is a live socket descriptor, `tv` is a valid initialized
-    // `timeval`, and the pointed-to size matches `sizeof(timeval)`.
+    // SAFETY: `tv` is a valid `timeval` and the pointer/length match `SO_RCVTIMEO`.
     let rc = unsafe {
         setsockopt(
             fd,
@@ -338,12 +268,9 @@ fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Receive one ICMP reply, returning `(source_ip, decoded_reply)` or `None` on
-/// timeout. Returns the source IP directly from the socket address.
 #[cfg(target_os = "linux")]
 fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::Result<Option<(IpAddr, IcmpReply)>> {
-    // SAFETY: all-zero is a valid initialized basis for the C `sockaddr_in`
-    // output structure that `recvfrom` fills in below.
+    // SAFETY: `sockaddr_in` is plain-old-data and valid when zero-initialized.
     let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut addr_len: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     loop {
@@ -351,13 +278,8 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
         if now >= deadline {
             return Ok(None);
         }
-        // Bind each receive to the remaining probe deadline (the OS will block
-        // at most that long), instead of a fixed 100 ms poll that overshot
-        // short timeouts and the deadline tail.
         set_icmp_recv_timeout(fd, deadline.saturating_duration_since(now))?;
-        // SAFETY: `fd` is live, `buf` is a valid writable slice for its full
-        // length, and `addr`/`addr_len` are valid out-pointers with matching
-        // socket-address storage and size.
+        // SAFETY: `buf` and `addr` are live for the call; lengths match their sizes.
         let n = unsafe {
             libc::recvfrom(
                 fd,
@@ -369,22 +291,22 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
             )
         };
         if n > 0 {
-            let src_ip_raw = u32::from_be(addr.sin_addr.s_addr);
-            let src = IpAddr::V4(Ipv4Addr::from(src_ip_raw));
+            let Some(src) = decode_icmp_source(&addr, addr_len) else {
+                continue;
+            };
             if let Some(reply) = parse_icmp_reply(buf, n as usize) {
                 return Ok(Some((src, reply)));
             }
             continue;
         }
+        if n == 0 {
+            continue;
+        }
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut {
-            // The timeout was the remaining deadline (or an early wakeup):
-            // the loop start decides whether the probe is actually expired.
             continue;
         }
         if err.kind() == std::io::ErrorKind::Interrupted {
-            // A signal interrupted the blocking receive; retry until the
-            // probe deadline instead of surfacing a spurious local error.
             continue;
         }
         if std::time::Instant::now() >= deadline {
@@ -394,7 +316,31 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
     }
 }
 
-/// Decoded ICMP error quoting one of our IPv4/UDP probes.
+#[cfg(target_os = "linux")]
+const ICMP_RECV_BUFFER: usize = 2048;
+
+#[cfg(target_os = "linux")]
+const ICMP_SOCKET_TYPE: libc::c_int = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
+
+#[cfg(target_os = "linux")]
+static NEXT_PROBE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+fn next_probe_payload() -> [u8; 8] {
+    let sequence = NEXT_PROBE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (sequence ^ (u64::from(std::process::id()) << 32)).to_be_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn decode_icmp_source(addr: &libc::sockaddr_in, addr_len: libc::socklen_t) -> Option<IpAddr> {
+    if addr.sin_family != libc::AF_INET as libc::sa_family_t
+        || addr_len < std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+    {
+        return None;
+    }
+    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr))))
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IcmpReply {
@@ -403,14 +349,24 @@ struct IcmpReply {
     src_port: u16,
     dst_port: u16,
     quoted_dst: Ipv4Addr,
+    payload: Option<[u8; 8]>,
 }
 
-/// Parse an ICMP error and return its type/code plus the quoted UDP endpoints
-/// and destination address.
-///
-/// Layout: `outer IP header` + `ICMP header (8)` + `offending IP header` + `UDP`.
 #[cfg(target_os = "linux")]
-const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
+fn is_terminal_icmp_reply(reply: &IcmpReply, src: IpAddr, target: Ipv4Addr) -> bool {
+    src == IpAddr::V4(target) || (reply.icmp_type == 3 && reply.icmp_code == 3)
+}
+
+#[cfg(target_os = "linux")]
+fn icmp_reply_matches(reply: &IcmpReply, target: Ipv4Addr, local_port: u16, dst_port: u16, payload: [u8; 8]) -> bool {
+    reply.src_port == local_port
+        && reply.dst_port == dst_port
+        && reply.quoted_dst == target
+        && reply.payload.is_none_or(|quoted| quoted == payload)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
     if len < 28 || len > buf.len() {
         return None;
     }
@@ -420,8 +376,6 @@ const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
     }
     let icmp_type = buf[outer_ihl];
     let icmp_code = buf[outer_ihl + 1];
-    // Time-exceeded (11) and destination-unreachable (3) echo the offending
-    // datagram; anything else (e.g. echo-reply) we ignore.
     if icmp_type != 11 && icmp_type != 3 {
         return None;
     }
@@ -429,13 +383,6 @@ const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
     if inner_start + 20 > len {
         return None;
     }
-    // The quoted datagram must be our own IPv4/UDP probe packet for the
-    // "UDP source port" to be meaningful: the raw ICMP socket receives *all*
-    // ICMP for the machine, and an unrelated reply quoting a non-UDP or
-    // malformed packet could carry a coincidental two-byte "port" that the
-    // hop's port-match loop would attribute to a live probe (route.rs:219).
-    // `buf[inner_start] >> 4` is the inner IP version, `buf[inner_start + 9]`
-    // the inner protocol (UDP = 17).
     if buf[inner_start] >> 4 != 4 || buf[inner_start + 9] != 17 {
         return None;
     }
@@ -444,7 +391,7 @@ const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
         return None;
     }
     let udp_start = inner_start + inner_ihl;
-    if udp_start + 4 > len {
+    if udp_start + 8 > len {
         return None;
     }
     let quoted_dst = Ipv4Addr::new(
@@ -455,27 +402,32 @@ const fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
     );
     let src_port = u16::from_be_bytes([buf[udp_start], buf[udp_start + 1]]);
     let dst_port = u16::from_be_bytes([buf[udp_start + 2], buf[udp_start + 3]]);
+    let payload = if len >= udp_start + 16 {
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&buf[udp_start + 8..udp_start + 16]);
+        Some(value)
+    } else {
+        None
+    };
     Some(IcmpReply {
         icmp_type,
         icmp_code,
         src_port,
         dst_port,
         quoted_dst,
+        payload,
     })
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::RouteHop;
-    use super::aggregate_runs;
-    use super::parse_icmp_reply;
+    use super::{
+        ICMP_RECV_BUFFER, ICMP_SOCKET_TYPE, IcmpReply, RouteHop, aggregate_runs, decode_icmp_source,
+        icmp_reply_matches, is_terminal_icmp_reply, next_probe_payload, parse_icmp_reply,
+    };
 
     #[test]
     fn aggregate_runs_saturates_answered_at_u16_max() {
-        // More answered runs than `u16::MAX` (the CLI rejects such a --count,
-        // but the public library fn is callable directly): `answered` must
-        // saturate, not wrap — a wrap would report a fully-answered hop as
-        // "0 runs answered" (false 100% loss in the human/--strict verdict).
         let answered = u16::MAX as usize + 2;
         let mut runs = Vec::with_capacity(answered);
         for _ in 0..answered {
@@ -494,19 +446,13 @@ mod tests {
 
     fn build_icmp_time_exceeded(inner_udp_src: u16) -> Vec<u8> {
         let mut p = Vec::new();
-        // Outer IP header (IHL=5 => 20 bytes).
         p.push(0x45); // version 4, IHL 5
         p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        // ICMP: type 11 (time exceeded), code 0, then 6 unused bytes.
         p.push(11);
         p.push(0);
         p.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        // Inner IP header (IHL=5): version 4, protocol 17 (UDP) — the fields
-        // the parser validates before trusting the quoted UDP source port
-        // (version nibble at offset 0, protocol at offset 9).
         p.push(0x45);
         p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        // Inner UDP header: src port, dst port, len, checksum.
         p.extend_from_slice(&inner_udp_src.to_be_bytes());
         p.extend_from_slice(&[0x82, 0x9a, 0, 8, 0, 0]);
         p
@@ -521,16 +467,105 @@ mod tests {
             (11, 0, 0x1234, 0x829a)
         );
         assert_eq!(reply.quoted_dst, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(reply.payload, None, "UDP-header-only quote has no payload");
         assert_eq!(parse_icmp_reply(&p[..20], p.len()), None, "len must not exceed buffer");
     }
 
     #[test]
+    fn parses_quoted_payload_and_matches_by_nonce() {
+        let mut p = build_icmp_time_exceeded(0x1234);
+        let nonce = *b"nonce-01";
+        p.extend_from_slice(&nonce);
+        let reply = parse_icmp_reply(&p, p.len()).expect("valid reply");
+        assert_eq!(reply.payload, Some(nonce));
+        let target = std::net::Ipv4Addr::UNSPECIFIED;
+        assert!(icmp_reply_matches(&reply, target, 0x1234, 0x829a, nonce,));
+        assert!(
+            !icmp_reply_matches(&reply, target, 0x1234, 0x829a, *b"other-01"),
+            "a wrong nonce must never match"
+        );
+        assert!(
+            !icmp_reply_matches(&reply, target, 0x1111, 0x829a, nonce),
+            "a wrong local port must never match"
+        );
+        assert!(
+            !icmp_reply_matches(&reply, std::net::Ipv4Addr::new(192, 0, 2, 7), 0x1234, 0x829a, nonce),
+            "a mismatched quoted destination must never match"
+        );
+        let minimal = build_icmp_time_exceeded(0x1234);
+        let no_payload = parse_icmp_reply(&minimal, minimal.len()).expect("header quote");
+        assert!(
+            icmp_reply_matches(&no_payload, target, 0x1234, 0x829a, nonce),
+            "minimal quotes without payload remain matchable by ports"
+        );
+    }
+
+    #[test]
+    fn terminal_icmp_requires_destination_or_port_unreachable() {
+        let target = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        let router: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let reply = |icmp_type, icmp_code| IcmpReply {
+            icmp_type,
+            icmp_code,
+            src_port: 1,
+            dst_port: 2,
+            quoted_dst: target,
+            payload: None,
+        };
+        assert!(is_terminal_icmp_reply(&reply(3, 3), router, target));
+        assert!(!is_terminal_icmp_reply(&reply(3, 4), router, target));
+        assert!(!is_terminal_icmp_reply(&reply(3, 9), router, target));
+        assert!(!is_terminal_icmp_reply(&reply(11, 0), router, target));
+        assert!(is_terminal_icmp_reply(&reply(3, 4), target.into(), target));
+        assert!(is_terminal_icmp_reply(&reply(11, 0), target.into(), target));
+    }
+
+    #[test]
+    fn source_address_validation_rejects_bad_family_and_short_length() {
+        // SAFETY: `sockaddr_in` is plain-old-data and valid when zero-initialized.
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::new(192, 0, 2, 5)).to_be();
+        let full = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(
+            decode_icmp_source(&addr, full),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 5)))
+        );
+        assert_eq!(decode_icmp_source(&addr, full - 1), None);
+        addr.sin_family = libc::AF_INET6 as libc::sa_family_t;
+        assert_eq!(decode_icmp_source(&addr, full), None);
+    }
+
+    #[test]
+    fn socket_flags_nonzero_nonces_and_recv_buffer_are_hardened() {
+        assert_ne!(ICMP_SOCKET_TYPE & libc::SOCK_CLOEXEC, 0);
+        assert_ne!(next_probe_payload(), next_probe_payload());
+        const {
+            assert!(ICMP_RECV_BUFFER >= 1500);
+        }
+    }
+
+    #[test]
+    fn parses_outer_ip_options_and_a_large_quote() {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&[0x46, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&[0, 0, 0, 0]);
+        packet.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+        packet.push(0x45);
+        packet.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let local = 0x1234u16.to_be_bytes();
+        let remote = 0x829au16.to_be_bytes();
+        packet.extend_from_slice(&local);
+        packet.extend_from_slice(&remote);
+        packet.extend_from_slice(&[0, 16, 0, 0]);
+        packet.extend_from_slice(b"nonce-02");
+        let reply = parse_icmp_reply(&packet, packet.len()).expect("IP options parsed");
+        assert_eq!(reply.icmp_type, 11);
+        assert_eq!(reply.payload, Some(*b"nonce-02"));
+    }
+
+    #[test]
     fn parses_destination_unreachable_as_the_final_hop_reply() {
-        // ICMP type 3 (destination unreachable — the port-unreachable reply
-        // the proxied destination sends) is the branch that terminates the
-        // trace at the final hop (route.rs:226 comment). It must parse like a
-        // time-exceeded hop, carrying the same inner UDP source port, with the
-        // type surfaced so the traceroute recognizes the end.
         let mut p = build_icmp_time_exceeded(0x1234);
         p[20] = 3; // type: destination unreachable
         let reply = parse_icmp_reply(&p, p.len()).expect("destination unreachable");
@@ -544,18 +579,12 @@ mod tests {
         let mut p = build_icmp_time_exceeded(0x1234);
         p[20] = 0; // echo reply
         assert_eq!(parse_icmp_reply(&p, p.len()), None);
-        // A redirect (type 5) also carries no offending datagram to act on.
         p[20] = 5;
         assert_eq!(parse_icmp_reply(&p, p.len()), None);
     }
 
     #[test]
     fn rejects_quoted_datagrams_that_are_not_ipv4_udp() {
-        // The quoted datagram must be IPv4 carrying UDP; a reply quoting a
-        // non-UDP protocol (e.g. ICMP, protocol 1) or a non-IPv4 packet must
-        // not be read for a "UDP source port" (a coincidental two bytes of an
-        // unrelated packet must never be attributed to a live probe). Inner
-        // IP starts at index 28: version nibble at 28, protocol at 37.
         let mut no_udp = build_icmp_time_exceeded(0x1234);
         no_udp[37] = 1; // inner protocol: ICMP instead of UDP
         assert_eq!(parse_icmp_reply(&no_udp, no_udp.len()), None);
@@ -572,9 +601,6 @@ mod tests {
 
     #[test]
     fn rejects_zero_header_lengths() {
-        // An outer IHL of 0 would index the ICMP type from the IP header; an
-        // inner IHL of 0 would read the UDP "source port" from the inner IP
-        // header bytes. Both are malformed and must be rejected.
         let mut outer = build_icmp_time_exceeded(0x1234);
         outer[0] = 0x40; // outer IHL 0
         assert_eq!(parse_icmp_reply(&outer, outer.len()), None);
@@ -582,6 +608,24 @@ mod tests {
         let mut inner = build_icmp_time_exceeded(0x1234);
         inner[28] = 0x40; // inner IHL 0
         assert_eq!(parse_icmp_reply(&inner, inner.len()), None);
+    }
+
+    #[test]
+    fn parse_icmp_reply_survives_arbitrary_fuzz_inputs() {
+        let mut state = 0xA076_1D64_78BD_642Fu64;
+        for _ in 0..4000 {
+            let mut next = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state >> 32
+            };
+            let len = (next() % 256) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let reported = if len == 0 { 0 } else { (next() as usize) % (len + 8) };
+            let _ = parse_icmp_reply(&bytes, reported);
+            let _ = parse_icmp_reply(&bytes, len);
+        }
     }
 }
 
@@ -643,7 +687,6 @@ mod repeat_tests {
 
     #[test]
     fn lost_hops_count_answered_and_stay_empty() {
-        // Hop 1 answered in run 1 but was lost in run 2; hop 2 was lost in both.
         let runs = vec![
             vec![hop(1, Some("192.0.2.1"), Some(3), false), hop(2, None, None, true)],
             vec![hop(1, None, None, true), hop(2, None, None, true)],
@@ -661,7 +704,6 @@ mod repeat_tests {
 
     #[test]
     fn runs_with_different_hop_sets_union_by_ttl() {
-        // Run 1 terminated at hop 2 (destination answered); run 2 saw hop 1 only.
         let runs = vec![
             vec![
                 hop(1, Some("192.0.2.1"), Some(2), false),

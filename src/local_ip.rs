@@ -27,7 +27,9 @@ pub enum IpToolsError {
 ///
 /// # Examples
 ///
-/// ```
+/// Requires a local network interface at runtime; compile-tested only.
+///
+/// ```no_run
 /// # use ip_tools::get_local_ip;
 /// let ip = get_local_ip().expect("a network interface should exist");
 /// println!("local IP: {ip}");
@@ -45,7 +47,9 @@ pub fn get_local_ip() -> Result<IpAddr, IpToolsError> {
 ///
 /// # Examples
 ///
-/// ```
+/// Requires local network interfaces at runtime; compile-tested only.
+///
+/// ```no_run
 /// # use ip_tools::list_net_ifs;
 /// for (name, ip) in list_net_ifs().expect("interfaces should be listable") {
 ///     println!("{name}: {ip}");

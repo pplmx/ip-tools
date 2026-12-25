@@ -1,5 +1,11 @@
 name: Security audit
 
+permissions:
+    contents: read
+
+env:
+    RUSTUP_TOOLCHAIN: stable
+
 on:
     schedule:
         # Runs at 00:00 UTC everyday
@@ -20,6 +26,6 @@ jobs:
                 uses: dtolnay/rust-toolchain@stable
             -   uses: Swatinem/rust-cache@v2
             -   name: Install cargo-audit
-                run: cargo install cargo-audit
+                uses: taiki-e/install-action@cargo-audit
             -   name: Run security audit
                 run: cargo audit

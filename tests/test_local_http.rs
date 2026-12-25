@@ -6,6 +6,7 @@
 #![cfg(feature = "test-server")]
 
 use assert_cmd::Command;
+use ip_tools::diagnostics::{DiagnosticInput, diagnose};
 use ip_tools::http;
 use ip_tools::http2;
 use ip_tools::http3;
@@ -473,11 +474,50 @@ async fn default_verification_rejects_self_signed_but_insecure_accepts() {
             .is_some_and(|e| matches!(e.kind, ip_tools::FailureKind::Certificate)),
         "expected a certificate failure: {rejected:?}"
     );
+    let rejected_cert = rejected
+        .certificate
+        .as_ref()
+        .expect("validation failure must still capture the leaf certificate");
+    assert!(
+        rejected_cert.sans.iter().any(|s| s == "localhost"),
+        "captured certificate must carry the fixture SANs: {rejected_cert:?}"
+    );
 
     // ...while the `--insecure` path skips validation and completes.
     let accepted = tls::probe_insecure(fixture.tcp_addr(), "localhost", timeout()).await;
     assert!(accepted.success, "insecure tls probe should succeed: {accepted:?}");
     assert_eq!(accepted.version.as_deref(), Some("TLSv1.3"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validating_mode_captures_certificate_for_wrong_hostname() {
+    let fixture = FixtureServer::start().await;
+    let obs = tls::probe_with_roots(fixture.tcp_addr(), "wrong.example", timeout(), &fixture.roots).await;
+    assert!(!obs.success, "name mismatch must fail validation: {obs:?}");
+    assert_eq!(
+        obs.failure.as_ref().map(|e| e.kind),
+        Some(ip_tools::FailureKind::Certificate)
+    );
+    let cert = obs
+        .certificate
+        .as_ref()
+        .expect("failed validation must still capture the peer certificate");
+    assert!(cert.sans.iter().any(|s| s == "localhost"), "{cert:?}");
+
+    let input = DiagnosticInput {
+        hostname: "wrong.example",
+        dns: &[],
+        tcp: &[],
+        tls: std::slice::from_ref(&obs),
+        http: &[],
+        probes: &[],
+    };
+    let out = diagnose(&input);
+    assert!(
+        out.iter()
+            .any(|d| d.category == ip_tools::DiagnosticCategory::Certificate && d.summary.contains("does not cover")),
+        "certificate coverage rule must see the captured cert: {out:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -929,24 +969,140 @@ async fn http3_probe_times_out_when_server_never_responds() {
     );
 }
 
-/// A protocol-layer failure after the TLS handshake succeeds must retain the
+/// Malformed request targets are rejected at the library boundary before any
+/// network I/O, so a caller cannot rewrite the URI authority or waste a
+/// handshake on a request that can never be sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_plain_invalid_host_fails_before_network_io() {
+    let fixture = FixtureServer::start().await;
+    let obs = http::probe_plain(fixture.plain_addr(), "bad host", "GET", "/", &[], None, timeout()).await;
+    let failure = obs.failure.as_ref().expect("invalid host authority must fail");
+    assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{obs:?}");
+    assert!(
+        obs.status.is_none() && obs.body_bytes.is_none(),
+        "no request may be sent: {obs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_invalid_request_targets_fail_before_network_io() {
+    let fixture = FixtureServer::start().await;
+    for (label, obs) in [
+        (
+            "h1",
+            http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/a<b>", &[], None, timeout()).await,
+        ),
+        (
+            "h2",
+            http2::probe_insecure(fixture.tcp_addr(), "localhost", "GET", "/a<b>", &[], None, timeout()).await,
+        ),
+        (
+            "h3",
+            http3::probe_insecure(fixture.udp_addr(), "localhost", "GET", "/a<b>", &[], None, timeout()).await,
+        ),
+    ] {
+        let failure = obs
+            .failure
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} must fail: {obs:?}"));
+        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{label}: {obs:?}");
+        assert!(
+            obs.tls.is_none(),
+            "{label} must fail before opening a connection: {obs:?}"
+        );
+    }
+    for (label, obs) in [
+        (
+            "h1",
+            http::probe_insecure(
+                fixture.tcp_addr(),
+                "localhost",
+                "GET",
+                "/",
+                &[("host", "bad host")],
+                None,
+                timeout(),
+            )
+            .await,
+        ),
+        (
+            "h2",
+            http2::probe_insecure(
+                fixture.tcp_addr(),
+                "localhost",
+                "GET",
+                "/",
+                &[("host", "bad host")],
+                None,
+                timeout(),
+            )
+            .await,
+        ),
+        (
+            "h3",
+            http3::probe_insecure(
+                fixture.udp_addr(),
+                "localhost",
+                "GET",
+                "/",
+                &[("host", "bad host")],
+                None,
+                timeout(),
+            )
+            .await,
+        ),
+    ] {
+        let failure = obs
+            .failure
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} must fail: {obs:?}"));
+        assert_eq!(failure.kind, ip_tools::FailureKind::Protocol, "{label}: {obs:?}");
+        assert!(
+            obs.tls.is_none(),
+            "{label} invalid Host must fail before network I/O: {obs:?}"
+        );
+    }
+}
+
+/// An incomplete exchange after the TLS handshake succeeds must retain the
 /// completed handshake evidence on the observation.
 #[tokio::test(flavor = "multi_thread")]
-async fn http_protocol_failure_retains_completed_tls_evidence() {
+async fn http_incomplete_response_retains_completed_tls_evidence() {
     let fixture = FixtureServer::start().await;
-    let path = "/a<b>"; // rejected by the URI builder after the transport handshake
+    let stall = Duration::from_millis(400);
 
-    let h1 = http::probe_insecure(fixture.tcp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
-    assert!(h1.failure.is_some(), "h1 malformed path must fail: {h1:?}");
-    assert!(h1.tls.is_some(), "h1 HTTP-layer failure must keep TLS evidence: {h1:?}");
+    let h1 = http::probe_insecure(fixture.tcp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    assert_eq!(h1.status, Some(200), "h1 head evidence should be retained: {h1:?}");
+    assert!(
+        h1.body_bytes.is_none(),
+        "h1 stalled body must not look complete: {h1:?}"
+    );
+    assert!(
+        h1.tls.is_some(),
+        "h1 incomplete response must keep TLS evidence: {h1:?}"
+    );
 
-    let h2 = http2::probe_insecure(fixture.tcp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
-    assert!(h2.failure.is_some(), "h2 malformed path must fail: {h2:?}");
-    assert!(h2.tls.is_some(), "h2 HTTP-layer failure must keep TLS evidence: {h2:?}");
+    let h2 = http2::probe_insecure(fixture.tcp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    assert_eq!(h2.status, Some(200), "h2 head evidence should be retained: {h2:?}");
+    assert!(
+        h2.body_bytes.is_none(),
+        "h2 stalled body must not look complete: {h2:?}"
+    );
+    assert!(
+        h2.tls.is_some(),
+        "h2 incomplete response must keep TLS evidence: {h2:?}"
+    );
 
-    let h3 = http3::probe_insecure(fixture.udp_addr(), "localhost", "GET", path, &[], None, timeout()).await;
-    assert!(h3.failure.is_some(), "h3 malformed path must fail: {h3:?}");
-    assert!(h3.tls.is_some(), "h3 HTTP-layer failure must keep TLS evidence: {h3:?}");
+    let h3 = http3::probe_insecure(fixture.udp_addr(), "stall.invalid", "GET", "/", &[], None, stall).await;
+    assert_eq!(h3.status, Some(200), "h3 head evidence should be retained: {h3:?}");
+    assert!(
+        h3.body_bytes.is_none(),
+        "h3 stalled body must not look complete: {h3:?}"
+    );
+    assert!(
+        h3.tls.is_some(),
+        "h3 incomplete response must keep TLS evidence: {h3:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1304,6 +1460,10 @@ fn http_cli_strict_counts_an_incomplete_body_as_failure() {
     assert!(
         stderr.contains("expectation violated") && stderr.contains("failed to complete"),
         "expectation violation must explain the incomplete probe: {stderr}"
+    );
+    assert!(
+        !stderr.contains("no response to assert on"),
+        "a headers-received stall must not claim there was no response: {stderr}"
     );
 }
 
@@ -1897,7 +2057,7 @@ fn dns_cli_csv_carries_record_ttl() {
     assert!(
         stdout.lines().next()
             == Some(
-                "host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl,records"
+                "host,resolver,record_type,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,failures,failure_counts,ttl,records,failure_kind,failure_message"
             ),
         "CSV header should include ttl and records: {stdout}"
     );
@@ -2499,7 +2659,9 @@ fn dns_cli_doh_reports_nodata_as_an_empty_success() {
         .expect("run dns --doh --json against a NODATA endpoint");
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
-    let rows = value.as_array().expect("dns JSON array");
+    let rows = value["targets"][0]["observations"]
+        .as_array()
+        .expect("dns observations");
     let doh = rows
         .iter()
         .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
@@ -2570,7 +2732,9 @@ fn dns_cli_doh_distinguishes_a_cname_only_answer_from_nodata() {
         .expect("run dns --doh against a CNAME-only endpoint --json");
     assert!(out.status.success());
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
-    let rows = value.as_array().expect("dns JSON array");
+    let rows = value["targets"][0]["observations"]
+        .as_array()
+        .expect("dns observations");
     let doh = rows
         .iter()
         .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
@@ -2637,7 +2801,9 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
         .output()
         .expect("run dns --doh NXDOMAIN --json");
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("dns JSON output");
-    let rows = value.as_array().expect("dns JSON array");
+    let rows = value["targets"][0]["observations"]
+        .as_array()
+        .expect("dns observations");
     let doh = rows
         .iter()
         .find(|row| row["resolver"].as_str() == Some(endpoint.as_str()) && row["record_type"] == "A")
@@ -2652,14 +2818,11 @@ fn dns_cli_doh_reports_nxdomain_as_a_failure_observation() {
 
 #[test]
 fn dns_cli_doh_escapes_control_bytes_in_wire_decoded_names() {
-    // MEDIUM-3: the hand-rolled wire decoder (`read_name`) passes a raw byte
-    // through `from_utf8_lossy`, so a DoH answer placing an ANSI ESC in a
-    // CNAME label would previously render as a live terminal sequence in the
-    // human report and land un-escaped in the CSV records cell (a spreadsheet
-    // would split the row). The hickory-backed `--server`/system path already
-    // presented such bytes octal-escaped, so the identical answer differed in
-    // safety by resolver path. This pins the DoH wire path to the same
-    // `\033`-style spelling (no raw ESC anywhere in human/CSV/JSON output).
+    // A DoH answer placing an ANSI ESC in a CNAME label must still render
+    // safely in human/CSV/JSON output (no raw ESC anywhere). The wire path
+    // keeps the raw label bytes for `DnsRecord`'s shared Display escaping,
+    // which spells the ESC in `\033` octal form while the hickory resolver
+    // path additionally backslash-escapes printable hostname-unsafe bytes.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2815,7 +2978,7 @@ fn dns_cli_multiple_targets_render_each_and_emit_json_array() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dns --json must parse");
-    let reports = parsed.as_array().expect(">1 target must yield a JSON array");
+    let reports = parsed["targets"].as_array().expect("targets array");
     assert_eq!(reports.len(), 2, "expected 2 reports: {stdout}");
     let targets: Vec<&str> = reports
         .iter()
@@ -2844,7 +3007,7 @@ fn dns_cli_concurrency_parallelizes_and_preserves_target_order() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dns --json must parse");
-    let reports = parsed.as_array().expect(">1 target must yield a JSON array");
+    let reports = parsed["targets"].as_array().expect("targets array");
     assert_eq!(reports.len(), 2, "expected 2 reports: {stdout}");
     let targets: Vec<&str> = reports
         .iter()
@@ -2894,7 +3057,7 @@ fn dns_cli_csv_export_renders_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,resolver,record_type,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,failures,ttl,records"
+            "host,resolver,record_type,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,failures,failure_counts,ttl,records,failure_kind,failure_message"
         ),
         "CSV header: {stdout}"
     );
@@ -2990,7 +3153,7 @@ fn tcp_cli_multiple_targets_produce_per_target_array() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("tcp --json must parse");
-    let reports = parsed.as_array().expect(">1 target must yield a JSON array");
+    let reports = parsed["targets"].as_array().expect("targets array");
     assert_eq!(reports.len(), 2, "expected 2 reports: {stdout}");
     let targets: Vec<&str> = reports
         .iter()
@@ -3280,7 +3443,7 @@ fn probe_cli_csv_export_renders_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,destination,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,jitter_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms,failures,statuses"
+            "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses"
         ),
         "CSV header: {stdout}"
     );
@@ -3296,9 +3459,11 @@ fn probe_cli_csv_export_renders_rows() {
     assert!(
         stdout.lines().any(|l| {
             let cols: Vec<&str> = l.split(',').collect();
-            cols.len() == 13
-                && cols.get(8).is_some_and(|c| c.is_empty())
-                && cols.get(9..11).is_some_and(|c| c.iter().all(|v| v.is_empty()))
+            cols.len() == 23
+                && cols.get(12..20).is_some_and(|c| c.iter().all(|v| v.is_empty()))
+                && cols.get(20) == Some(&"0")
+                && cols.get(21) == Some(&"")
+                && cols.get(22) == Some(&"")
         }),
         "transport repeat row should leave the ttfb cells empty: {stdout}"
     );
@@ -3346,20 +3511,21 @@ fn probe_http_csv_export_includes_statuses() {
     // (TTFB) columns — a stability sweep in a spreadsheet needs the
     // slow-to-respond signal separate from total latency.
     assert!(
-        stdout.contains("ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms"),
+        stdout.contains("ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms"),
         "the probe HTTP CSV header must carry the TTFB columns: {stdout}"
     );
-    // A data row must have 13 columns (header parity: ...jitter_ms,
-    // ttfb_p50/95/max_ms, failures, statuses) and end `...,0,200x3` with the
-    // three ttfb cells (9..11) populated.
+    // A data row has 23 columns and ends `...,0,,200x3` with populated TTFB
+    // cells (p50/p95/max) and an empty failure-count cell.
     assert!(
         stdout.lines().any(|l| {
             let cols: Vec<&str> = l.split(',').collect();
-            cols.len() == 13
+            cols.len() == 23
                 && cols.last() == Some(&"200x3")
-                && cols.get(8).is_some_and(|c| !c.is_empty())
-                && cols.get(9).is_some_and(|c| !c.is_empty())
-                && cols.get(10).is_some_and(|c| !c.is_empty())
+                && cols.get(20) == Some(&"0")
+                && cols.get(21) == Some(&"")
+                && cols.get(14).is_some_and(|c| !c.is_empty())
+                && cols.get(16).is_some_and(|c| !c.is_empty())
+                && cols.get(18).is_some_and(|c| !c.is_empty())
         }),
         "the HTTP repeat CSV row must carry non-empty ttfb cells: {stdout}"
     );
@@ -3662,7 +3828,7 @@ fn probe_json_status_counts_are_deterministic_on_tied_distributions() {
             String::from_utf8_lossy(&out.stderr)
         );
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("probe --json must parse");
-        doc[0]["status_counts"].clone()
+        doc["targets"][0]["results"][0]["status_counts"].clone()
     };
     let a = run(());
     let b = run(());
@@ -3699,7 +3865,7 @@ fn diagnose_json_probe_order_is_deterministic_across_runs() {
             String::from_utf8_lossy(&out.stderr)
         );
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("diagnose --json must parse");
-        let probes = doc["probes"].as_array().expect("probes array").clone();
+        let probes = doc["targets"][0]["probes"].as_array().expect("probes array").clone();
         let order: Vec<String> = probes
             .iter()
             .map(|p| p["destination"].as_str().expect("destination string").to_string())
@@ -3813,7 +3979,7 @@ fn http_cli_csv_export_renders_status_rows() {
     assert_eq!(
         lines.next(),
         Some(
-            "host,destination,protocol,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_after_utc,sans,covers,headers,body_snippet,failure,body_capped"
+            "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped"
         ),
         "CSV header: {stdout}"
     );
@@ -3862,7 +4028,7 @@ fn http_cli_csv_exposes_negotiated_tls_details() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            stdout.contains("version,cipher,alpn,subject,issuer,not_after_utc"),
+            stdout.contains("version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc"),
             "{cmd} --csv must carry the TLS header: {stdout}"
         );
         // The fixture negotiates TLS with a populated cipher and a cert whose
@@ -4298,7 +4464,7 @@ fn diagnose_cli_csv_export_renders_diagnosis_rows() {
         Some("host,severity,category,confidence,summary,evidence,possible_causes"),
         "CSV header: {stdout}"
     );
-    let some_row = lines.any(|l| l.starts_with("127.0.0.1,"));
+    let some_row = lines.any(|l| l.starts_with(&format!("{addr},")));
     assert!(some_row, "expected a per-host diagnosis row: {stdout}");
     // A verdict carries its evidence + possible causes (the "why") so a
     // spreadsheet sweep keeps the reasoning, e.g. the fixture's QUIC verdict.
@@ -4470,7 +4636,7 @@ fn diagnose_cli_multiple_targets_render_each_and_emit_json_array() {
         .expect("runtime");
     let fixture = rt.block_on(FixtureServer::start());
     let addr1 = fixture.tcp_addr().to_string();
-    let host1 = "127.0.0.1".to_string(); // report target has no port
+    let host1 = addr1.clone();
     let addr2 = "127.0.0.2".to_string();
     let host2 = "127.0.0.2".to_string();
 
@@ -4502,7 +4668,7 @@ fn diagnose_cli_multiple_targets_render_each_and_emit_json_array() {
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("diagnose --json must parse");
-    let reports = parsed.as_array().expect(">1 target must yield a JSON array");
+    let reports = parsed["targets"].as_array().expect("targets array");
     assert_eq!(reports.len(), 2, "expected 2 reports: {stdout}");
     let targets: Vec<&str> = reports
         .iter()
@@ -4554,11 +4720,11 @@ fn diagnose_multi_target_json_stays_array_when_one_target_is_unresolved() {
         "the error must name the unresolved target(s): {stderr}"
     );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("diagnose --json must parse");
-    let reports = parsed
+    let reports = parsed["targets"]
         .as_array()
         .expect("a >1 target invocation must stay a JSON array when one host is unresolved");
     assert_eq!(reports.len(), 1, "only the resolved host has a report: {parsed}");
-    assert_eq!(reports[0]["target"], "127.0.0.1");
+    assert_eq!(reports[0]["target"], addr);
 }
 
 #[test]
@@ -4573,7 +4739,7 @@ fn diagnose_multiple_targets_preserve_input_order_under_concurrency() {
         .expect("runtime");
     let fixture = rt.block_on(FixtureServer::start());
     let addr1 = fixture.tcp_addr().to_string();
-    let host1 = "127.0.0.1".to_string();
+    let host1 = addr1.clone();
     let addr2 = "127.0.0.2".to_string();
     let host2 = "127.0.0.2".to_string();
 
@@ -5206,7 +5372,7 @@ fn http3_json_reports_wire_sni_and_handshake_latency() {
         String::from_utf8_lossy(&out.stderr)
     );
     let as_value: serde_json::Value = serde_json::from_str(&stdout).expect("http3 JSON must parse");
-    let obs = &as_value[0];
+    let obs = &as_value["targets"][0]["results"][0];
     // The fixture cert is for `localhost`, so the negotiated SNI must be the
     // wire host (the bare IP/`localhost`), never a `[...]`-bracketed literal.
     let sni = obs["tls"]["sni"].as_str().expect("h3 JSON carries tls.sni");
@@ -5568,6 +5734,181 @@ fn probe_cli_expect_status_gates_the_http_repeat_distribution() {
         stderr.contains("302x4"),
         "the violation must show the offending status distribution: {stderr}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http1_205_without_content_length_is_bodyless() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 205 Reset Content\r\n\r\n")
+            .await
+            .expect("write 205");
+        // Keep the connection open: a close-delimited parser would stall here
+        // instead of treating 205 as bodyless.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let obs = tokio::time::timeout(
+        Duration::from_millis(900),
+        http::probe_plain(addr, "localhost", "GET", "/", &[], None, Duration::from_millis(800)),
+    )
+    .await
+    .expect("a legal 205 must not stall until the timeout");
+    assert_eq!(obs.status, Some(205), "{obs:?}");
+    assert_eq!(obs.body_bytes, Some(0), "{obs:?}");
+    assert!(obs.failure.is_none(), "205 must be a clean observation: {obs:?}");
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http1_transfer_encoding_header_is_not_forwarded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel(1);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .map_or(0, |r| r.unwrap_or(0));
+        let _ = sent_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await;
+    });
+    let obs = http::probe_plain(
+        addr,
+        "localhost",
+        "POST",
+        "/",
+        &[("transfer-encoding", "gzip")],
+        Some(b"hello"),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(obs.failure.is_none(), "probe must complete: {obs:?}");
+    let request = tokio::time::timeout(Duration::from_secs(3), sent_rx.recv())
+        .await
+        .expect("server should report request")
+        .expect("channel open");
+    assert!(
+        !request.to_ascii_lowercase().contains("transfer-encoding"),
+        "probing framing must not forward user transfer-encoding:\n{request}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn library_rejects_non_origin_path_and_bad_authority_before_network() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("listener addr");
+
+    for obs in [
+        http::probe_plain(addr, "localhost", "GET", "healthz", &[], None, timeout()).await,
+        http::probe_plain(addr, "localhost", "GET", "@evil/x", &[], None, timeout()).await,
+        http2::probe(addr, "localhost", "GET", "healthz", &[], None, timeout()).await,
+        http2::probe(addr, "localhost", "GET", "/", &[("host", "@evil")], None, timeout()).await,
+    ] {
+        assert_eq!(
+            obs.failure.as_ref().map(|e| e.kind),
+            Some(ip_tools::FailureKind::Protocol),
+            "non-origin path/bad authority must fail as Protocol: {obs:?}"
+        );
+    }
+    let h3 = http3::probe_insecure(addr, "localhost", "GET", "healthz", &[], None, timeout()).await;
+    assert_eq!(
+        h3.failure.as_ref().map(|e| e.kind),
+        Some(ip_tools::FailureKind::Protocol),
+        "h3 must reject a non-origin path before QUIC setup: {h3:?}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "validation failures must not open a connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http3_lowercase_head_is_not_treated_as_head() {
+    let fixture = FixtureServer::start().await;
+    let obs = http3::probe_insecure(fixture.udp_addr(), "localhost", "head", "/", &[], None, timeout()).await;
+    assert!(
+        obs.failure.is_none(),
+        "lowercase extension method must complete: {obs:?}"
+    );
+    assert_eq!(obs.status, Some(200), "{obs:?}");
+    assert_eq!(obs.body_bytes, Some(2), "only exact HEAD suppresses the body: {obs:?}");
+    assert_eq!(obs.body_snippet.as_deref(), Some("ok"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_body_cap_skips_body_and_preserves_output_capture() {
+    let fixture = FixtureServer::start().await;
+    let dir = std::env::temp_dir().join(format!("ip-tools-zero-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let out_path = dir.join("capture.bin");
+    std::fs::write(&out_path, b"PREVIOUS CAPTURE").expect("seed capture");
+
+    let h1 = http::probe_insecure_with_version_output(
+        fixture.tcp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        tls::TlsProtocol::Auto,
+        0,
+        Some(&out_path),
+    )
+    .await;
+    let h2 = http2::probe_insecure_with_version_output(
+        fixture.tcp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        tls::TlsProtocol::Auto,
+        0,
+        Some(&out_path),
+    )
+    .await;
+    let h3 = http3::probe_insecure_output(
+        fixture.udp_addr(),
+        "localhost",
+        "GET",
+        "/",
+        &[],
+        None,
+        timeout(),
+        0,
+        Some(&out_path),
+    )
+    .await;
+    for obs in [&h1, &h2, &h3] {
+        assert!(obs.failure.is_none(), "zero cap is headers-only success: {obs:?}");
+        assert_eq!(obs.status, Some(200), "{obs:?}");
+        assert_eq!(obs.body_bytes, Some(0), "{obs:?}");
+        assert!(!obs.body_capped, "headers-only must not claim a capped body: {obs:?}");
+    }
+    assert_eq!(
+        std::fs::read(&out_path).expect("read capture"),
+        b"PREVIOUS CAPTURE",
+        "a zero body cap must not replace the capture"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

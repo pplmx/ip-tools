@@ -1,6 +1,4 @@
-//! `probe` subcommand handler (repeated TCP/HTTP probing).
-
-use super::output::{csv_field, opt_u64};
+use super::output::{csv_field, failure_counts_csv, push_latency_csv};
 use super::{ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_tools::model::ProbeResult;
@@ -9,45 +7,17 @@ use ip_tools::report::render_probe;
 use ip_tools::style::Style;
 use std::process::ExitCode;
 
-/// The user-asserted reliability expectations of a repeated probe
-/// (`--expect-status` / `--expect-rate`), evaluated per resolved address
-/// against the aggregate [`ProbeResult`]. This is the stability-dimension
-/// counterpart of the single-shot [`super::Expectation`] (DEC-074): a single
-/// response can only assert its own shape, while a repeat probe exists to
-/// answer "did the endpoint *reliably* answer the way I asserted over time".
 #[derive(Clone, Debug, Default)]
 struct ProbeExpectation {
-    /// Every observed HTTP status in the status distribution must match this
-    /// spec (`200` exact or `2xx` class); only HTTP-family protocols carry a
-    /// distribution.
     status: Option<super::StatusSpec>,
-    /// The aggregate `success_rate` must be at least this threshold (0..=1).
     rate: Option<f64>,
 }
 
 impl ProbeExpectation {
-    /// The reason this per-address aggregate violates the asserted
-    /// expectations, or `None` when it satisfies them all.
-    ///
-    /// `--expect-status` asserts the accepted status *set*: every status that
-    /// appeared across the `--count` attempts must match (a mixed distribution
-    /// like `200x57 / 503x3` reveals status flapping a single response cannot).
-    /// A repeat whose attempts produced no HTTP response at all (empty
-    /// distribution) carries no response to assert on, so it can never satisfy
-    /// the assertion — that is itself the violation, mirroring the single-shot
-    /// `Expectation`.
-    ///
-    /// `--expect-rate` asserts the aggregate `success_rate`. The two compose:
-    /// `--expect-status` catches the wrong status, `--expect-rate` catches
-    /// transport flakiness/timeouts (which produce no response at all).
     fn violation(&self, r: &ProbeResult) -> Option<String> {
         let mut reasons = Vec::new();
         if let Some(spec) = &self.status {
             if r.status_counts.is_empty() {
-                // The report just showed `attempts: N / success: 0`, so say
-                // plainly that the attempts ran but none produced a response
-                // (an HTTP response always carries a status, so an empty
-                // distribution means every attempt failed at the transport).
                 reasons.push("no response to assert on (every attempt failed)".to_string());
             } else {
                 let outside: Vec<String> = r
@@ -82,11 +52,6 @@ impl ProbeExpectation {
     }
 }
 
-/// Parse a `--expect-rate` threshold: a success-rate fraction in `(0, 1]`
-/// (`0.97`, `.97`, `1`) or a percent (`97%`, `100%`). A zero threshold is a
-/// caller mistake — it would make every run pass vacuously — and is rejected
-/// along with malformed text, so a typo fails at the CLI instead of silently
-/// gating nothing.
 pub(super) fn parse_expect_rate(spec: &str) -> Result<f64, String> {
     let s = spec.trim();
     let rate = if let Some(pct) = s.strip_suffix('%') {
@@ -111,11 +76,6 @@ pub(super) fn parse_expect_rate(spec: &str) -> Result<f64, String> {
     Ok(rate)
 }
 
-/// Parse `probe`'s `--expect-status` / `--expect-rate` args. `--expect-status`
-/// asserts an observed HTTP status distribution, so it only applies to the
-/// HTTP-family protocols (a tcp/tls repeat has no status to assert on and is a
-/// call-time error, not a silent no-op); `--expect-rate` applies to every
-/// protocol. Returns `Ok(None)` when neither flag is present.
 fn parse_probe_expectation(sub_m: &ArgMatches, protocol: &str) -> Result<Option<ProbeExpectation>, String> {
     let status = match sub_m.try_get_one::<String>("expect-status").ok().flatten() {
         Some(spec) => {
@@ -137,15 +97,8 @@ fn parse_probe_expectation(sub_m: &ArgMatches, protocol: &str) -> Result<Option<
     }
 }
 
-/// Resolve a target's addresses and repeatedly probe connectivity to each,
-/// using the protocol selected by `--protocol` (TCP by default; HTTP/1.1,
-/// HTTP/2, HTTP/3 via `--protocol`). Per-address attempts run sequentially;
-/// addresses are probed in parallel.
 #[allow(clippy::too_many_lines)] // one match arm per protocol is clearest inline
 pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
-    // `target -` / `--header -` / `--body -` all read the same stdin; reject
-    // requesting more than one source up front (the header parser runs before
-    // the target list and would otherwise eat the user's target stdin).
     if let Err(e) = super::check_stdin_conflict(sub_m) {
         return super::usage_error(e);
     }
@@ -165,20 +118,8 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     if plain && protocol.as_str() != "http" {
         return super::usage_error("--plain only applies to --protocol http (cleartext HTTP/1.1)");
     }
-    // HTTP-request flags are silently ignored by the tcp/tls protocol arms
-    // (their probes take no request at all): an operator passing `--path /x`
-    // with `--protocol tls` would believe the path was used. Reject the
-    // mismatch up front, the same fail-fast `--plain` and `--expect-status`
-    // already apply.
     let is_http = matches!(protocol.as_str(), "http" | "http2" | "http3");
     if !is_http {
-        // An option's clap *default* (e.g. `--method`'s `GET`, `--path`'s `/`,
-        // `--tls-version`'s `auto`) is present in the matches and must not
-        // count as "passed": the guard must fire only when the operator
-        // actually typed the flag, so it checks `value_source`. The previous
-        // value-comparison against the defaults let explicitly-passed but
-        // default-shaped values (`--method GET`, `--path /`, `--tls-version
-        // auto` on a tcp/tls repeat) slip through silently.
         let explicitly_given =
             |name: &str| matches!(sub_m.value_source(name), Some(clap::parser::ValueSource::CommandLine));
         if explicitly_given("method")
@@ -195,22 +136,9 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
                 "--tls-version only applies to --protocol tls|http|http2|http3 (a tcp repeat has no TLS handshake)",
             );
         }
-        // `--sni` is the same silent-swallow on a tcp repeat: without this,
-        // `probe --protocol tcp --sni x` runs the repeat ignoring the flag
-        // (exit 0), while the standalone `tcp` command rejects `--sni` at
-        // argument parse. `--sni` is meaningful for the TLS-over-TCP
-        // protocols (tls/http/http2/http3); only a bare tcp repeat has no
-        // handshake to name.
         if protocol.as_str() == "tcp" && explicitly_given("sni") {
             return super::usage_error("--sni does not apply to --protocol tcp (a tcp repeat has no TLS handshake)");
         }
-        // `--insecure` on a tcp repeat is a no-op only when no encrypted
-        // resolver is in play: with `--doh`/`--dot` it governs *that*
-        // endpoint's certificate validation (self-signed lab resolvers), even
-        // though the repeat itself is a bare TCP connect. A bare
-        // `probe --protocol tcp --insecure` disables nothing it uses, so it
-        // is rejected as the cross-entry-point inconsistency `--sni` was
-        // (the standalone `tcp` subcommand does not define the flag).
         let no_encrypted_resolver =
             sub_m.get_many::<String>("doh").is_none() && sub_m.get_many::<String>("dot").is_none();
         if protocol.as_str() == "tcp" && explicitly_given("insecure") && no_encrypted_resolver {
@@ -219,10 +147,6 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             );
         }
     }
-    // QUIC is always TLS 1.3 (rustls on quinn offers 1.3 only), so a
-    // `--tls-version 1.2` request on the http3 repeat is meaningless and would
-    // otherwise run silently as 1.3 — reject it up front, matching the
-    // standalone `http3` subcommand which does not even define the flag.
     if protocol.as_str() == "http3"
         && matches!(
             sub_m.value_source("tls-version"),
@@ -231,9 +155,6 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     {
         return super::usage_error("--tls-version does not apply to --protocol http3 (QUIC is always TLS 1.3)");
     }
-    // Validate `--expect-*` before reading headers/body: both may read stdin
-    // or files, and an inapplicable expectation (e.g. `--expect-status` on
-    // `--protocol tcp`) must fail fast without consuming input.
     let expectations = match parse_probe_expectation(sub_m, &protocol) {
         Ok(e) => e,
         Err(e) => return super::usage_error(e),
@@ -342,15 +263,10 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-/// Render every repeated-probe result as CSV: a header then one
-/// `host,destination,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,jitter_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms,failures,statuses`
-/// row per destination across every target. Latency statistics come from the
-/// `--count` aggregation (only successful attempts); the `ttfb_*` columns
-/// carry the server-response latency on HTTP repeats (empty for `tcp`/`tls`).
 fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "host,destination,attempts,success_rate,latency_p50_ms,latency_p95_ms,latency_max_ms,jitter_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_max_ms,failures,statuses\n",
+        "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses\n",
     );
     for (host, results) in per_target {
         for r in results {
@@ -362,37 +278,19 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
             out.push(',');
             let _ = write!(out, "{:.4}", r.success_rate);
             out.push(',');
-            out.push_str(&opt_u64(r.latency.p50));
-            out.push(',');
-            out.push_str(&opt_u64(r.latency.p95));
-            out.push(',');
-            out.push_str(&opt_u64(r.latency.max));
-            out.push(',');
-            out.push_str(&opt_u64(r.latency.jitter));
-            out.push(',');
-            // Server-response latency (HTTP repeats only): TTFB percentiles,
-            // empty for the tcp/tls transport repeats.
-            out.push_str(&opt_u64(r.ttfb.p50));
-            out.push(',');
-            out.push_str(&opt_u64(r.ttfb.p95));
-            out.push(',');
-            out.push_str(&opt_u64(r.ttfb.max));
-            out.push(',');
+            push_latency_csv(&mut out, &r.latency);
+            push_latency_csv(&mut out, &r.ttfb);
             out.push_str(&r.failures.to_string());
             out.push(',');
-            if r.status_counts.is_empty() {
-                // tcp/tls transport-repeat probes carry no HTTP statuses, so
-                // the statuses field is left empty (the comma already opened
-                // it and the trailing newline closes it).
-            } else {
-                let dist: String = r
-                    .status_counts
-                    .iter()
-                    .map(|s| format!("{}x{}", s.status, s.count))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                out.push_str(&csv_field(&dist));
-            }
+            out.push_str(&csv_field(&failure_counts_csv(&r.failure_counts)));
+            out.push(',');
+            let statuses = r
+                .status_counts
+                .iter()
+                .map(|s| format!("{}x{}", s.status, s.count))
+                .collect::<Vec<_>>()
+                .join(";");
+            out.push_str(&csv_field(&statuses));
             out.push('\n');
         }
     }
@@ -401,18 +299,15 @@ fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProbeExpectation, parse_expect_rate};
+    use super::{ProbeExpectation, parse_expect_rate, render_probe_csv};
     use ip_tools::model::probe::StatusCount;
-    use ip_tools::model::{LatencyStats, ProbeResult};
+    use ip_tools::model::{FailureCount, FailureKind, LatencyStats, ProbeResult};
     use std::net::SocketAddr;
 
     fn addr() -> SocketAddr {
         "192.0.2.1:443".parse().expect("fixed test addr")
     }
 
-    /// Build an aggregate with the given success rate and status distribution
-    /// (sufficient for the assertion checks, which only read `success_rate`
-    /// and `status_counts`).
     fn result(rate: f64, statuses: &[(u16, usize)]) -> ProbeResult {
         ProbeResult {
             destination: addr(),
@@ -432,8 +327,6 @@ mod tests {
 
     #[test]
     fn expect_rate_parses_fractions_and_percents() {
-        // Fractions (`0.97`, `.97`, `1`) and percents (`97%`, `100%`) are all
-        // caller-friendly spellings of a 0..=1 success-rate threshold.
         let near = |a: f64, b: f64| (a - b).abs() < f64::EPSILON;
         assert!(near(parse_expect_rate("0.97").expect("fraction"), 0.97));
         assert!(near(parse_expect_rate(".97").expect("leading-dot fraction"), 0.97));
@@ -445,9 +338,6 @@ mod tests {
 
     #[test]
     fn expect_rate_rejects_vacuous_and_malformed_specs() {
-        // A zero threshold would make every run pass vacuously, a low percent
-        // is a lie about intent, and malformed strings are caller mistakes —
-        // all must fail fast with a clear parse error.
         for bad in ["0", "0.0", "0%", "2", "1.5", "150%", "abc", "", "%", "-0.5"] {
             assert!(
                 parse_expect_rate(bad).is_err(),
@@ -485,8 +375,6 @@ mod tests {
             v.as_deref().is_some_and(|m| m.contains("503x3") && m.contains("2xx")),
             "a 503 in the distribution must violate a 2xx assertion: {v:?}"
         );
-        // No attempt produced a response: there is no response to assert on,
-        // so the status assertion is violated even though no status was seen.
         let v = e.violation(&result(0.0, &[]));
         assert!(
             v.as_deref().is_some_and(|m| m.contains("no response to assert on")),
@@ -511,7 +399,6 @@ mod tests {
 
     #[test]
     fn probe_expectation_status_and_rate_compose() {
-        // Both assertions gate together: either failure is a violation.
         let e = ProbeExpectation {
             status: Some(super::super::StatusSpec::Class(2)),
             rate: Some(1.0),
@@ -523,5 +410,37 @@ mod tests {
                 .is_some_and(|m| m.contains("503x1") && m.contains("success rate 80.0%")),
             "a 503 and a low rate must both be reported: {v:?}"
         );
+    }
+
+    #[test]
+    fn render_probe_csv_exposes_full_distributions() {
+        let mut r = result(0.5, &[(200, 1), (503, 1)]);
+        r.attempts = 2;
+        r.successes = 1;
+        r.failures = 1;
+        r.success_rate = 0.5;
+        let mut latency = LatencyStats::default();
+        latency.push(10);
+        r.latency = latency.summarize();
+        let mut ttfb = LatencyStats::default();
+        ttfb.push(4);
+        r.ttfb = ttfb.summarize();
+        r.failure_counts = vec![FailureCount {
+            kind: FailureKind::Timeout,
+            count: 1,
+        }];
+
+        let csv = render_probe_csv(&[("example.com".into(), vec![r])]);
+        let mut lines = csv.lines();
+        let header = lines.next().expect("header");
+        assert_eq!(header.split(',').count(), 23, "header: {header}");
+        assert!(header.contains("latency_p90_ms") && header.contains("latency_p99_ms"));
+        assert!(header.contains("ttfb_p90_ms") && header.contains("failure_counts"));
+        let row: Vec<&str> = lines.next().expect("row").split(',').collect();
+        assert_eq!(row.len(), 23, "row: {row:?}");
+        assert_eq!(row[0], "example.com");
+        assert_eq!(row[20], "1");
+        assert_eq!(row[21], "timeout=1");
+        assert_eq!(row[22], "200x1;503x1");
     }
 }

@@ -1,64 +1,42 @@
-//! ip-tools — a network observability and diagnostics toolkit.
-//!
-//! The project measures *what actually happens* when a destination is reached
-//! at each protocol layer (DNS, TCP, TLS, HTTP, …), records strongly typed
-//! observations, and then — separately — interprets them. Measurement and
-//! diagnosis are kept apart: the diagnostic engine is deterministic and does
-//! no network I/O.
-//!
-//! The toolkit does **not** claim that a network failure is censorship merely
-//! because a connection fails. It reports evidence and confidence, and always
-//! lists alternative explanations that remain consistent with the evidence.
-//!
-//! # Modules
-//!
-//! * [`model`] — the typed observation and diagnosis vocabulary.
-//! * [`dns`] — DNS resolution probes.
-//! * [`tcp`] — TCP connect probes with failure-mode classification.
-//! * [`tls`] — TLS handshake probes (SNI, ALPN, certificate).
-//! * [`http`] — HTTPS and cleartext HTTP/1.1 (`--plain`) request probes.
-//! * [`http2`] — HTTP/2 request probes.
-//! * [`http3`] — HTTP/3 / QUIC (UDP path) request probes.
-//! * [`probe`] — repeated probing and latency statistics.
-//! * [`diagnostics`] — the deterministic, evidence-based diagnostic engine.
-//! * [`target`] — target (host/port) parsing.
-//! * [`route`] — hop-by-hop path probing.
-//! * [`report`] — human and JSON rendering.
-//! * [`style`] — terminal styling and color policy.
-//! * [`text`] — terminal-safe text escaping.
-//! * [`error`] — context-preserving error types.
-//!
-//! # Local IP helpers
-//!
-//! The historical local-IP surface is preserved: [`get_local_ip`] and
-//! [`list_net_ifs`] with [`IpToolsError`].
+//! Network observability and diagnostics toolkit.
 
 mod cert;
 pub mod diagnostics;
+/// DNS resolution probes.
 pub mod dns;
 pub mod error;
 pub mod http;
+/// HTTP/2 probes.
 pub mod http2;
+/// HTTP/3 / QUIC probes.
 pub mod http3;
 mod local_ip;
 pub mod model;
+/// Repeated probes and latency statistics.
 pub mod probe;
 pub mod report;
+/// Hop-by-hop traceroute.
 pub mod route;
 pub mod style;
+/// Target (`host[:port]`) parsing.
 pub mod target;
+/// TCP probes.
 pub mod tcp;
 #[cfg(feature = "test-server")]
+/// Local TLS/HTTP test fixtures.
 pub mod test_support;
 pub mod text;
 mod time;
+/// TLS probes.
 pub mod tls;
 
 pub use diagnostics::{DiagnosticInput, diagnose};
+pub use error::DiagError;
 pub use local_ip::{IpToolsError, get_local_ip, list_net_ifs};
 pub use model::{
-    CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType, Evidence,
-    FailureKind, HttpObservation, IpVersion, LatencyStats, ProbeError, ProbeResult, ResolverKind, Severity,
-    TcpObservation, TlsObservation,
+    CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType,
+    DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, IpVersion, LatencyStats, LatencySummary,
+    ProbeError, ProbeResult, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
 };
 pub use route::{RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig, aggregate_runs, traceroute_repeat};
+pub use tls::TlsProtocol;

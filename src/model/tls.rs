@@ -22,8 +22,9 @@ pub struct CertificateSummary {
 ///
 /// `sni` records which server name was presented, independently of the
 /// address connected to (the brief requires explicit SNI control even when
-/// connecting to a specific IP). `version`/`cipher`/`alpn`/`certificate` are
-/// only populated on success.
+/// connecting to a specific IP). `version`/`cipher`/`alpn` are only populated
+/// on success; `certificate` is also populated when validation failed after
+/// the peer presented a parseable leaf certificate.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TlsObservation {
     /// Destination socket address probed.

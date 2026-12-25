@@ -1,832 +1,68 @@
-//! Human and JSON rendering of observations.
-//!
-//! Human output is tuned for terminal investigation. Every human renderer
-//! takes a [`Style`], whose `auto()` form colors status/severity verdicts
-//! only for a TTY (with `--no-color`/`NO_COLOR` escapes); with a plain style
-//! the output is byte-identical to the historical monochrome text, so piping,
-//! golden tests and CSV/JSON formats are never disturbed. JSON output carries
-//! the complete raw observation data (via serde `Serialize` on the model
-//! types) so external systems can build their own analysis.
+//! Human and JSON rendering of observations. Human renderers color only via
+//! [`crate::style::Style`]; JSON carries the complete serde model.
 
-use std::fmt::Write as _;
+mod diagnose;
+mod dns;
+mod http;
+mod probe;
+mod route;
+mod tcp;
+mod tls;
 
-use crate::cert::CERT_EXPIRY_WINDOW_DAYS;
 pub use crate::cert::cert_covers_hostname;
-use crate::model::{
-    CertificateSummary, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecordType, DnsRepeatResult, FailureKind,
-    HttpObservation, ProbeResult, Severity, TcpObservation, TlsObservation,
-};
-use crate::style::Style;
-use crate::text::escape_control_chars;
-#[cfg(test)]
-pub(crate) use crate::time::{civil_from_days, days_from_civil, rfc3339_relative};
-use crate::time::{days_until_from_rfc3339, rfc3339_is_in_past};
-use crate::{RouteHop, RouteRepeat};
+pub use diagnose::render_diagnoses;
+pub use dns::{render_dns, render_dns_repeat};
+pub use http::{render_http, render_http_plain};
+pub use probe::render_probe;
+pub use route::{render_route, render_route_repeat};
+pub use tcp::render_tcp;
+pub use tls::render_tls;
 
-/// Whether the presented host/SNI differs from the destination's literal
-/// address host — i.e. the probe connected to an address but presented a
-/// different name (the `--sni` pattern), which the human report should make
-/// explicit. An IP-literal presentation equal to the destination is the
-/// ordinary case and is not shown.
-fn presented_name_differs(presented: &str, destination: std::net::SocketAddr) -> bool {
+#[cfg(test)]
+pub(crate) use crate::text::escape_control_chars;
+#[cfg(test)]
+pub(crate) use crate::time::{
+    civil_from_days, days_from_civil, days_until_from_rfc3339, rfc3339_is_in_past, rfc3339_relative,
+};
+#[cfg(test)]
+pub(crate) use diagnose::render_severity_badge;
+#[cfg(test)]
+pub(crate) use http::render_status;
+#[cfg(test)]
+pub(crate) use tls::render_cert;
+
+/// Whether the presented SNI/host differs from the destination IP.
+pub(super) fn presented_name_differs(presented: &str, destination: std::net::SocketAddr) -> bool {
     let trimmed = crate::target::strip_host_brackets(presented);
     trimmed
         .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip != destination.ip())
-        || (trimmed.parse::<std::net::IpAddr>().is_err() && !trimmed.is_empty())
+        .map_or(!trimmed.is_empty(), |ip| ip != destination.ip())
 }
 
-/// Render DNS observations for `host` as human text.
-#[must_use]
-pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "DNS {}", escape_control_chars(host));
-
-    // Group by resolver, then list each record type's observations. Order is
-    // stable: system first, then custom resolvers. Every observation is
-    // rendered — not just the first per (resolver, record type) — so a
-    // resolver that legitimately produced more than one (e.g. `diagnose
-    // --reverse` resolves every address and adds a PTR row labelled with the
-    // address) keeps all of them in the human report, matching CSV/JSON which
-    // iterate the full set (the dedicated `dns` command yields exactly one
-    // observation per key, so its output is unchanged).
-    let mut seen_resolvers = Vec::new();
-    for obs in observations {
-        if !seen_resolvers.iter().any(|r| r == &obs.resolver) {
-            seen_resolvers.push(obs.resolver.clone());
-        }
-    }
-    for resolver in seen_resolvers {
-        let _ = writeln!(out, "  {}", escape_control_chars(&resolver.label()));
-        for rt in ALL_DNS_RECORD_TYPES {
-            let matched: Vec<&DnsObservation> = observations
-                .iter()
-                .filter(|o| o.resolver == resolver && o.record_type == rt)
-                .collect();
-            if matched.is_empty() {
-                continue;
-            }
-            for obs in matched {
-                // A row whose observation's `hostname` (e.g. one address of a
-                // multi-address `--reverse` sweep) differs from the section's
-                // target is labelled, so which address's answer it is stays
-                // visible instead of collapsing into ambiguity.
-                // An IPv6-literal section header keeps its brackets (`[::1]`)
-                // while a reverse observation is labelled with the bare,
-                // canonical IP (`2001:db8::1` for a `[2001:0db8::1]` target) —
-                // the same address, so compare parsed IPs to avoid a spurious
-                // `PTR : ::1 :: …` double-name for any spelling.
-                let same_address = same_address_name(&obs.hostname, host);
-                let label = if !same_address && !obs.hostname.is_empty() {
-                    format!("{} :: ", escape_control_chars(&obs.hostname))
-                } else {
-                    String::new()
-                };
-                let _ = write!(out, "    {:4}: {label}", rt_label(rt));
-                out.push_str(&render_dns_one(*style, obs));
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Strip IPv6 literal brackets from a DNS name or section header so two
-/// spellings of the same address (`[::1]` vs `::1`) compare equal. A bare
-/// name is returned unchanged.
-fn trim_brackets(s: &str) -> &str {
-    crate::target::strip_host_brackets(s)
-}
-
-/// Whether two labels denote the same address or name; IP literals compare by
-/// parsed value so zero-padded/case variants and brackets are equivalent.
-fn same_address_name(left: &str, right: &str) -> bool {
-    let left = trim_brackets(left);
-    let right = trim_brackets(right);
-    if left == right || left.eq_ignore_ascii_case(right) {
-        return true;
-    }
-    match (left.parse::<std::net::IpAddr>(), right.parse::<std::net::IpAddr>()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
-fn render_dns_one(style: Style, obs: &DnsObservation) -> String {
-    match (&obs.error, obs.latency_ms) {
-        // A failed lookup is the row that matters in a terminal scan: red. The
-        // `Dns` kind would just reprint the resolver context the row already
-        // sits under (the message itself says what happened, e.g. 'does not
-        // exist (NXDOMAIN)'); other kinds (timeout, resets) carry information
-        // and stay.
-        (Some(err), _) => {
-            let message = escape_control_chars(&err.message);
-            let detail = if matches!(err.kind, FailureKind::Dns) {
-                message
-            } else {
-                format!("{} ({message})", err.kind)
-            };
-            style.fail(detail)
-        }
-        (None, Some(ms)) => {
-            if obs.records.is_empty() {
-                format!("no {} records found ({ms} ms)", obs.record_type)
-            } else {
-                let addrs: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
-                let ttl = obs.ttl.map_or_else(String::new, |t| format!(", ttl {t}s"));
-                format!("{}{} ({} ms)", addrs.join(", "), ttl, ms)
-            }
-        }
-        (None, None) => {
-            if obs.records.is_empty() {
-                "no records".to_string()
-            } else {
-                let addrs: Vec<String> = obs.records.iter().map(ToString::to_string).collect();
-                let ttl = obs.ttl.map_or_else(String::new, |t| format!(", ttl {t}s"));
-                format!("{}{ttl}", addrs.join(", "))
-            }
-        }
-    }
-}
-
-const fn rt_label(rt: DnsRecordType) -> &'static str {
-    match rt {
-        DnsRecordType::A => "A",
-        DnsRecordType::Aaaa => "AAAA",
-        DnsRecordType::Cname => "CNAME",
-        DnsRecordType::Mx => "MX",
-        DnsRecordType::Txt => "TXT",
-        DnsRecordType::Ns => "NS",
-        DnsRecordType::Soa => "SOA",
-        DnsRecordType::Caa => "CAA",
-        DnsRecordType::Srv => "SRV",
-        DnsRecordType::Ptr => "PTR",
-    }
-}
-
-/// Canonical order in which DNS record types are rendered.
-const ALL_DNS_RECORD_TYPES: [DnsRecordType; 10] = [
-    DnsRecordType::A,
-    DnsRecordType::Aaaa,
-    DnsRecordType::Cname,
-    DnsRecordType::Mx,
-    DnsRecordType::Txt,
-    DnsRecordType::Ns,
-    DnsRecordType::Soa,
-    DnsRecordType::Caa,
-    DnsRecordType::Srv,
-    DnsRecordType::Ptr,
-];
-
-/// Render TCP observations as human text.
-#[must_use]
-pub fn render_tcp(style: &Style, observations: &[TcpObservation]) -> String {
-    let mut out = String::from("TCP connect\n");
-    // Share a column width across all rows so a long destination (a long
-    // hostname, or an IPv6 literal) doesn't leave the status column ragged
-    // where shorter rows keep the historical 24-wide column.
-    let dest_w = observations
-        .iter()
-        .map(|o| o.destination.to_string().len())
-        .max()
-        .unwrap_or(24)
-        .max(24);
-    for obs in observations {
-        // The padded status token is painted as a whole so the fixed 10-wide
-        // column survives coloring; a plain style is byte-identical.
-        let status = if obs.success {
-            style.pass(format!("PASS      {}", ms_or_dash(obs.latency_ms)))
-        } else {
-            let err = obs
-                .failure
-                .as_ref()
-                .map_or_else(|| "failed".to_string(), |e| e.kind.to_string());
-            style.fail(format!("{err:10}"))
-        };
-        let _ = writeln!(out, "  {:<dest_w$} {status}", obs.destination);
-    }
-    out
-}
-
-/// Render an optional millisecond latency for the human report: `N ms` when
-/// measured, or a bare `-` when unmeasured. A `None` latency is present only
-/// by model construction (probe paths always record `Some`), but rendering it
-/// as a literal `0 ms` would fabricate a measured value; `-` is the honest
-/// placeholder.
-fn ms_or_dash(ms: Option<u64>) -> String {
+/// Render a latency as `N ms`, or `-` when unmeasured.
+pub(super) fn ms_or_dash(ms: Option<u64>) -> String {
     ms.map_or_else(|| "-".to_string(), |n| format!("{n} ms"))
 }
 
-/// Render TLS observations as human text.
-#[must_use]
-pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
-    let mut out = String::from("TLS handshake\n");
-    for obs in observations {
-        let _ = writeln!(out, "  {}", obs.destination);
-        // Show the name actually presented as SNI when it is not the literal
-        // destination address (e.g. `--sni` overrode an IP-literal target:
-        // `tls 1.2.3.4 --sni example.com` still connects to 1.2.3.4 but
-        // handshakes as example.com).
-        if presented_name_differs(&obs.sni, obs.destination) {
-            let _ = writeln!(out, "    SNI: {}", escape_control_chars(&obs.sni));
-        }
-        if !obs.success {
-            let err = obs.failure.as_ref().map_or_else(
-                || "failed".to_string(),
-                |e| format!("{} ({})", e.kind, escape_control_chars(&e.message)),
-            );
-            let _ = writeln!(out, "    {}", style.fail(err));
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "    TLS: {}",
-            escape_control_chars(obs.version.as_deref().unwrap_or("unknown"))
-        );
-        if let Some(cipher) = &obs.cipher {
-            let _ = writeln!(out, "    cipher: {}", escape_control_chars(cipher));
-        }
-        if let Some(alpn) = &obs.alpn {
-            let _ = writeln!(out, "    ALPN: {}", escape_control_chars(alpn));
-        }
-        if let Some(cert) = &obs.certificate {
-            let _ = writeln!(out, "    cert : {}", render_cert(*style, cert));
-            let covers = if cert_covers_hostname(&obs.sni, &cert.sans) {
-                style.pass("yes")
-            } else {
-                style.fail("no")
-            };
-            let _ = writeln!(out, "    covers {}: {covers}", escape_control_chars(&obs.sni));
-        }
-        let _ = writeln!(out, "    latency: {}", ms_or_dash(obs.latency_ms));
-    }
-    out
-}
-
-/// Render a certificate summary compactly for the terminal, annotated with
-/// the remaining lifetime when it is actionable: `expired`, `expires today`
-/// for a certificate running out today, or `expires in N day(s)` within
-/// [`CERT_EXPIRY_WINDOW_DAYS`], or nothing for a comfortably-far
-/// expiry. The actionable lifetime annotation is painted — red when expired,
-/// yellow when expiring — so a terminal scan finds it.
-fn render_cert(style: Style, cert: &CertificateSummary) -> String {
-    let subject = escape_control_chars(&cert.subject);
-    let issuer = escape_control_chars(&cert.issuer);
-    let valid = match (&cert.not_after_utc, &cert.not_before_utc) {
-        (Some(a), Some(b)) => {
-            let a = escape_control_chars(a);
-            let b = escape_control_chars(b);
-            format!("valid {}..{}", b.trim_end_matches('Z'), a.trim_end_matches('Z'))
-        }
-        _ => String::new(),
-    };
-    let valid = if valid.is_empty() {
-        String::new()
-    } else {
-        format!(" ({valid})")
-    };
-    let lifetime = cert
-        .not_after_utc
-        .as_deref()
-        .and_then(days_until_from_rfc3339)
-        .map_or_else(String::new, move |days| {
-            // `days_until_from_rfc3339` is calendar-day granularity, so a cert
-            // whose `notAfter` was this morning reads `days == 0` all day even
-            // though it already passed. A day-0 expiry that is strictly in the
-            // past must read `expired`, not `expires today`.
-            let passed = days < 0 || (days == 0 && cert.not_after_utc.as_deref().is_some_and(rfc3339_is_in_past));
-            if passed {
-                style.fail(" (expired)")
-            } else if days == 0 {
-                style.warn(" (expires today)")
-            } else if days <= CERT_EXPIRY_WINDOW_DAYS {
-                style.warn(format!(" (expires in {days} day{})", if days == 1 { "" } else { "s" }))
-            } else {
-                String::new()
-            }
-        });
-    let sans = if cert.sans.is_empty() {
-        String::new()
-    } else {
-        let sans: Vec<String> = cert.sans.iter().map(|s| escape_control_chars(s)).collect();
-        format!("; sans: {}", sans.join(", "))
-    };
-    format!("{subject} issued by {issuer}{valid}{lifetime}{sans}")
-}
-
-/// Render an HTTP status code, colored by class: 2xx green, 3xx yellow,
-/// 4xx/5xx red, everything else plain (`0`/unknown stays plain).
-#[must_use]
-fn render_status(style: Style, status: u16) -> String {
-    let text = status.to_string();
-    match status {
-        200..=299 => style.pass(text),
-        300..=399 => style.warn(text),
-        400..=599 => style.fail(text),
-        _ => text,
-    }
-}
-
-/// Render HTTPS observations as human text.
+/// Serialize a serde value as pretty JSON.
 ///
-/// HTTP/2 and HTTP/3 always run over TLS, and the HTTP/1.1 command defaults to
-/// a TLS run, so the block is headed `HTTPS` — including a run whose handshake
-/// *failed*, which the observations cannot signal on their own (`tls` is only
-/// set on success). Cleartext runs (`http --plain`, `diagnose --plain`) use
-/// [`render_http_plain`] instead.
-#[must_use]
-pub fn render_http(style: &Style, observations: &[HttpObservation]) -> String {
-    render_http_impl(*style, false, observations)
-}
-
-/// Render a cleartext (`http --plain` / `diagnose --plain`) run's observations
-/// as human text, headed `HTTP`.
+/// # Errors
 ///
-/// There is no TLS layer at all, so the honest label is the plain protocol
-/// name (see [`render_http`] for the TLS side).
-#[must_use]
-pub fn render_http_plain(style: &Style, observations: &[HttpObservation]) -> String {
-    render_http_impl(*style, true, observations)
-}
-
-/// Shared body for the HTTPS/HTTP human renderers; `plain` selects the header
-/// label only — the rows are identical.
-#[allow(clippy::too_many_lines)] // one sequential evidence block per observation
-fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation]) -> String {
-    let mut out = String::from(if plain { "HTTP\n" } else { "HTTPS\n" });
-    for obs in observations {
-        let _ = writeln!(out, "  {}", obs.destination);
-        // Show the hostname presented as SNI/Host when it is not the literal
-        // destination address (see `--sni`).
-        if presented_name_differs(&obs.host, obs.destination) {
-            let _ = writeln!(out, "    host: {}", escape_control_chars(&obs.host));
-        }
-        // Show the requested path when it is not the default `/` (`--path`).
-        if obs.path != "/" {
-            let _ = writeln!(out, "    path: {}", escape_control_chars(&obs.path));
-        }
-        if let Some(failure) = &obs.failure {
-            // Name the protocol so the HTTP/1.1, HTTP/2 and HTTP/3 rows of a
-            // failing host are distinguishable (a success row already shows
-            // its protocol).
-            let _ = writeln!(
-                out,
-                "    {}",
-                style.fail(format!(
-                    "{} {} ({})",
-                    escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
-                    failure.kind,
-                    escape_control_chars(&failure.message)
-                ))
-            );
-        }
-        // Failed observations deliberately retain the evidence collected
-        // before the failure (response status, headers, completed TLS/cert,
-        // body snippet, TTFB); render it just like a success row instead of
-        // discarding it. Skip the status line only when there is neither a
-        // status nor a success observation to show.
-        if obs.failure.is_none() || obs.status.is_some() {
-            let _ = writeln!(
-                out,
-                "    {} {}",
-                escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
-                obs.status
-                    .map_or_else(|| "no status".to_string(), |s| render_status(style, s))
-            );
-        }
-        if let Some(location) = &obs.location {
-            let _ = writeln!(out, "    redirect: {}", escape_control_chars(location));
-        }
-        if let Some(tls) = &obs.tls {
-            if let Some(version) = &tls.version {
-                let _ = writeln!(out, "    TLS: {}", escape_control_chars(version));
-            }
-            if let Some(alpn) = &tls.alpn {
-                let _ = writeln!(out, "    ALPN: {}", escape_control_chars(alpn));
-            }
-            // Parity with the `tls` command: surface the serving certificate
-            // and the SAN-coverage verdict for the presented SNI. This is
-            // what makes a wrong-host/wildcard mismatch visible in an HTTPS
-            // inspection — especially under `--insecure`, where chain
-            // validation is skipped and coverage is the only mismatch signal.
-            if let Some(cert) = &tls.certificate {
-                let _ = writeln!(out, "    cert : {}", render_cert(style, cert));
-                let covers = if cert_covers_hostname(&tls.sni, &cert.sans) {
-                    style.pass("yes")
-                } else {
-                    style.fail("no")
-                };
-                let _ = writeln!(out, "    covers {}: {covers}", escape_control_chars(&tls.sni));
-            }
-        }
-        // Show the diagnostic-relevant response headers (server identity,
-        // CDN/proxy hops, caching, security markers). All headers are in the
-        // JSON; this is the curated terminal view.
-        for (name, value) in &obs.headers {
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "server"
-                    | "via"
-                    | "x-powered-by"
-                    | "x-served-by"
-                    | "x-cache"
-                    | "x-cache-hits"
-                    | "cf-ray"
-                    | "cf-cache-status"
-                    | "age"
-                    | "cache-control"
-                    | "expires"
-                    | "etag"
-                    | "last-modified"
-                    | "content-type"
-                    | "alt-svc"
-                    | "set-cookie"
-            ) {
-                let _ = writeln!(
-                    out,
-                    "    {}: {}",
-                    escape_control_chars(name),
-                    escape_control_chars(value)
-                );
-            }
-        }
-        if let Some(bytes) = obs.body_bytes {
-            // A body that hit the `max-body-bytes` cap is not the response's
-            // true size — a download endpoint that sent more than the cap
-            // would otherwise be reported as ending exactly at the cap count,
-            // which reads as its real length. Mark it explicitly.
-            if obs.body_capped {
-                let _ = writeln!(out, "    {}: {bytes} bytes", style.warn("body (capped)"));
-            } else {
-                let _ = writeln!(out, "    body: {bytes} bytes");
-            }
-        } else if obs.status.is_some() {
-            // Headers were received but the body never completed. A stalled
-            // body is timed out; a failed observation with a status is a
-            // mid-body transport/protocol failure, so don't mislabel it.
-            let label = if obs.failure.is_some() {
-                "body: incomplete"
-            } else {
-                "body: incomplete (timed out)"
-            };
-            let _ = writeln!(out, "    {}", style.warn(label));
-        }
-        if let Some(snippet) = &obs.body_snippet {
-            out.push_str("    body content: ");
-            out.push_str(&escape_control_chars(snippet));
-            out.push('\n');
-        }
-        if obs.failure.is_none() || obs.latency_ms.is_some() {
-            let _ = writeln!(out, "    latency: {}", ms_or_dash(obs.latency_ms));
-        }
-        if let Some(ttfb) = obs.ttfb_ms {
-            let _ = writeln!(out, "    ttfb:    {ttfb} ms");
-        }
-    }
-    out
-}
-
-/// Render repeated DNS resolution results (`dns --count N`) as human text.
-#[must_use]
-pub fn render_dns_repeat(style: &Style, host: &str, results: &[DnsRepeatResult]) -> String {
-    let mut out = String::from("Repeated DNS ");
-    out.push_str(&escape_control_chars(host));
-    out.push('\n');
-    for r in results {
-        // Identify the resolver and record type on the row, like `render_dns`
-        // groups by resolver then lists each record type's addresses.
-        let label = escape_control_chars(&r.resolver.label());
-        let _ = writeln!(out, "  {label} {}", rt_label(r.record_type));
-        let _ = writeln!(out, "    attempts: {}", r.attempts);
-        let _ = writeln!(out, "    success:  {} ({:.1}%)", r.successes, r.success_rate * 100.0);
-        let _ = writeln!(
-            out,
-            "    failure:  {}",
-            if r.failures > 0 {
-                style.fail(r.failures.to_string())
-            } else {
-                r.failures.to_string()
-            }
-        );
-        for fc in &r.failure_counts {
-            let _ = writeln!(out, "      - {}", style.fail(format!("{}: {}", fc.kind, fc.count)));
-        }
-        if let Some(ttl) = r.ttl {
-            let _ = writeln!(out, "    ttl: {ttl} s");
-        }
-        if r.latency.count > 0 {
-            out.push_str("    latency:\n");
-            let _ = writeln!(out, "      min:  {}", ms_or_dash(r.latency.min));
-            let _ = writeln!(out, "      p50:  {}", ms_or_dash(r.latency.p50));
-            let _ = writeln!(out, "      p90:  {}", ms_or_dash(r.latency.p90));
-            let _ = writeln!(out, "      p95:  {}", ms_or_dash(r.latency.p95));
-            let _ = writeln!(out, "      p99:  {}", ms_or_dash(r.latency.p99));
-            let _ = writeln!(out, "      max:  {}", ms_or_dash(r.latency.max));
-            let _ = writeln!(out, "      jitter: {}", ms_or_dash(r.latency.jitter));
-        }
-    }
-    out
-}
-
-/// Serialize any serde value as pretty JSON.
-///
-/// # Panics
-///
-/// Panics if serialization fails; this cannot happen for the tool's own
-/// types, which are all `Serialize`.
-#[must_use]
-pub fn to_json<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_string_pretty(value).expect("serialization to JSON cannot fail")
-}
-
-/// Render repeated probe results as human text.
-#[must_use]
-pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
-    let mut out = String::from("Repeated probes\n");
-    for r in results {
-        let _ = writeln!(out, "  {}", r.destination);
-        let _ = write!(
-            out,
-            "    attempts: {}\n    success:  {} ({})\n    failure:  {}\n",
-            r.attempts,
-            r.successes,
-            format_rate(r.success_rate),
-            if r.failures > 0 {
-                style.fail(r.failures.to_string())
-            } else {
-                r.failures.to_string()
-            }
-        );
-        let lat = &r.latency;
-        if lat.count > 0 {
-            let _ = write!(
-                out,
-                "    latency:\n      min:  {} ms\n      p50:  {} ms\n      p90:  {} ms\n      p95:  {} ms\n      p99:  {} ms\n      max:  {} ms\n      jitter: {} ms\n",
-                fmt(lat.min),
-                fmt(lat.p50),
-                fmt(lat.p90),
-                fmt(lat.p95),
-                fmt(lat.p99),
-                fmt(lat.max),
-                fmt(lat.jitter),
-            );
-        }
-        // Server-response latency (HTTP repeats only): the time from sending
-        // the request to receiving the response headers, aggregated separately
-        // from total latency so a slow-to-respond backend is distinguishable
-        // from a slow body transfer.
-        let ttfb = &r.ttfb;
-        if ttfb.count > 0 {
-            let _ = write!(
-                out,
-                "    ttfb:\n      min:  {} ms\n      p50:  {} ms\n      p95:  {} ms\n      max:  {} ms\n",
-                fmt(ttfb.min),
-                fmt(ttfb.p50),
-                fmt(ttfb.p95),
-                fmt(ttfb.max),
-            );
-        }
-        if !r.failure_counts.is_empty() {
-            let dist: Vec<String> = r
-                .failure_counts
-                .iter()
-                .map(|f| style.fail(format!("{}: {}", f.kind, f.count)))
-                .collect();
-            let _ = writeln!(out, "    failures: {}", dist.join(", "));
-        }
-        if !r.status_counts.is_empty() {
-            // Each observed status is colored by its class like `render_http`
-            // (2xx green, 3xx yellow, 4xx/5xx red); the whole `200x5` token is
-            // painted so the count shares the status's color.
-            let dist: Vec<String> = r
-                .status_counts
-                .iter()
-                .map(|s| {
-                    let token = format!("{}x{}", s.status, s.count);
-                    match s.status {
-                        200..=299 => (*style).pass(token),
-                        300..=399 => (*style).warn(token),
-                        400..=599 => (*style).fail(token),
-                        _ => token,
-                    }
-                })
-                .collect();
-            let _ = writeln!(out, "    status:   {}", dist.join(", "));
-        }
-    }
-    out
-}
-
-fn format_rate(rate: f64) -> String {
-    format!("{:.1}%", rate * 100.0)
-}
-
-fn fmt(v: Option<u64>) -> String {
-    v.map_or_else(|| "-".to_string(), |n| n.to_string())
-}
-
-/// Render traceroute hops as human text.
-#[must_use]
-pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
-    let mut out = String::from("Traceroute\n");
-    // Column width shared across rows: the historical 40-wide host column
-    // stays so short rows are byte-identical, but a longer hostname / IPv6
-    // literal widens the column so the rtt column never lands ragged.
-    let host_w = hops
-        .iter()
-        .map(|h| {
-            if h.lost || h.addr.is_none() {
-                0
-            } else {
-                route_host_cell(h).len()
-            }
-        })
-        .max()
-        .unwrap_or(0)
-        .max(40);
-    for hop in hops {
-        if hop.lost || hop.addr.is_none() {
-            let _ = writeln!(out, "  {:>2}  {}", hop.ttl, style.fail("*"));
-            continue;
-        }
-        let host = route_host_cell(hop);
-        let rtt = hop.rtt_ms.map_or_else(|| "-".to_string(), |ms| format!("{ms} ms"));
-        let _ = writeln!(out, "  {:>2}  {host:<host_w$} {rtt}", hop.ttl);
-    }
-    out
-}
-
-/// The host cell shown for an answered traceroute hop: `name (addr)` when a
-/// hostname is known, the bare address otherwise.
-fn route_host_cell(hop: &RouteHop) -> String {
-    let addr = hop.addr.map_or_else(String::new, |a| a.to_string());
-    let hostname = hop
-        .hostname
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .map(escape_control_chars);
-    match hostname {
-        Some(n) => format!("{n} ({addr})"),
-        None => addr,
-    }
-}
-
-/// The host cell shown for an answered repeated-traceroute hop (may list
-/// several distinct addresses across runs).
-fn route_repeat_host_cell(hop: &crate::RouteHopStats) -> String {
-    let addrs = hop.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-    let hostname = hop
-        .hostname
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .map(escape_control_chars);
-    match hostname {
-        Some(n) => format!("{n} ({addrs})"),
-        None => addrs,
-    }
-}
-
-/// Render a repeated-traceroute aggregation as human text.
-///
-/// Each hop shows how many runs it answered in, a min/p50/max latency bound,
-/// and a `path changed` marker when its router changed between runs.
-#[must_use]
-pub fn render_route_repeat(style: &Style, repeat: &RouteRepeat) -> String {
-    let mut out = format!("Traceroute ({} runs)\n", repeat.runs);
-    // Shared host column width like `render_route`: 40 when all hosts fit,
-    // widened to the longest host so the answered/lost columns stay aligned.
-    let host_w = repeat
-        .hops
-        .iter()
-        .filter(|h| h.answered > 0)
-        .map(|h| route_repeat_host_cell(h).len())
-        .max()
-        .unwrap_or(0)
-        .max(40);
-    for hop in &repeat.hops {
-        if hop.answered == 0 {
-            let star = style.fail("*");
-            // Anchor the answer-rate column at the same `host_w` as answered
-            // rows, using the same single-space separator (`*` is 1 plain
-            // char; pad by its width, not the ANSI-wrapped length, so coloured
-            // and plain rows align).
-            let pad = " ".repeat(host_w - 1);
-            let _ = writeln!(
-                out,
-                "  {:>2}  {star}{pad} {}/{}",
-                hop.ttl,
-                0,
-                style.fail(format!("{} (lost)", repeat.runs))
-            );
-            continue;
-        }
-        let host = route_repeat_host_cell(hop);
-        let mut line = format!(
-            "  {:>2}  {host:<host_w$} {}/{} answered",
-            hop.ttl, hop.answered, repeat.runs
-        );
-        let mut tail: Vec<String> = Vec::new();
-        if let Some(ms) = hop.rtt.min {
-            tail.push(format!("min {ms} ms"));
-        }
-        if let Some(ms) = hop.rtt.p50 {
-            tail.push(format!("p50 {ms} ms"));
-        }
-        if let Some(ms) = hop.rtt.max {
-            tail.push(format!("max {ms} ms"));
-        }
-        if hop.path_changed {
-            tail.push(style.warn("path changed"));
-        }
-        if !tail.is_empty() {
-            line.push_str("  ");
-            line.push_str(&tail.join("  "));
-        }
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
-}
-
-/// Render the severity badge colored by how bad the diagnosis is: `HIGH` red,
-/// `MEDIUM` yellow, `INFO` cyan; `LOW` stays plain.
-#[must_use]
-fn render_severity_badge(style: Style, severity: Severity) -> String {
-    let text = format!("{severity:?}").to_uppercase();
-    match severity {
-        Severity::High => style.fail(text),
-        Severity::Medium => style.warn(text),
-        Severity::Info => style.info(text),
-        Severity::Low => text,
-    }
-}
-
-/// Render diagnoses as human text.
-#[must_use]
-pub fn render_diagnoses(style: &Style, diagnoses: &[Diagnosis]) -> String {
-    let mut out = String::from("Diagnosis\n");
-    for d in diagnoses {
-        let _ = writeln!(
-            out,
-            "[{}] {:?} ({:?} confidence)",
-            render_severity_badge(*style, d.severity),
-            d.category,
-            d.confidence
-        );
-        let _ = writeln!(out, "    {}", escape_control_chars(&d.summary));
-        if !d.evidence.is_empty() {
-            out.push_str("    Evidence:\n");
-            for e in &d.evidence {
-                let _ = writeln!(out, "      - {}", escape_control_chars(&e.detail));
-            }
-        }
-        if !d.possible_causes.is_empty() {
-            out.push_str("    Possible causes:\n");
-            for c in &d.possible_causes {
-                let _ = writeln!(out, "      - {}", escape_control_chars(c));
-            }
-        }
-        out.push('\n');
-    }
-    // A final verdict line answers a fleet scan's one question — "did anything
-    // turn up?" — without reading every row. Rendered only when a non-Healthy
-    // diagnosis exists, so a healthy run stays byte-identical. Colored red
-    // when any High-severity anomaly is present, yellow otherwise.
-    let anomaly_count = diagnoses
-        .iter()
-        .filter(|d| d.category != DiagnosticCategory::Healthy)
-        .count();
-    if anomaly_count > 0 {
-        let mut parts: Vec<String> = Vec::new();
-        for severity in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
-            let count = diagnoses
-                .iter()
-                .filter(|d| d.category != DiagnosticCategory::Healthy && d.severity == severity)
-                .count();
-            if count > 0 {
-                parts.push(format!("{severity:?}: {count}").to_uppercase());
-            }
-        }
-        let token = format!("Anomalies: {anomaly_count} ({})", parts.join(", "));
-        let line = if diagnoses.iter().any(|d| d.severity == Severity::High) {
-            style.fail(token)
-        } else {
-            style.warn(token)
-        };
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
+/// Returns the serializer error.
+pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{
-        Confidence, DiagnosticCategory, DnsRecord, DnsRecordType, Evidence, FailureCount, FailureKind, LatencyStats,
-        ProbeError, ResolverKind, Severity,
+        CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType,
+        DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, LatencyStats, ProbeError, ProbeResult,
+        ResolverKind, Severity, TcpObservation, TlsObservation,
     };
     use crate::style::Style;
+    use crate::{RouteHop, RouteRepeat};
 
     fn dns_obs(
         resolver: ResolverKind,
@@ -851,6 +87,7 @@ mod tests {
             error: error.map(|m| ProbeError {
                 kind: FailureKind::Dns,
                 message: m.into(),
+                stage: None,
             }),
         }
     }
@@ -874,12 +111,11 @@ mod tests {
             failure: (!cert).then(|| ProbeError {
                 kind: FailureKind::TlsHandshake,
                 message: "handshake failed".into(),
+                stage: None,
             }),
         }
     }
 
-    /// Contract-style checks: every public renderer emits expected content and
-    /// `to_json` yields parseable JSON. Exact column alignment is not asserted.
     #[test]
     fn render_dns_covers_success_and_failure() {
         let obs = [
@@ -912,7 +148,6 @@ mod tests {
 
     #[test]
     fn render_dns_handles_empty_and_no_records() {
-        // A success with no records and no latency -> "no records".
         let obs = [dns_obs(ResolverKind::System, DnsRecordType::A, &[], None, None)];
         assert!(render_dns(&Style::plain(), "example.com", &obs).contains("no records"));
         assert!(render_dns(&Style::plain(), "example.com", &[]).contains("DNS example.com"));
@@ -920,12 +155,6 @@ mod tests {
 
     #[test]
     fn render_dns_keeps_every_observation_not_just_the_first_per_resolver() {
-        // `diagnose --reverse` on a multi-address host adds one System PTR
-        // observation per resolved address; the human report must keep all of
-        // them (each labelled with the address it answers) instead of
-        // rendering only the first, matching JSON/CSV which iterate the full
-        // set. The dedicated `dns` command yields one observation per
-        // (resolver, record type), so its output is unchanged by this.
         let ptr = |addr: &str, target: &str| DnsObservation {
             hostname: addr.to_string(),
             resolver: ResolverKind::System,
@@ -968,11 +197,6 @@ mod tests {
 
     #[test]
     fn render_dns_does_not_double_name_a_bracketed_ipv6_literal() {
-        // `diagnose --reverse [::1]` keeps the brackets in the section header
-        // (`DNS [::1]`) while the reverse observation is relabelled with the
-        // bare IP (`::1`). The same address must not trigger the per-address
-        // label — that would render `PTR : ::1 :: localhost.` and read as a
-        // double name. A genuinely different address still labels.
         let ptr = |addr: &str, target: &str| DnsObservation {
             hostname: addr.to_string(),
             resolver: ResolverKind::System,
@@ -989,12 +213,9 @@ mod tests {
         );
         assert!(out.contains("PTR : localhost"), "the record must render plainly: {out}");
 
-        // The same rule applies the other way round: a bare header vs a
-        // bracketed observation is also the same address.
         let out = render_dns(&Style::plain(), "::1", &[ptr("[::1]", "localhost")]);
         assert!(!out.contains("[::1] ::"), "no label either way: {out}");
 
-        // A different address still carries its label.
         let out = render_dns(&Style::plain(), "[::1]", &[ptr("::1", "localhost")]);
         let mixed = render_dns(&Style::plain(), "[::1]", &[ptr("192.0.2.9", "other.example")]);
         assert!(
@@ -1089,6 +310,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::ConnectionRefused,
                     message: "refused".into(),
+                    stage: None,
                 }),
             },
             TcpObservation {
@@ -1098,6 +320,7 @@ mod tests {
                 failure: Some(ProbeError {
                     kind: FailureKind::Timeout,
                     message: "timed out".into(),
+                    stage: None,
                 }),
             },
         ];
@@ -1107,7 +330,6 @@ mod tests {
         assert!(out.contains("12 ms"));
         assert!(out.contains("connection refused"));
         assert!(out.contains("timeout"));
-        // Failure without a ProbeError object falls back to the string "failed".
         let bare = [TcpObservation {
             destination: "4.4.4.4:443".parse().unwrap(),
             success: false,
@@ -1128,7 +350,6 @@ mod tests {
         assert!(out.contains("CN=example.com"));
         assert!(out.contains("issued by"));
         assert!(out.contains("handshake failed"));
-        // Certificate without validity range degrades to no parenthetical.
         let no_validity = render_cert(
             Style::plain(),
             &CertificateSummary {
@@ -1140,7 +361,6 @@ mod tests {
             },
         );
         assert_eq!(no_validity, "CN=x issued by CN=y");
-        // Success without latency reports 0 ms but does not panic.
         assert!(out.contains("latency: 42 ms"));
     }
 
@@ -1181,6 +401,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::Http,
                 message: "request failed".into(),
+                stage: None,
             }),
         };
         let no_status = HttpObservation {
@@ -1200,8 +421,6 @@ mod tests {
             latency_ms: Some(1),
             failure: None,
         };
-        // Headers received but no body ever completed: rendered as visibly
-        // incomplete, and without an explicit protocol HTTP/1.1 is assumed.
         let truncated = HttpObservation {
             destination: "4.4.4.4:443".parse().unwrap(),
             host: "example.com".into(),
@@ -1225,9 +444,6 @@ mod tests {
         assert!(out.contains("200"));
         assert!(out.contains("redirect: https://example.com/login"));
         assert!(out.contains("body: 1234 bytes"));
-        // The HTTPS report must now surface the serving certificate and the
-        // SAN-coverage verdict (parity with the `tls` command), not just the
-        // negotiated TLS version/ALPN.
         assert!(
             out.contains("cert : CN=example.com"),
             "http report must show the cert: {out}"
@@ -1237,11 +453,8 @@ mod tests {
             "http report must show a covers verdict: {out}"
         );
         assert!(out.contains("request failed"));
-        // A failed observation must name its protocol so the HTTP/1.1, HTTP/2
-        // and HTTP/3 rows of a failing host are distinguishable.
         assert!(out.contains("HTTP/2 http"), "failure row must name the protocol: {out}");
         assert!(out.contains("no status"));
-        // Without an explicit protocol, HTTP/1.1 is assumed.
         assert!(out.contains("HTTP/1.1"));
         assert!(out.contains("301"));
         assert!(out.contains("body: incomplete"), "stalled body must be visible: {out}");
@@ -1249,9 +462,6 @@ mod tests {
 
     #[test]
     fn render_http_labels_a_cleartext_block_http() {
-        // `http --plain` / `diagnose --plain` carry no TLS observation:
-        // heading the block `HTTPS` would present a plaintext endpoint as
-        // encrypted, against the `HTTP/1.1` rows underneath.
         let plain = HttpObservation {
             destination: "192.0.2.1:80".parse().unwrap(),
             host: "example.com".into(),
@@ -1274,7 +484,6 @@ mod tests {
             out.starts_with("HTTP\n"),
             "a cleartext block must be labelled HTTP, not HTTPS: {out}"
         );
-        // Any TLS observation flips the block back to HTTPS.
         let with_tls = HttpObservation {
             tls: Some(crate::model::TlsObservation {
                 destination: "192.0.2.1:443".parse().unwrap(),
@@ -1293,15 +502,12 @@ mod tests {
             render_http(&Style::plain(), std::slice::from_ref(&with_tls)).starts_with("HTTPS\n"),
             "a TLS block keeps the HTTPS label"
         );
-        // A TLS run whose handshake *failed* must stay `HTTPS` too: the
-        // observation cannot signal the intended protocol on its own (`tls` is
-        // only recorded on success), and mislabelling it `HTTP` would present
-        // a failed-encryption endpoint as a plaintext one.
         let failed_tls = HttpObservation {
             tls: None,
             failure: Some(crate::model::ProbeError {
                 kind: crate::model::FailureKind::TlsHandshake,
                 message: "tls handshake eof".into(),
+                stage: None,
             }),
             ..with_tls
         };
@@ -1331,6 +537,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::Http,
                 message: "body reset".into(),
+                stage: None,
             }),
         };
         let out = render_http(&Style::plain(), &[failed]);
@@ -1355,8 +562,6 @@ mod tests {
 
     #[test]
     fn render_http_shows_body_content_snippet() {
-        // A captured body snippet is rendered as a `body content:` line; the
-        // explicit … marks truncation when the body continued past the cap.
         let ok = HttpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             host: "example.com".into(),
@@ -1406,11 +611,6 @@ mod tests {
 
     #[test]
     fn render_http_marks_a_capped_body_as_not_the_true_size() {
-        // The same byte count is read differently depending on why the read
-        // stopped: a body that hit the `max-body-bytes` cap is *not* known to
-        // be that size (the response may continue past it), so it must be
-        // marked capped instead of reading as `body: N bytes` — which a user
-        // would take to be the true response length.
         let capped = HttpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             host: "example.com".into(),
@@ -1437,7 +637,6 @@ mod tests {
             !out.contains("\n    body: 1048576 bytes"),
             "a capped body must not read as `body: N bytes`: {out}"
         );
-        // The same byte count with body_capped unset is the genuine size.
         let mut complete = capped;
         complete.body_capped = false;
         let out = render_http(&Style::plain(), &[complete]);
@@ -1486,7 +685,6 @@ mod tests {
         assert!(out.contains("p99:"));
         assert!(out.contains("jitter:"));
         assert!(out.contains("timeout: 2"));
-        // No samples -> latency block omitted; no failures -> defaults.
         assert!(out.contains("0.0%"));
     }
 
@@ -1519,9 +717,6 @@ mod tests {
         assert!(out.contains("dns: 1"));
         assert!(out.contains("ttl: 300 s"));
         assert!(out.contains("p50:"));
-        // The latency block must report the same percentiles as `render_probe`
-        // (min/p50/p90/p95/p99/max/jitter) — p90 is present in `--json` and
-        // must not silently vanish from the human repeat view.
         assert!(
             out.contains("p90:"),
             "dns-repeat human view shows the p90 column:\n{out}"
@@ -1565,7 +760,6 @@ mod tests {
         assert!(out.contains("Traceroute"));
         assert!(out.contains("r1.example.com (192.0.2.1)"));
         assert!(out.contains("3 ms"));
-        // Lost hop prints `*`; a reachable hop with no RTT prints `-`.
         assert!(out.contains('*'));
         assert!(out.contains("192.0.2.4"));
     }
@@ -1614,9 +808,6 @@ mod tests {
         assert!(out.contains("max 4 ms"), "max latency missing: {out}");
         assert!(out.contains("path changed"), "divergent hop must be flagged: {out}");
         assert!(out.contains("0/2 (lost)"), "fully-lost hop must render as lost: {out}");
-        // Lost hops must anchor their answer-rate column at the same `host_w`
-        // as answered hops — the `0/2 (lost)` token must align with `2/2
-        // answered`. (The shared host column is 40 wide here.)
         let answered_line = out.lines().find(|l| l.contains("2/2 answered")).expect("answered row");
         let lost_line = out.lines().find(|l| l.contains("(lost)")).expect("lost row");
         let answered_rate = answered_line.find("2/2 answered").expect("rate col in answered row");
@@ -1632,6 +823,7 @@ mod tests {
         let healthy = Diagnosis {
             severity: Severity::Info,
             category: DiagnosticCategory::Healthy,
+            rule: "healthy",
             confidence: Confidence::High,
             summary: "everything fine".into(),
             evidence: vec![Evidence {
@@ -1642,6 +834,7 @@ mod tests {
         let anomaly = Diagnosis {
             severity: Severity::High,
             category: DiagnosticCategory::TotalConnectivityLoss,
+            rule: "total_connectivity_loss",
             confidence: Confidence::Medium,
             summary: "no tcp".into(),
             evidence: vec![Evidence {
@@ -1649,20 +842,17 @@ mod tests {
             }],
             possible_causes: vec!["server down".into(), "firewall".into()],
         };
-        // A healthy-only run stays unchanged: no trailer.
         assert!(
             !render_diagnoses(&Style::plain(), std::slice::from_ref(&healthy)).contains("Anomalies:"),
             "healthy run must have no trailer"
         );
         let out = render_diagnoses(&Style::plain(), &[healthy, anomaly]);
         assert!(out.contains("Diagnosis"));
-        assert!(out.contains("[INFO] Healthy (High confidence)"));
-        assert!(out.contains("[HIGH] TotalConnectivityLoss (Medium confidence)"));
+        assert!(out.contains("[INFO] healthy (HIGH confidence)"));
+        assert!(out.contains("[HIGH] total_connectivity_loss (MEDIUM confidence)"));
         assert!(out.contains("Evidence:"));
         assert!(out.contains("Possible causes:"));
         assert!(out.contains("firewall"));
-        // A final verdict trailer is appended only when an anomaly exists, and
-        // names the High-severity count.
         assert!(out.contains("Anomalies: 1 (HIGH: 1)"), "verdict trailer missing: {out}");
     }
 
@@ -1671,6 +861,7 @@ mod tests {
         let mk = |severity, category| Diagnosis {
             severity,
             category,
+            rule: "test_rule",
             confidence: Confidence::Low,
             summary: "s".into(),
             evidence: Vec::new(),
@@ -1686,13 +877,11 @@ mod tests {
             plain.contains("Anomalies: 2 (HIGH: 1, MEDIUM: 1)"),
             "severity aggregation missing: {plain}"
         );
-        // High severity present -> the whole trailer line is red.
         let colored = render_diagnoses(&Style::colored_for_tests(), &mixed);
         assert!(
             colored.contains("\x1b[31mAnomalies: 2 (HIGH: 1, MEDIUM: 1)\x1b[0m"),
             "trailer must be red when any High anomaly is present: {colored:?}"
         );
-        // Medium-only -> yellow; an all-INFO/Low anomaly list stays plain.
         let med = [mk(Severity::Medium, DiagnosticCategory::Certificate)];
         let colored_med = render_diagnoses(&Style::colored_for_tests(), &med);
         assert!(
@@ -1711,35 +900,27 @@ mod tests {
         let json = to_json(&Probe {
             dest: "1.1.1.1:443".into(),
             ok: true,
-        });
+        })
+        .expect("serializable probe");
         let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed["dest"], "1.1.1.1:443");
         assert_eq!(parsed["ok"], true);
-        // An empty collection still serializes as `[]` (not null or absent).
         let empty: Vec<u64> = Vec::new();
-        assert_eq!(to_json(&empty), "[]");
+        assert_eq!(to_json(&empty).expect("empty array serializes"), "[]");
     }
 
     #[test]
     fn days_from_civil_inverts_known_dates() {
-        // 1970-01-01 is epoch day 0.
         assert_eq!(days_from_civil(1970, 1, 1), 0);
-        // 2000-01-01 is 10957 days after the epoch (canonical Hinnant value);
-        // the next day is 10958.
         assert_eq!(days_from_civil(2000, 1, 1), 10_957);
         assert_eq!(days_from_civil(2000, 1, 2), 10_958);
-        // Later dates are larger day counts.
         assert!(days_from_civil(2026, 7, 29) > days_from_civil(2026, 7, 1));
     }
 
     #[test]
     fn days_until_measures_expiry_relative_to_today() {
-        // The epoch reference date is far in the past.
         assert!(days_until_from_rfc3339("1970-01-01T00:00:00Z").is_some_and(|d| d < -1000));
 
-        // A timestamp built from `today + 5` must read as exactly 5 days out —
-        // the same `days_from_civil` the production code uses makes the
-        // round-trip exact with no time-of-day skew.
         let now_days = i64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1752,7 +933,6 @@ mod tests {
         let rfc = format!("{y:04}-{m:02}-{d:02}T00:00:00Z");
         assert_eq!(days_until_from_rfc3339(&rfc), Some(5), "5 days out: {rfc}");
 
-        // Malformed input is rejected, not partially parsed.
         assert_eq!(days_until_from_rfc3339("garbage"), None);
         assert_eq!(days_until_from_rfc3339("not-a-date"), None);
     }
@@ -1766,27 +946,21 @@ mod tests {
             not_after_utc: Some(days_out_rfc3339(days)),
             sans: Vec::new(),
         };
-        // Far future: no lifetime annotation.
         let far = render_cert(Style::plain(), &cert(400));
         assert!(!far.contains("expires in"), "far expiry has no annotation: {far}");
         assert!(!far.contains("expired"), "far expiry has no annotation: {far}");
-        // Near expiry: annotated.
         let near = render_cert(Style::plain(), &cert(5));
         assert!(near.contains("expires in 5 days"), "near expiry annotated: {near}");
-        // Expiring today: the clearer terminal phrasing, not "0 days".
         let today = render_cert(Style::plain(), &cert(0));
         assert!(today.contains("expires today"), "today expiry phrased clearly: {today}");
-        // Already expired: annotated.
         let past = render_cert(Style::plain(), &cert(-3));
         assert!(past.contains("expired"), "expired annotated: {past}");
     }
 
     #[test]
     fn rfc3339_in_past_compares_instants_not_calendar_days() {
-        // The epoch date is long past; a far-future date is not.
         assert!(rfc3339_is_in_past("2000-01-01T00:00:00Z"));
         assert!(!rfc3339_is_in_past("2999-01-01T00:00:00Z"));
-        // Unparseable input is never "in the past".
         assert!(!rfc3339_is_in_past("garbage"));
         assert!(!rfc3339_is_in_past("2026-99-99T99:99:99Z"));
         assert!(!rfc3339_is_in_past("2026-01-01T00:00:00"));
@@ -1795,10 +969,6 @@ mod tests {
 
     #[test]
     fn render_cert_reads_a_passed_same_day_expiry_as_expired() {
-        // `days_until_from_rfc3339` is calendar-day granularity: a cert whose
-        // notAfter was this morning is `days == 0` all day but has passed; the
-        // human report must read it red `expired`, not yellow `expires today`.
-        // A notAfter an hour in the past is deterministic for any runtime.
         let cert = CertificateSummary {
             subject: "CN=x".into(),
             issuer: "CN=y".into(),
@@ -1834,7 +1004,6 @@ mod tests {
             "SANs should be rendered: {out}"
         );
 
-        // No SANs -> no annotation (keeps old output shape).
         let none = CertificateSummary {
             subject: "CN=x".into(),
             issuer: "CN=y".into(),
@@ -1848,25 +1017,18 @@ mod tests {
     #[test]
     fn cert_covers_hostname_matches_rfc6125_semantics() {
         let sans = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
-        // Exact DNS match.
         assert!(cert_covers_hostname(
             "example.com",
             &sans(&["example.com", "www.example.com"])
         ));
-        // Case-insensitive.
         assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com"])));
-        // Wildcard covers a single left-most label.
         assert!(cert_covers_hostname("api.example.com", &sans(&["*.example.com"])));
-        // Wildcard does not cover multiple labels, nor the bare apex.
         assert!(!cert_covers_hostname("a.b.example.com", &sans(&["*.example.com"])));
         assert!(!cert_covers_hostname("example.com", &sans(&["*.example.com"])));
         assert!(!cert_covers_hostname(".example.com", &sans(&["*.example.com"])));
-        // IP-literal SNI matches an IP SAN exactly.
         assert!(cert_covers_hostname("127.0.0.1", &sans(&["127.0.0.1"])));
         assert!(!cert_covers_hostname("192.0.2.1", &sans(&["127.0.0.1"])));
-        // No match.
         assert!(!cert_covers_hostname("other.example", &sans(&["example.com"])));
-        // A fully-qualified trailing root dot is equivalent for matching.
         assert!(cert_covers_hostname("example.com.", &sans(&["example.com"])));
         assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com."])));
         assert!(cert_covers_hostname("127.0.0.1.", &sans(&["127.0.0.1"])));
@@ -1874,18 +1036,47 @@ mod tests {
 
     #[test]
     fn cert_covers_hostname_matches_bracketed_ipv6_literal_sni() {
-        // `Target::parse("[2001:db8::1]", _)` keeps the brackets on the host,
-        // which flows through to the SNI. The IP-literal branch parses the SNI
-        // as an address; brackets made that parse fail and dropped the match
-        // to a bare IP SAN (`covers ...: no` on a cert that does cover the
-        // address) — in the human TLS/HTTP reports, both CSVs, and the
-        // diagnose certificate-coverage rule.
         let sans = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert!(cert_covers_hostname("[2001:db8::1]", &sans(&["2001:db8::1"])));
         assert!(!cert_covers_hostname("[2001:db8::1]", &sans(&["2001:db8::2"])));
-        // Bracketed IPv4 (an unusual but accepted input form) matches too.
         assert!(cert_covers_hostname("[127.0.0.1]", &sans(&["127.0.0.1"])));
         assert!(cert_covers_hostname("2001:db8::1", &sans(&["2001:db8::1"])));
+    }
+
+    #[test]
+    fn render_tls_failure_keeps_captured_certificate_evidence() {
+        let rejected = TlsObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            sni: "example.com".into(),
+            success: false,
+            version: None,
+            cipher: None,
+            alpn: None,
+            certificate: Some(CertificateSummary {
+                subject: "CN=example.com".into(),
+                issuer: "CN=CA".into(),
+                not_before_utc: None,
+                not_after_utc: None,
+                sans: vec!["other.example".into()],
+            }),
+            latency_ms: None,
+            failure: Some(ProbeError {
+                kind: FailureKind::Certificate,
+                message: "certificate verify failed".into(),
+                stage: None,
+            }),
+        };
+        let out = render_tls(&Style::plain(), std::slice::from_ref(&rejected));
+        assert!(out.contains("cert :"), "captured certificate must render: {out}");
+        assert!(out.contains("CN=example.com"), "subject must render: {out}");
+        assert!(
+            out.contains("covers example.com: no"),
+            "coverage verdict must render: {out}"
+        );
+        assert!(
+            out.contains("certificate verify failed"),
+            "failure must still render: {out}"
+        );
     }
 
     #[test]
@@ -1914,10 +1105,6 @@ mod tests {
         assert!(render_tls(&Style::plain(), std::slice::from_ref(&mismatch)).contains("covers attacker.example: no"));
     }
 
-    /// RFC 3339 UTC string for the civil date `now + offset` days from today
-    /// at 23:59:59Z, used to build deterministic expiry timestamps in tests.
-    /// The near-end-of-day time keeps a `days == 0` fixture from being read as
-    /// already-passed once midnight passes.
     fn days_out_rfc3339(offset: i64) -> String {
         let now_days = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1928,7 +1115,6 @@ mod tests {
         format!("{y:04}-{m:02}-{d:02}T23:59:59Z")
     }
 
-    /// A colored [`Style`] for tests (bypasses the TTY/env gate).
     fn colored() -> Style {
         Style::colored_for_tests()
     }
@@ -1938,7 +1124,6 @@ mod tests {
         let colored = colored();
         let plain = Style::plain();
 
-        // TCP: PASS green, refused/timeout red; plain stays byte-identical.
         let tcp = [TcpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             success: true,
@@ -1947,8 +1132,6 @@ mod tests {
         }];
         let out = render_tcp(&colored, &tcp);
         assert!(out.contains("\x1b[32mPASS"), "PASS should be green: {out:?}");
-        // The plain style is byte-identical to the historical text: no escape
-        // codes anywhere, and the PASS line keeps its exact historical shape.
         let plain_out = render_tcp(&plain, &tcp);
         assert!(
             !plain_out.contains('\u{1b}'),
@@ -1962,17 +1145,16 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::ConnectionRefused,
                 message: "refused".into(),
+                stage: None,
             }),
         }];
         assert!(render_tcp(&colored, &fails).contains("\x1b[31m"));
 
-        // HTTP: 2xx green, 3xx yellow, 5xx red.
         assert_eq!(render_status(colored, 200), "\x1b[32m200\x1b[0m");
         assert_eq!(render_status(colored, 302), "\x1b[33m302\x1b[0m");
         assert_eq!(render_status(colored, 503), "\x1b[31m503\x1b[0m");
         assert_eq!(render_status(plain, 200), "200");
 
-        // Diagnosis badges: HIGH red, MEDIUM yellow, INFO cyan, LOW plain.
         assert_eq!(render_severity_badge(colored, Severity::High), "\x1b[31mHIGH\x1b[0m");
         assert_eq!(
             render_severity_badge(colored, Severity::Medium),
@@ -1984,9 +1166,6 @@ mod tests {
 
     #[test]
     fn unmeasured_latency_renders_dash_not_fabricated_zero() {
-        // A success row whose latency is absent (possible only by model
-        // construction — probe paths always record `Some`) must not present a
-        // fabricated "0 ms" as a measured value; `-` is the honest placeholder.
         let tcp = [TcpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             success: true,
@@ -2034,10 +1213,6 @@ mod tests {
 
     #[test]
     fn long_host_widens_column_so_status_aligns() {
-        // A destination longer than the historical fixed 24-wide column must
-        // not shove its status token past where the shorter rows put theirs:
-        // the column widens to the longest destination, keeping the rows
-        // aligned. Short-only output stays byte-identical.
         let short = [TcpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             success: true,
@@ -2065,8 +1240,6 @@ mod tests {
             },
         ];
         let long_out = render_tcp(&Style::plain(), &long);
-        // Both rows must place the PASS status token at the same column: the
-        // widest destination (the long hostname) sets the shared width.
         let col = |line: &str| line.find("PASS").expect("row has PASS");
         let mut lines = long_out.lines().filter(|l| l.contains("PASS"));
         let first = lines.next().expect("first PASS row");
@@ -2076,17 +1249,11 @@ mod tests {
             col(second),
             "PASS column must align under a long host:\n{long_out}"
         );
-        // And the historical 24-wide shape is preserved when all hosts fit.
         assert_ne!(short_out, long_out);
     }
 
     #[test]
     fn colored_render_equals_plain_after_stripping_escape_bytes() {
-        // The column-alignment hazard that ANSI would otherwise introduce: if
-        // any renderer padded a *colored* token (so the escape bytes counted
-        // toward the width), the columns under a colored style would drift
-        // from the plain style. Every padded token is painted whole, so
-        // removing SGR escape sequences reproduces the plain text exactly.
         let colored = colored();
         let plain = Style::plain();
 
@@ -2104,7 +1271,6 @@ mod tests {
             "TCP columns stable: {colored_tcp:?}"
         );
 
-        // Capture the failure row too (its `{err:10}` pad must be painted whole).
         let tcp_fail = [TcpObservation {
             destination: "2.2.2.2:443".parse().unwrap(),
             success: false,
@@ -2112,6 +1278,7 @@ mod tests {
             failure: Some(ProbeError {
                 kind: FailureKind::ConnectionRefused,
                 message: "refused".into(),
+                stage: None,
             }),
         }];
         let colored_fail = render_tcp(&colored, &tcp_fail);
@@ -2122,8 +1289,6 @@ mod tests {
             "fail pad stable: {colored_fail:?}"
         );
 
-        // HTTP status class colors live at the end of an unpadded row, so they
-        // cannot shift a column either.
         let http = HttpObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             host: "example.com".into(),
@@ -2141,8 +1306,6 @@ mod tests {
             latency_ms: Some(9),
             failure: None,
         };
-        // Render the same observation with both styles; `from_ref` avoids a
-        // clone of the whole observation for the (immutable) colored pass.
         let colored_http = render_http(&colored, std::slice::from_ref(&http));
         let plain_http = render_http(&plain, &[http]);
         assert_eq!(
@@ -2152,9 +1315,6 @@ mod tests {
         );
     }
 
-    /// Remove ANSI SGR escape sequences (`ESC[...m`) from a string, so a
-    /// colored render can be compared with the same render under a plain style
-    /// to prove escape bytes never shift column alignment.
     fn strip_sgr(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars().peekable();
@@ -2177,7 +1337,6 @@ mod tests {
     fn colored_marks_route_losses_expiry_and_cert_coverage() {
         let colored = colored();
 
-        // A lost route hop's `*` is red.
         let hops = [RouteHop {
             ttl: 2,
             addr: None,
@@ -2187,7 +1346,6 @@ mod tests {
         }];
         assert!(render_route(&colored, &hops).contains("\x1b[31m*\x1b[0m"));
 
-        // Repeat aggregation: `(lost)` red, `path changed` yellow.
         let repeat = RouteRepeat {
             runs: 2,
             hops: vec![
@@ -2217,7 +1375,6 @@ mod tests {
             "path change yellow: {out:?}"
         );
 
-        // Certificate lifetime: expired red, expiring yellow.
         let expired = CertificateSummary {
             subject: "CN=x".into(),
             issuer: "CN=y".into(),
@@ -2232,7 +1389,6 @@ mod tests {
         };
         assert!(render_cert(colored, &near).contains("\x1b[33m (expires in 5 days)\x1b[0m"));
 
-        // `covers <host>: no` is red in TLS and HTTPS reports.
         let tls_no = TlsObservation {
             destination: "1.1.1.1:443".parse().unwrap(),
             sni: "attacker.example".into(),
@@ -2277,6 +1433,7 @@ mod tests {
         let diagnosis = Diagnosis {
             severity: Severity::Medium,
             category: DiagnosticCategory::Certificate,
+            rule: "certificate_expired",
             confidence: Confidence::Medium,
             summary: "bad cert\x1b[31m".into(),
             evidence: vec![Evidence {
@@ -2294,9 +1451,6 @@ mod tests {
 
     #[test]
     fn escape_control_chars_neutralizes_terminal_control_characters() {
-        // ANSI escape (would spoof the tool's own verdict color), newlines
-        // (would split the body-content row), and other C0 controls must all
-        // render as visible escapes; ordinary text passes through unchanged.
         assert_eq!(escape_control_chars("ok"), "ok");
         assert_eq!(escape_control_chars("\x1b[31mFAIL\x1b[0m"), "\\x1b[31mFAIL\\x1b[0m");
         assert_eq!(escape_control_chars("line1\nline2"), "line1\\nline2");

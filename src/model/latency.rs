@@ -145,8 +145,6 @@ mod tests {
         assert_eq!(sum.max, Some(1000));
         assert_eq!(sum.p50, Some(500));
         assert_eq!(sum.p90, Some(900));
-        // Nearest-rank: rank = ceil(p/100 * n); for n=10 p95 and p99 map to
-        // the largest sample.
         assert_eq!(sum.p95, Some(1000));
         assert_eq!(sum.p99, Some(1000));
     }
@@ -164,12 +162,6 @@ mod tests {
 
     #[test]
     fn jitter_uses_the_exact_not_truncated_mean() {
-        // `[0, 0, 0, 4, 4]` has a true mean of 8/5 and population std dev of
-        // sqrt(19.2/5) ≈ 1.96 → jitter 1. Centering the variance on the
-        // truncated mean (1) instead pulls the samples further from the center
-        // (variance 21/5, std dev ≈ 2.05) and would report jitter 2 — the
-        // systematic overestimate the cell confines to sub-ms around 0 but
-        // compounds on larger spreads.
         let mut s = LatencyStats::default();
         for v in [0, 0, 0, 4, 4] {
             s.push(v);
