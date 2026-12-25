@@ -1,0 +1,76 @@
+name: Build release asset
+
+on:
+    workflow_dispatch:
+        inputs:
+            tag:
+                description: Existing release tag (for example v0.3.0)
+                required: true
+            os:
+                description: GitHub runner label
+                required: true
+                default: macos-15-intel
+            target:
+                description: Rust target triple
+                required: true
+                default: aarch64-apple-darwin
+            os_name:
+                description: OS name used in the asset filename
+                required: true
+                default: macos
+            architecture:
+                description: Architecture used in the asset filename
+                required: true
+                default: arm64
+            binary_postfix:
+                description: Binary filename postfix (for example .exe)
+                required: false
+                default: ""
+
+permissions:
+    contents: write
+
+jobs:
+    asset:
+        name: Build ${{ inputs.os_name }}-${{ inputs.architecture }} asset
+        runs-on: ${{ inputs.os }}
+        steps:
+            -   name: Checkout release tag
+                uses: actions/checkout@v7
+                with:
+                    ref: ${{ inputs.tag }}
+            -   name: Install Rust toolchain
+                uses: dtolnay/rust-toolchain@stable
+                with:
+                    toolchain: "1.100"
+                    targets: ${{ inputs.target }}
+            -   uses: Swatinem/rust-cache@v2
+            -   name: Build release binary
+                run: cargo build --release --locked --target ${{ inputs.target }}
+            -   name: Package binary
+                shell: bash
+                run: |
+                    cd "target/${{ inputs.target }}/release"
+
+                    BINARY_NAME="ip-x${{ inputs.binary_postfix }}"
+                    if [[ "${{ runner.os }}" == "macOS" ]]; then
+                      file "$BINARY_NAME"
+                      lipo -info "$BINARY_NAME"
+                      strip "$BINARY_NAME"
+                    fi
+
+                    RELEASE_NAME="ip-x-${{ inputs.tag }}-${{ inputs.os_name }}-${{ inputs.architecture }}"
+                    tar czvf "$RELEASE_NAME.tar.gz" "$BINARY_NAME"
+
+                    if [[ "${{ runner.os }}" == "Windows" ]]; then
+                      certutil -hashfile "$RELEASE_NAME.tar.gz" sha256 | grep -E '[A-Fa-f0-9]{64}' > "$RELEASE_NAME.sha256"
+                    else
+                      shasum -a 256 "$RELEASE_NAME.tar.gz" > "$RELEASE_NAME.sha256"
+                    fi
+            -   name: Upload release assets
+                uses: softprops/action-gh-release@v3
+                with:
+                    tag_name: ${{ inputs.tag }}
+                    files: |
+                        target/${{ inputs.target }}/release/ip-x-${{ inputs.tag }}-*.tar.gz
+                        target/${{ inputs.target }}/release/ip-x-${{ inputs.tag }}-*.sha256

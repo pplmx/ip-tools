@@ -50,14 +50,15 @@ jobs:
         permissions:
             contents: write
         strategy:
+            fail-fast: false
             matrix:
                 job:
-                    -   os: macos-latest
+                    -   os: macos-15-intel
                         os-name: macos
                         target: x86_64-apple-darwin
                         architecture: x86_64
                         binary-postfix: ""
-                    -   os: macos-latest
+                    -   os: macos-15-intel
                         os-name: macos
                         target: aarch64-apple-darwin
                         architecture: arm64
