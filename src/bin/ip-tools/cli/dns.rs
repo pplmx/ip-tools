@@ -173,19 +173,13 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
 
     // `--strict`: a failed lookup / failed repeat row is an observation, but
-    // scripting/CI wants a non-zero exit when any resolver on any target
-    // could not answer. Output is still rendered in full either way.
+    // scripting/CI wants a non-zero exit when a resolver could not answer.
+    // Mirrors the probe family's split-horizon rule: a system-resolver error
+    // is suppressed when an explicit resolver answered the same record type,
+    // while any configured-resolver failure still counts. Output is still
+    // rendered in full either way.
     if strict {
-        let failed: usize = outputs
-            .iter()
-            .map(|o| {
-                if o.repeat {
-                    o.results.iter().filter(|r| r.failures > 0).count()
-                } else {
-                    o.observations.iter().filter(|obs| obs.error.is_some()).count()
-                }
-            })
-            .sum();
+        let failed: usize = outputs.iter().map(strict_failure_count).sum();
         if failed > 0 {
             eprintln!("Error: {failed} DNS lookup(s) failed (--strict)");
             return ExitCode::FAILURE;
@@ -201,6 +195,52 @@ struct TargetDns {
     repeat: bool,
     observations: Vec<DnsObservation>,
     results: Vec<DnsRepeatResult>,
+}
+
+/// Count strict-mode DNS failures for one target.
+///
+/// Mirrors the probe family's split-horizon rule: a system-resolver error is
+/// suppressed when an explicit custom/encrypted resolver produced a valid
+/// answer for the same record type, while any configured-resolver failure
+/// still counts (even if the system resolver answered). NODATA is a valid
+/// empty answer, not a failure.
+fn strict_failure_count(target: &TargetDns) -> usize {
+    if target.repeat {
+        return target
+            .results
+            .iter()
+            .filter(|result| {
+                if result.failures == 0 {
+                    return false;
+                }
+                let system_with_custom_answer = matches!(result.resolver, ResolverKind::System)
+                    && target.results.iter().any(|other| {
+                        !matches!(other.resolver, ResolverKind::System)
+                            && other.record_type == result.record_type
+                            && other.successes > 0
+                    });
+                !system_with_custom_answer
+            })
+            .map(|result| result.failures)
+            .sum();
+    }
+
+    target
+        .observations
+        .iter()
+        .filter(|obs| {
+            if obs.error.is_none() {
+                return false;
+            }
+            let system_with_custom_answer = matches!(obs.resolver, ResolverKind::System)
+                && target.observations.iter().any(|other| {
+                    !matches!(other.resolver, ResolverKind::System)
+                        && other.record_type == obs.record_type
+                        && other.error.is_none()
+                });
+            !system_with_custom_answer
+        })
+        .count()
 }
 
 /// Resolve one target (system + `--server` + `--doh` + `--dot`) for each
@@ -583,5 +623,70 @@ mod tests {
         assert_eq!(parse_record_type("ptr"), Some(DnsRecordType::Ptr));
         assert_eq!(parse_record_type("A"), Some(DnsRecordType::A));
         assert_eq!(parse_record_type("PT"), None);
+    }
+
+    fn strict_obs(resolver: ResolverKind, record_type: DnsRecordType, failed: bool) -> DnsObservation {
+        DnsObservation {
+            hostname: "host.example".into(),
+            resolver,
+            record_type,
+            records: Vec::new(),
+            ttl: None,
+            latency_ms: (!failed).then_some(1),
+            error: failed.then(|| ip_tools::model::ProbeError {
+                kind: ip_tools::model::FailureKind::Timeout,
+                message: "timed out".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn strict_failure_count_matches_probe_split_horizon_rule() {
+        let custom = || ResolverKind::Custom("192.0.2.53:53".parse().unwrap());
+        let target = |observations| TargetDns {
+            host: "host.example".into(),
+            repeat: false,
+            observations,
+            results: Vec::new(),
+        };
+
+        // System NXDOMAIN with a custom answer for the same type is split-horizon:
+        // the custom resolver answered, so strict mode stays quiet.
+        assert_eq!(
+            strict_failure_count(&target(vec![
+                strict_obs(ResolverKind::System, DnsRecordType::A, true),
+                strict_obs(custom(), DnsRecordType::A, false),
+            ])),
+            0
+        );
+        // A custom answer for A does not mask a system AAAA failure.
+        assert_eq!(
+            strict_failure_count(&target(vec![
+                strict_obs(ResolverKind::System, DnsRecordType::Aaaa, true),
+                strict_obs(custom(), DnsRecordType::A, false),
+            ])),
+            1
+        );
+        // A custom resolver failure still fails even when the system answered.
+        assert_eq!(
+            strict_failure_count(&target(vec![
+                strict_obs(ResolverKind::System, DnsRecordType::A, false),
+                strict_obs(custom(), DnsRecordType::A, true),
+            ])),
+            1
+        );
+        // No custom answer: system failure counts.
+        assert_eq!(
+            strict_failure_count(&target(vec![strict_obs(ResolverKind::System, DnsRecordType::A, true,)])),
+            1
+        );
+        // NODATA (error-free empty answer) is a valid custom answer.
+        assert_eq!(
+            strict_failure_count(&target(vec![
+                strict_obs(ResolverKind::System, DnsRecordType::Aaaa, true),
+                strict_obs(custom(), DnsRecordType::Aaaa, false),
+            ])),
+            0
+        );
     }
 }

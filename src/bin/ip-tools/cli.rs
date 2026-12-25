@@ -629,109 +629,19 @@ fn sni_arg() -> Arg {
         .help("present this hostname as SNI (and HTTP Host) instead of the target host")
 }
 
-/// Validate a `--doh` / `--dot` endpoint value: non-empty and free of
-/// whitespace/control characters. Both are hostname/URL-shaped, so whitespace
-/// is malformed and control bytes would otherwise flow into resolver labels
-/// and error text in reports.
-fn endpoint_arg(s: &str) -> Result<String, String> {
-    if s.is_empty() {
-        return Err("must be a non-empty endpoint".to_string());
-    }
-    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("{s:?} must not contain whitespace or control characters"));
-    }
+fn doh_arg_value(s: &str) -> Result<String, String> {
+    ip_tools::dns::validate_doh_endpoint(s)?;
     Ok(s.to_string())
 }
 
-/// Validate the `host[:port]` / `[v6][:port]` syntax used by both encrypted
-/// resolver flags (without resolving or opening a socket).
-fn endpoint_authority_arg(authority: &str, flag: &str) -> Result<(), String> {
-    if authority.is_empty() {
-        return Err(format!("{flag} endpoint has an empty host"));
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((addr, tail)) = rest.split_once(']') else {
-            return Err(format!("{flag} endpoint has an unterminated '['"));
-        };
-        if addr.is_empty() {
-            return Err(format!("{flag} endpoint has an empty host"));
-        }
-        if addr.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(format!("{flag} endpoint bracketed host must be an IPv6 literal"));
-        }
-        if !tail.is_empty() {
-            let port = tail
-                .strip_prefix(':')
-                .ok_or_else(|| format!("{flag} endpoint has a malformed bracket authority"))?;
-            endpoint_port_arg(port, flag)?;
-        }
-    } else if authority.matches(':').count() > 1 {
-        return Err(format!(
-            "{flag} endpoint has an unbracketed IPv6 authority (use [addr]:port)"
-        ));
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        endpoint_host_arg(host, flag)?;
-        endpoint_port_arg(port, flag)?;
-    } else {
-        endpoint_host_arg(authority, flag)?;
-    }
-    Ok(())
-}
-
-fn endpoint_host_arg(host: &str, flag: &str) -> Result<(), String> {
-    if host.is_empty() {
-        return Err(format!("{flag} endpoint has an empty host"));
-    }
-    if rustls_pki_types::ServerName::try_from(host.to_string()).is_err() {
-        return Err(format!(
-            "{flag} endpoint host {host:?} is not a valid DNS name or IP literal"
-        ));
-    }
-    Ok(())
-}
-
-fn endpoint_port_arg(port: &str, flag: &str) -> Result<u16, String> {
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{flag} endpoint has a non-numeric port"));
-    }
-    let value = port
-        .parse::<u16>()
-        .map_err(|_| format!("{flag} endpoint has a port outside 1..=65535"))?;
-    if value == 0 {
-        return Err(format!("{flag} endpoint port must be in 1..=65535"));
-    }
-    Ok(value)
-}
-
-fn doh_arg_value(s: &str) -> Result<String, String> {
-    let s = endpoint_arg(s)?;
-    let rest = s
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("DoH endpoint {s:?} must be an https:// URL"))?;
-    let rest = rest.split_once(['?', '#']).map_or(rest, |(before, _)| before);
-    let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
-    endpoint_authority_arg(authority, "DoH")?;
-    Ok(s)
-}
-
 fn dot_arg_value(s: &str) -> Result<String, String> {
-    let s = endpoint_arg(s)?;
-    endpoint_authority_arg(&s, "DoT")?;
-    Ok(s)
+    ip_tools::dns::validate_dot_endpoint(s)?;
+    Ok(s.to_string())
 }
 
 fn server_arg_value(s: &str) -> Result<String, String> {
-    if let Ok(addr) = s.parse::<SocketAddr>() {
-        if addr.port() == 0 {
-            return Err(format!("invalid DNS server {s:?}; port must be in 1..=65535"));
-        }
-        return Ok(s.to_string());
-    }
-    if s.parse::<IpAddr>().is_ok() {
-        Ok(s.to_string())
-    } else {
-        Err(format!("invalid DNS server {s:?}; expected IP or IP:port"))
-    }
+    ip_tools::dns::parse_server_addr(s)?;
+    Ok(s.to_string())
 }
 
 fn status_spec_arg(s: &str) -> Result<String, String> {
@@ -752,7 +662,7 @@ fn validate_sni(s: &str) -> Result<String, String> {
     if s.is_empty() {
         return Err("must be a non-empty DNS name or IP literal".to_string());
     }
-    let bare = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(s);
+    let bare = strip_host_brackets(s);
     if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok(s.to_string());
     }
@@ -2016,17 +1926,7 @@ pub fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, Strin
     let mut servers = Vec::new();
     if let Some(values) = sub_m.get_many::<String>("server") {
         for raw in values {
-            let parsed = if let Ok(addr) = raw.parse::<SocketAddr>() {
-                addr
-            } else if let Ok(ip) = raw.parse::<IpAddr>() {
-                SocketAddr::new(ip, 53)
-            } else {
-                return Err(format!("invalid DNS server {raw:?}; expected IP or IP:port"));
-            };
-            if parsed.port() == 0 {
-                return Err(format!("invalid DNS server {raw:?}; port must be in 1..=65535"));
-            }
-            servers.push(parsed);
+            servers.push(ip_tools::dns::parse_server_addr(raw)?);
         }
     }
     Ok(servers)
@@ -2595,11 +2495,12 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_arg_rejects_empty_whitespace_and_control_input() {
-        assert!(endpoint_arg("https://1.1.1.1/dns-query").is_ok());
-        assert!(endpoint_arg("[::1]:853").is_ok());
+    fn endpoint_validation_rejects_empty_whitespace_and_control_input() {
+        assert!(doh_arg_value("https://1.1.1.1/dns-query").is_ok());
+        assert!(dot_arg_value("[::1]:853").is_ok());
         for bad in ["", "https://1.1.1.1/a b", "1.1.1.1\n:853", "https://1.1.1.1/\x1b[31m"] {
-            assert!(endpoint_arg(bad).is_err(), "endpoint {bad:?} must be rejected");
+            assert!(doh_arg_value(bad).is_err(), "DoH endpoint {bad:?} must be rejected");
+            assert!(dot_arg_value(bad).is_err(), "DoT endpoint {bad:?} must be rejected");
         }
     }
 

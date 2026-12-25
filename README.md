@@ -132,7 +132,10 @@ per-target array; `--strict` fails if any resolver on any target failed.
 A NOERROR answer with no records of the requested type (NODATA, e.g. AAAA on
 an IPv4-only host) is a successful empty answer — rendered as
 `no <TYPE> records found` and counted as a success; NXDOMAIN, SERVFAIL,
-timeouts and other resolver errors remain failures.
+timeouts and other resolver errors remain failures. `--strict` follows the
+probe family's split-horizon rule: a system-resolver error is suppressed when
+an explicit `--server`/`--doh`/`--dot` resolver answered the same record type,
+while any configured-resolver failure still counts.
 Every multi-target command also reads a target list from a file or stdin:
 `@hosts.txt` expands to the file's `host[:port]` lines (blank lines and `#`
 comments skipped) and `-` reads them from stdin, so a big sweep doesn't need

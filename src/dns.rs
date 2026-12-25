@@ -1045,9 +1045,63 @@ fn parse_endpoint_port(text: &str, label: &str, endpoint: &str) -> Result<u16, S
     Ok(port)
 }
 
+fn validate_endpoint_text(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} endpoint must not be empty"));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{label} endpoint {value:?} must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a `--doh` endpoint URL without opening a socket.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the URL is not an `https://` URL,
+/// contains whitespace/control bytes, or has a malformed authority/port.
+pub fn validate_doh_endpoint(url: &str) -> Result<(), String> {
+    parse_doh_url(url).map(|_| ())
+}
+
+/// Validate a `--dot` endpoint (`host[:port]` or `[v6][:port]`) without
+/// opening a socket.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the endpoint is empty, contains
+/// whitespace/control bytes, or has a malformed authority/port.
+pub fn validate_dot_endpoint(endpoint: &str) -> Result<(), String> {
+    parse_dot_endpoint(endpoint).map(|_| ())
+}
+
+/// Parse a `--server` value (`IP` or `IP:port`, defaulting to port 53) into a
+/// concrete socket address.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the value is not an IP/IP:port or
+/// names port 0.
+pub fn parse_server_addr(raw: &str) -> Result<SocketAddr, String> {
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!("invalid DNS server {raw:?}; port must be in 1..=65535"));
+        }
+        return Ok(addr);
+    }
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    Err(format!("invalid DNS server {raw:?}; expected IP or IP:port"))
+}
+
 /// Split an `https://host[:port]/path` endpoint URL into its components
 /// (port defaults to 443, path to `/dns-query`).
 fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
+    validate_endpoint_text(url, "DoH")?;
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| format!("DoH endpoint {url:?} must be an https:// URL"))?;
@@ -1180,9 +1234,7 @@ async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<IpAddr, 
 /// Split a `host[:port]` `DoT` endpoint into (host, port), defaulting the port
 /// to 853 (RFC 7858). Bracketed IPv6 and host:port forms are accepted.
 fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String> {
-    if endpoint.is_empty() {
-        return Err("DoT endpoint must not be empty".to_string());
-    }
+    validate_endpoint_text(endpoint, "DoT")?;
     let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
         match rest.split_once(']') {
             Some((addr, "")) if addr.parse::<Ipv6Addr>().is_ok() => (addr.to_string(), 853),

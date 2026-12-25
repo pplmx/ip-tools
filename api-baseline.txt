@@ -17,6 +17,9 @@ pub async fn ip_tools::dns::DnsClient::resolve_repeat(&self, &str, ip_tools::mod
 pub fn ip_tools::dns::aggregate_repeat(&[ip_tools::model::dns::DnsObservation], ip_tools::model::dns::DnsRecordType, usize) -> ip_tools::model::dns::DnsRepeatResult
 pub async fn ip_tools::dns::doh_query(&str, &str, ip_tools::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_tools::model::dns::DnsObservation
 pub async fn ip_tools::dns::dot_query(&str, &str, ip_tools::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_tools::model::dns::DnsObservation
+pub fn ip_tools::dns::parse_server_addr(&str) -> core::result::Result<core::net::socket_addr::SocketAddr, alloc::string::String>
+pub fn ip_tools::dns::validate_doh_endpoint(&str) -> core::result::Result<(), alloc::string::String>
+pub fn ip_tools::dns::validate_dot_endpoint(&str) -> core::result::Result<(), alloc::string::String>
 pub mod ip_tools::error
 pub enum ip_tools::error::DiagError
 pub ip_tools::error::DiagError::Config(alloc::string::String)

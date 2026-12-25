@@ -8,9 +8,7 @@
 //! the complete raw observation data (via serde `Serialize` on the model
 //! types) so external systems can build their own analysis.
 
-// String-building helpers prefer `push_str(&format!(..))` for readability; the
-// `format_push_string` lint (pedantic) flags this deliberately-chosen style.
-#![allow(clippy::format_push_string)]
+use std::fmt::Write as _;
 
 use crate::cert::CERT_EXPIRY_WINDOW_DAYS;
 pub use crate::cert::cert_covers_hostname;
@@ -42,7 +40,7 @@ fn presented_name_differs(presented: &str, destination: std::net::SocketAddr) ->
 #[must_use]
 pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) -> String {
     let mut out = String::new();
-    out.push_str(&format!("DNS {}\n", escape_control_chars(host)));
+    let _ = writeln!(out, "DNS {}", escape_control_chars(host));
 
     // Group by resolver, then list each record type's observations. Order is
     // stable: system first, then custom resolvers. Every observation is
@@ -59,7 +57,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
         }
     }
     for resolver in seen_resolvers {
-        out.push_str(&format!("  {}\n", escape_control_chars(&resolver.label())));
+        let _ = writeln!(out, "  {}", escape_control_chars(&resolver.label()));
         for rt in ALL_DNS_RECORD_TYPES {
             let matched: Vec<&DnsObservation> = observations
                 .iter()
@@ -84,7 +82,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
                 } else {
                     String::new()
                 };
-                out.push_str(&format!("    {:4}: {label}", rt_label(rt)));
+                let _ = write!(out, "    {:4}: {label}", rt_label(rt));
                 out.push_str(&render_dns_one(*style, obs));
                 out.push('\n');
             }
@@ -205,7 +203,7 @@ pub fn render_tcp(style: &Style, observations: &[TcpObservation]) -> String {
                 .map_or_else(|| "failed".to_string(), |e| e.kind.to_string());
             style.fail(format!("{err:10}"))
         };
-        out.push_str(&format!("  {:<dest_w$} {status}\n", obs.destination));
+        let _ = writeln!(out, "  {:<dest_w$} {status}", obs.destination);
     }
     out
 }
@@ -224,42 +222,43 @@ fn ms_or_dash(ms: Option<u64>) -> String {
 pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
     let mut out = String::from("TLS handshake\n");
     for obs in observations {
-        out.push_str(&format!("  {}\n", obs.destination));
+        let _ = writeln!(out, "  {}", obs.destination);
         // Show the name actually presented as SNI when it is not the literal
         // destination address (e.g. `--sni` overrode an IP-literal target:
         // `tls 1.2.3.4 --sni example.com` still connects to 1.2.3.4 but
         // handshakes as example.com).
         if presented_name_differs(&obs.sni, obs.destination) {
-            out.push_str(&format!("    SNI: {}\n", escape_control_chars(&obs.sni)));
+            let _ = writeln!(out, "    SNI: {}", escape_control_chars(&obs.sni));
         }
         if !obs.success {
             let err = obs.failure.as_ref().map_or_else(
                 || "failed".to_string(),
                 |e| format!("{} ({})", e.kind, escape_control_chars(&e.message)),
             );
-            out.push_str(&format!("    {}\n", style.fail(err)));
+            let _ = writeln!(out, "    {}", style.fail(err));
             continue;
         }
-        out.push_str(&format!(
-            "    TLS: {}\n",
+        let _ = writeln!(
+            out,
+            "    TLS: {}",
             escape_control_chars(obs.version.as_deref().unwrap_or("unknown"))
-        ));
+        );
         if let Some(cipher) = &obs.cipher {
-            out.push_str(&format!("    cipher: {}\n", escape_control_chars(cipher)));
+            let _ = writeln!(out, "    cipher: {}", escape_control_chars(cipher));
         }
         if let Some(alpn) = &obs.alpn {
-            out.push_str(&format!("    ALPN: {}\n", escape_control_chars(alpn)));
+            let _ = writeln!(out, "    ALPN: {}", escape_control_chars(alpn));
         }
         if let Some(cert) = &obs.certificate {
-            out.push_str(&format!("    cert : {}\n", render_cert(*style, cert)));
+            let _ = writeln!(out, "    cert : {}", render_cert(*style, cert));
             let covers = if cert_covers_hostname(&obs.sni, &cert.sans) {
                 style.pass("yes")
             } else {
                 style.fail("no")
             };
-            out.push_str(&format!("    covers {}: {covers}\n", escape_control_chars(&obs.sni)));
+            let _ = writeln!(out, "    covers {}: {covers}", escape_control_chars(&obs.sni));
         }
-        out.push_str(&format!("    latency: {}\n", ms_or_dash(obs.latency_ms)));
+        let _ = writeln!(out, "    latency: {}", ms_or_dash(obs.latency_ms));
     }
     out
 }
@@ -356,29 +355,30 @@ pub fn render_http_plain(style: &Style, observations: &[HttpObservation]) -> Str
 fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation]) -> String {
     let mut out = String::from(if plain { "HTTP\n" } else { "HTTPS\n" });
     for obs in observations {
-        out.push_str(&format!("  {}\n", obs.destination));
+        let _ = writeln!(out, "  {}", obs.destination);
         // Show the hostname presented as SNI/Host when it is not the literal
         // destination address (see `--sni`).
         if presented_name_differs(&obs.host, obs.destination) {
-            out.push_str(&format!("    host: {}\n", escape_control_chars(&obs.host)));
+            let _ = writeln!(out, "    host: {}", escape_control_chars(&obs.host));
         }
         // Show the requested path when it is not the default `/` (`--path`).
         if obs.path != "/" {
-            out.push_str(&format!("    path: {}\n", escape_control_chars(&obs.path)));
+            let _ = writeln!(out, "    path: {}", escape_control_chars(&obs.path));
         }
         if let Some(failure) = &obs.failure {
             // Name the protocol so the HTTP/1.1, HTTP/2 and HTTP/3 rows of a
             // failing host are distinguishable (a success row already shows
             // its protocol).
-            out.push_str(&format!(
-                "    {}\n",
+            let _ = writeln!(
+                out,
+                "    {}",
                 style.fail(format!(
                     "{} {} ({})",
                     escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
                     failure.kind,
                     escape_control_chars(&failure.message)
                 ))
-            ));
+            );
         }
         // Failed observations deliberately retain the evidence collected
         // before the failure (response status, headers, completed TLS/cert,
@@ -386,22 +386,23 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
         // discarding it. Skip the status line only when there is neither a
         // status nor a success observation to show.
         if obs.failure.is_none() || obs.status.is_some() {
-            out.push_str(&format!(
-                "    {} {}\n",
+            let _ = writeln!(
+                out,
+                "    {} {}",
                 escape_control_chars(obs.protocol.as_deref().unwrap_or("HTTP/1.1")),
                 obs.status
                     .map_or_else(|| "no status".to_string(), |s| render_status(style, s))
-            ));
+            );
         }
         if let Some(location) = &obs.location {
-            out.push_str(&format!("    redirect: {}\n", escape_control_chars(location)));
+            let _ = writeln!(out, "    redirect: {}", escape_control_chars(location));
         }
         if let Some(tls) = &obs.tls {
             if let Some(version) = &tls.version {
-                out.push_str(&format!("    TLS: {}\n", escape_control_chars(version)));
+                let _ = writeln!(out, "    TLS: {}", escape_control_chars(version));
             }
             if let Some(alpn) = &tls.alpn {
-                out.push_str(&format!("    ALPN: {}\n", escape_control_chars(alpn)));
+                let _ = writeln!(out, "    ALPN: {}", escape_control_chars(alpn));
             }
             // Parity with the `tls` command: surface the serving certificate
             // and the SAN-coverage verdict for the presented SNI. This is
@@ -409,13 +410,13 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             // inspection — especially under `--insecure`, where chain
             // validation is skipped and coverage is the only mismatch signal.
             if let Some(cert) = &tls.certificate {
-                out.push_str(&format!("    cert : {}\n", render_cert(style, cert)));
+                let _ = writeln!(out, "    cert : {}", render_cert(style, cert));
                 let covers = if cert_covers_hostname(&tls.sni, &cert.sans) {
                     style.pass("yes")
                 } else {
                     style.fail("no")
                 };
-                out.push_str(&format!("    covers {}: {covers}\n", escape_control_chars(&tls.sni)));
+                let _ = writeln!(out, "    covers {}: {covers}", escape_control_chars(&tls.sni));
             }
         }
         // Show the diagnostic-relevant response headers (server identity,
@@ -441,11 +442,12 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
                     | "alt-svc"
                     | "set-cookie"
             ) {
-                out.push_str(&format!(
-                    "    {}: {}\n",
+                let _ = writeln!(
+                    out,
+                    "    {}: {}",
                     escape_control_chars(name),
                     escape_control_chars(value)
-                ));
+                );
             }
         }
         if let Some(bytes) = obs.body_bytes {
@@ -454,9 +456,9 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             // would otherwise be reported as ending exactly at the cap count,
             // which reads as its real length. Mark it explicitly.
             if obs.body_capped {
-                out.push_str(&format!("    {}: {bytes} bytes\n", style.warn("body (capped)")));
+                let _ = writeln!(out, "    {}: {bytes} bytes", style.warn("body (capped)"));
             } else {
-                out.push_str(&format!("    body: {bytes} bytes\n"));
+                let _ = writeln!(out, "    body: {bytes} bytes");
             }
         } else if obs.status.is_some() {
             // Headers were received but the body never completed. A stalled
@@ -467,7 +469,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             } else {
                 "body: incomplete (timed out)"
             };
-            out.push_str(&format!("    {}\n", style.warn(label)));
+            let _ = writeln!(out, "    {}", style.warn(label));
         }
         if let Some(snippet) = &obs.body_snippet {
             out.push_str("    body content: ");
@@ -475,10 +477,10 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             out.push('\n');
         }
         if obs.failure.is_none() || obs.latency_ms.is_some() {
-            out.push_str(&format!("    latency: {}\n", ms_or_dash(obs.latency_ms)));
+            let _ = writeln!(out, "    latency: {}", ms_or_dash(obs.latency_ms));
         }
         if let Some(ttfb) = obs.ttfb_ms {
-            out.push_str(&format!("    ttfb:    {ttfb} ms\n"));
+            let _ = writeln!(out, "    ttfb:    {ttfb} ms");
         }
     }
     out
@@ -494,39 +496,33 @@ pub fn render_dns_repeat(style: &Style, host: &str, results: &[DnsRepeatResult])
         // Identify the resolver and record type on the row, like `render_dns`
         // groups by resolver then lists each record type's addresses.
         let label = escape_control_chars(&r.resolver.label());
-        out.push_str(&format!("  {label} {}\n", rt_label(r.record_type)));
-        out.push_str(&format!("    attempts: {}\n", r.attempts));
-        out.push_str(&format!(
-            "    success:  {} ({:.1}%)\n",
-            r.successes,
-            r.success_rate * 100.0
-        ));
-        out.push_str(&format!(
-            "    failure:  {}\n",
+        let _ = writeln!(out, "  {label} {}", rt_label(r.record_type));
+        let _ = writeln!(out, "    attempts: {}", r.attempts);
+        let _ = writeln!(out, "    success:  {} ({:.1}%)", r.successes, r.success_rate * 100.0);
+        let _ = writeln!(
+            out,
+            "    failure:  {}",
             if r.failures > 0 {
                 style.fail(r.failures.to_string())
             } else {
                 r.failures.to_string()
             }
-        ));
+        );
         for fc in &r.failure_counts {
-            out.push_str(&format!(
-                "      - {}\n",
-                style.fail(format!("{}: {}", fc.kind, fc.count))
-            ));
+            let _ = writeln!(out, "      - {}", style.fail(format!("{}: {}", fc.kind, fc.count)));
         }
         if let Some(ttl) = r.ttl {
-            out.push_str(&format!("    ttl: {ttl} s\n"));
+            let _ = writeln!(out, "    ttl: {ttl} s");
         }
         if r.latency.count > 0 {
             out.push_str("    latency:\n");
-            out.push_str(&format!("      min:  {}\n", ms_or_dash(r.latency.min)));
-            out.push_str(&format!("      p50:  {}\n", ms_or_dash(r.latency.p50)));
-            out.push_str(&format!("      p90:  {}\n", ms_or_dash(r.latency.p90)));
-            out.push_str(&format!("      p95:  {}\n", ms_or_dash(r.latency.p95)));
-            out.push_str(&format!("      p99:  {}\n", ms_or_dash(r.latency.p99)));
-            out.push_str(&format!("      max:  {}\n", ms_or_dash(r.latency.max)));
-            out.push_str(&format!("      jitter: {}\n", ms_or_dash(r.latency.jitter)));
+            let _ = writeln!(out, "      min:  {}", ms_or_dash(r.latency.min));
+            let _ = writeln!(out, "      p50:  {}", ms_or_dash(r.latency.p50));
+            let _ = writeln!(out, "      p90:  {}", ms_or_dash(r.latency.p90));
+            let _ = writeln!(out, "      p95:  {}", ms_or_dash(r.latency.p95));
+            let _ = writeln!(out, "      p99:  {}", ms_or_dash(r.latency.p99));
+            let _ = writeln!(out, "      max:  {}", ms_or_dash(r.latency.max));
+            let _ = writeln!(out, "      jitter: {}", ms_or_dash(r.latency.jitter));
         }
     }
     out
@@ -548,8 +544,9 @@ pub fn to_json<T: serde::Serialize>(value: &T) -> String {
 pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
     let mut out = String::from("Repeated probes\n");
     for r in results {
-        out.push_str(&format!("  {}\n", r.destination));
-        out.push_str(&format!(
+        let _ = writeln!(out, "  {}", r.destination);
+        let _ = write!(
+            out,
             "    attempts: {}\n    success:  {} ({})\n    failure:  {}\n",
             r.attempts,
             r.successes,
@@ -559,10 +556,11 @@ pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
             } else {
                 r.failures.to_string()
             }
-        ));
+        );
         let lat = &r.latency;
         if lat.count > 0 {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "    latency:\n      min:  {} ms\n      p50:  {} ms\n      p90:  {} ms\n      p95:  {} ms\n      p99:  {} ms\n      max:  {} ms\n      jitter: {} ms\n",
                 fmt(lat.min),
                 fmt(lat.p50),
@@ -571,7 +569,7 @@ pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
                 fmt(lat.p99),
                 fmt(lat.max),
                 fmt(lat.jitter),
-            ));
+            );
         }
         // Server-response latency (HTTP repeats only): the time from sending
         // the request to receiving the response headers, aggregated separately
@@ -579,13 +577,14 @@ pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
         // from a slow body transfer.
         let ttfb = &r.ttfb;
         if ttfb.count > 0 {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "    ttfb:\n      min:  {} ms\n      p50:  {} ms\n      p95:  {} ms\n      max:  {} ms\n",
                 fmt(ttfb.min),
                 fmt(ttfb.p50),
                 fmt(ttfb.p95),
                 fmt(ttfb.max),
-            ));
+            );
         }
         if !r.failure_counts.is_empty() {
             let dist: Vec<String> = r
@@ -593,7 +592,7 @@ pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
                 .iter()
                 .map(|f| style.fail(format!("{}: {}", f.kind, f.count)))
                 .collect();
-            out.push_str(&format!("    failures: {}\n", dist.join(", ")));
+            let _ = writeln!(out, "    failures: {}", dist.join(", "));
         }
         if !r.status_counts.is_empty() {
             // Each observed status is colored by its class like `render_http`
@@ -612,7 +611,7 @@ pub fn render_probe(style: &Style, results: &[ProbeResult]) -> String {
                     }
                 })
                 .collect();
-            out.push_str(&format!("    status:   {}\n", dist.join(", ")));
+            let _ = writeln!(out, "    status:   {}", dist.join(", "));
         }
     }
     out
@@ -647,12 +646,12 @@ pub fn render_route(style: &Style, hops: &[RouteHop]) -> String {
         .max(40);
     for hop in hops {
         if hop.lost || hop.addr.is_none() {
-            out.push_str(&format!("  {:>2}  {}\n", hop.ttl, style.fail("*")));
+            let _ = writeln!(out, "  {:>2}  {}", hop.ttl, style.fail("*"));
             continue;
         }
         let host = route_host_cell(hop);
         let rtt = hop.rtt_ms.map_or_else(|| "-".to_string(), |ms| format!("{ms} ms"));
-        out.push_str(&format!("  {:>2}  {host:<host_w$} {rtt}\n", hop.ttl));
+        let _ = writeln!(out, "  {:>2}  {host:<host_w$} {rtt}", hop.ttl);
     }
     out
 }
@@ -712,12 +711,13 @@ pub fn render_route_repeat(style: &Style, repeat: &RouteRepeat) -> String {
             // char; pad by its width, not the ANSI-wrapped length, so coloured
             // and plain rows align).
             let pad = " ".repeat(host_w - 1);
-            out.push_str(&format!(
-                "  {:>2}  {star}{pad} {}/{}\n",
+            let _ = writeln!(
+                out,
+                "  {:>2}  {star}{pad} {}/{}",
                 hop.ttl,
                 0,
                 style.fail(format!("{} (lost)", repeat.runs))
-            ));
+            );
             continue;
         }
         let host = route_repeat_host_cell(hop);
@@ -766,23 +766,24 @@ fn render_severity_badge(style: Style, severity: Severity) -> String {
 pub fn render_diagnoses(style: &Style, diagnoses: &[Diagnosis]) -> String {
     let mut out = String::from("Diagnosis\n");
     for d in diagnoses {
-        out.push_str(&format!(
-            "[{}] {:?} ({:?} confidence)\n",
+        let _ = writeln!(
+            out,
+            "[{}] {:?} ({:?} confidence)",
             render_severity_badge(*style, d.severity),
             d.category,
             d.confidence
-        ));
-        out.push_str(&format!("    {}\n", escape_control_chars(&d.summary)));
+        );
+        let _ = writeln!(out, "    {}", escape_control_chars(&d.summary));
         if !d.evidence.is_empty() {
             out.push_str("    Evidence:\n");
             for e in &d.evidence {
-                out.push_str(&format!("      - {}\n", escape_control_chars(&e.detail)));
+                let _ = writeln!(out, "      - {}", escape_control_chars(&e.detail));
             }
         }
         if !d.possible_causes.is_empty() {
             out.push_str("    Possible causes:\n");
             for c in &d.possible_causes {
-                out.push_str(&format!("      - {}\n", escape_control_chars(c)));
+                let _ = writeln!(out, "      - {}", escape_control_chars(c));
             }
         }
         out.push('\n');
