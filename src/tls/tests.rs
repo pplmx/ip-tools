@@ -1,0 +1,69 @@
+use super::*;
+
+#[test]
+fn protocol_versions_select_the_requested_single_version() {
+    let auto = protocol_versions(TlsProtocol::Auto);
+    assert!(auto.iter().any(|v| v.version == rustls::ProtocolVersion::TLSv1_3));
+    assert!(auto.iter().any(|v| v.version == rustls::ProtocolVersion::TLSv1_2));
+
+    let v13 = protocol_versions(TlsProtocol::Tls13);
+    assert_eq!(v13.len(), 1);
+    assert_eq!(v13[0].version, rustls::ProtocolVersion::TLSv1_3);
+
+    let v12 = protocol_versions(TlsProtocol::Tls12);
+    assert_eq!(v12.len(), 1);
+    assert_eq!(v12[0].version, rustls::ProtocolVersion::TLSv1_2);
+}
+
+#[test]
+fn formats_epoch_as_utc() {
+    assert_eq!(format_utc(946_782_245).as_deref(), Some("2000-01-02T03:04:05Z"));
+    assert!(format_utc(1_785_500_000).is_some());
+    assert_eq!(format_utc(-1), None);
+}
+
+#[tokio::test]
+async fn invalid_sni_is_rejected_without_opening_a_tcp_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    listener.set_nonblocking(true).expect("nonblocking listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let obs = probe_insecure(addr, "not a host name", Duration::from_secs(2)).await;
+    assert!(!obs.success, "invalid SNI must fail: {obs:?}");
+    assert_eq!(
+        obs.failure.as_ref().map(|e| e.kind),
+        Some(FailureKind::Protocol),
+        "invalid SNI is a protocol/caller error: {obs:?}"
+    );
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("invalid SNI must not open a TCP connection, got {other:?}"),
+    }
+}
+
+#[test]
+fn plaintext_hint_fires_only_on_a_non_tls_record_parse_failure() {
+    assert!(plaintext_hint("received corrupt message of type InvalidContentType", "localhost").is_some());
+    assert!(plaintext_hint("received corrupt message of type Unknown", "localhost").is_some());
+    assert!(
+        plaintext_hint("received fatal alert: UnknownCa", "localhost").is_none(),
+        "a TLS alert is not a cleartext answer"
+    );
+    assert!(
+        plaintext_hint("certificate verify failed", "localhost").is_none(),
+        "a verification failure is a different mistake"
+    );
+    let hint = plaintext_hint("received corrupt message", "vhost.example").unwrap();
+    assert!(hint.contains("cleartext") && hint.contains("--plain"), "{hint}");
+    assert!(hint.contains("vhost.example"), "{hint}");
+}
+
+#[test]
+fn default_verifier_and_insecure_configs_are_cached() {
+    let (Some(a), Some(b)) = (default_server_verifier(), default_server_verifier()) else {
+        panic!("system trust store must build a verifier in this environment");
+    };
+    assert!(Arc::ptr_eq(&a, &b));
+    let plain = insecure_client_config(ALPN_HTTP1, TlsProtocol::Auto);
+    let plain_again = insecure_client_config(ALPN_HTTP1, TlsProtocol::Auto);
+    assert!(Arc::ptr_eq(&plain, &plain_again));
+}

@@ -1,0 +1,485 @@
+use crate::model::{
+    DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, FailureKind, ProbeError, ProbeStage, ResolverKind,
+};
+use hickory_resolver::TokioResolver;
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ProtocolConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+/// Configured DNS resolvers (system plus custom servers).
+#[derive(Clone)]
+pub struct DnsClient {
+    system: Option<TokioResolver>,
+    custom: HashMap<SocketAddr, CustomResolvers>,
+    timeout: Duration,
+}
+
+#[derive(Clone)]
+pub(super) struct CustomResolvers {
+    udp: TokioResolver,
+    tcp: TokioResolver,
+}
+
+impl DnsClient {
+    /// Build a DNS client for the system resolver plus `custom_servers`.
+    #[must_use]
+    pub fn new(custom_servers: &[SocketAddr], timeout: Duration, attempts: usize) -> Self {
+        let apply_options = |out: &mut ResolverOpts| {
+            out.timeout = timeout;
+            out.attempts = attempts.max(1);
+            out.cache_size = 0;
+        };
+
+        let system = TokioResolver::builder_tokio().ok().and_then(|mut b| {
+            apply_options(b.options_mut());
+            b.build().ok()
+        });
+
+        let mut custom = HashMap::with_capacity(custom_servers.len());
+        for &server in custom_servers {
+            let config_for = |protocol: ProtocolConfig| {
+                ResolverConfig::from_parts(None, Vec::new(), vec![name_server_config(server, protocol)])
+            };
+            let build = |protocol: ProtocolConfig| -> Option<TokioResolver> {
+                let mut resolver =
+                    TokioResolver::builder_with_config(config_for(protocol), TokioRuntimeProvider::default());
+                apply_options(resolver.options_mut());
+                resolver.options_mut().use_hosts_file = ResolveHosts::Never;
+                resolver.build().ok()
+            };
+            if let (Some(udp), Some(tcp)) = (build(ProtocolConfig::Udp), build(ProtocolConfig::Tcp)) {
+                custom.insert(server, CustomResolvers { udp, tcp });
+            }
+        }
+
+        Self {
+            system,
+            custom,
+            timeout,
+        }
+    }
+
+    /// Resolve `host`/`record_type` against every configured resolver concurrently.
+    pub async fn resolve(&self, host: &str, record_type: DnsRecordType) -> Vec<DnsObservation> {
+        let mut tasks = tokio::task::JoinSet::new();
+        if let Some(resolver) = &self.system {
+            tasks.spawn(query(
+                resolver.clone(),
+                self.timeout,
+                ResolverKind::System,
+                host.to_string(),
+                record_type,
+            ));
+        }
+        for (&server, resolvers) in &self.custom {
+            tasks.spawn(query_custom(
+                server,
+                resolvers.clone(),
+                self.timeout,
+                host.to_string(),
+                record_type,
+            ));
+        }
+
+        let mut results = Vec::with_capacity(tasks.len());
+        while let Some(res) = tasks.join_next().await {
+            if let Ok(obs) = res {
+                results.push(obs);
+            }
+        }
+        results.sort_by_key(|o| resolver_sort_key(&o.resolver));
+        if results.is_empty() {
+            results.push(no_resolver_observation(host, record_type));
+        }
+        results
+    }
+
+    /// Query `attempts` times sequentially and aggregate per resolver/record type.
+    pub async fn resolve_repeat(
+        &self,
+        host: &str,
+        record_type: DnsRecordType,
+        attempts: usize,
+    ) -> Vec<DnsRepeatResult> {
+        let mut per_resolver: Vec<(ResolverKind, Vec<DnsObservation>)> = Vec::new();
+        for _ in 0..attempts {
+            let obs = self.resolve(host, record_type).await;
+            for o in obs {
+                let key = o.resolver.clone();
+                match per_resolver.iter_mut().find(|(r, _)| *r == key) {
+                    Some((_, bucket)) => bucket.push(o),
+                    None => per_resolver.push((key, vec![o])),
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(per_resolver.len());
+        for (_resolver, bucket) in per_resolver {
+            out.push(aggregate_repeat(&bucket, record_type, attempts));
+        }
+        out.sort_by_key(|r| resolver_sort_key(&r.resolver));
+        out
+    }
+}
+
+pub(super) fn no_resolver_observation(host: &str, record_type: DnsRecordType) -> DnsObservation {
+    DnsObservation {
+        hostname: host.to_string(),
+        resolver: ResolverKind::System,
+        record_type,
+        records: Vec::new(),
+        ttl: None,
+        latency_ms: None,
+        error: Some(ProbeError { kind: FailureKind::Dns, message: "no DNS resolver available (system resolver configuration could not be read and no custom server was constructed)"
+            .to_string(), stage: None }),
+    }
+}
+
+pub(super) fn resolver_sort_key(resolver: &ResolverKind) -> (u8, String) {
+    let rank = match resolver {
+        ResolverKind::System => 0,
+        ResolverKind::Custom(_) => 1,
+        ResolverKind::Doh(_) => 2,
+        ResolverKind::Dot(_) => 3,
+    };
+    (rank, resolver.label())
+}
+
+/// Aggregate repeated DNS observations into a [`DnsRepeatResult`].
+#[must_use]
+pub fn aggregate_repeat(bucket: &[DnsObservation], record_type: DnsRecordType, attempts: usize) -> DnsRepeatResult {
+    let mut latency = crate::model::LatencyStats::default();
+    let mut failures: HashMap<FailureKind, usize> = HashMap::new();
+    let mut successes = 0usize;
+    let mut failed = 0usize;
+    let mut min_ttl: Option<u32> = None;
+    for obs in bucket {
+        if let Some(ms) = obs.latency_ms {
+            successes += 1;
+            latency.push(ms);
+            if let Some(t) = obs.ttl {
+                min_ttl = Some(min_ttl.map_or(t, |m| m.min(t)));
+            }
+        } else {
+            failed += 1;
+            let kind = obs.error.as_ref().map_or(FailureKind::Unknown, |err| err.kind);
+            *failures.entry(kind).or_default() += 1;
+        }
+    }
+    let accounted = successes + failed;
+    let attempts = attempts.max(accounted);
+    let unobserved = attempts - accounted;
+    if unobserved > 0 {
+        failed += unobserved;
+        *failures.entry(FailureKind::Unknown).or_default() += unobserved;
+    }
+    let mut failure_counts: Vec<crate::model::FailureCount> = failures
+        .into_iter()
+        .map(|(kind, count)| crate::model::FailureCount { kind, count })
+        .collect();
+    failure_counts.sort_by_key(|f| (std::cmp::Reverse(f.count), f.kind as u8));
+    DnsRepeatResult {
+        resolver: bucket.first().map_or(ResolverKind::System, |o| o.resolver.clone()),
+        record_type,
+        attempts,
+        successes,
+        failures: failed,
+        success_rate: if attempts == 0 {
+            0.0
+        } else {
+            successes as f64 / attempts as f64
+        },
+        latency: latency.summarize(),
+        failure_counts,
+        ttl: min_ttl,
+    }
+}
+
+pub(super) fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -> NameServerConfig {
+    let mut connection = ConnectionConfig::new(protocol);
+    connection.port = server.port();
+    NameServerConfig::new(server.ip(), true, vec![connection])
+}
+
+pub(super) const fn is_nodata(err: &hickory_resolver::net::NetError) -> bool {
+    matches!(
+        err,
+        hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(
+            hickory_resolver::net::NoRecords {
+                response_code: ResponseCode::NoError,
+                ..
+            }
+        ))
+    )
+}
+
+async fn query(
+    resolver: TokioResolver,
+    timeout: Duration,
+    kind: ResolverKind,
+    host: String,
+    record_type: DnsRecordType,
+) -> DnsObservation {
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(timeout, resolver_lookup(&resolver, &host, record_type)).await;
+
+    let (latency_ms, records, ttl, error) = match outcome {
+        Ok(Ok((records, ttl))) => (Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        Ok(Err(e)) if is_nodata(&e) => (Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
+        Ok(Err(e)) => (
+            None,
+            Vec::new(),
+            None,
+            Some(net_error_probe_error(&host, record_type, timeout, &e)),
+        ),
+        Err(_elapsed) => (
+            None,
+            Vec::new(),
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+                stage: None,
+            }),
+        ),
+    };
+
+    DnsObservation {
+        hostname: host,
+        resolver: kind,
+        record_type,
+        latency_ms,
+        ttl,
+        records,
+        error,
+    }
+}
+
+pub(super) fn should_fallback_to_tcp(err: &hickory_resolver::net::NetError) -> bool {
+    err.is_transport_error()
+        || matches!(
+            err,
+            hickory_resolver::net::NetError::Truncated
+                | hickory_resolver::net::NetError::QueryCaseMismatch
+                | hickory_resolver::net::NetError::Busy
+        )
+}
+
+async fn query_custom(
+    server: SocketAddr,
+    resolvers: CustomResolvers,
+    timeout: Duration,
+    host: String,
+    record_type: DnsRecordType,
+) -> DnsObservation {
+    let start = Instant::now();
+    let make = |latency_ms, records, ttl, error| DnsObservation {
+        hostname: host.clone(),
+        resolver: ResolverKind::Custom(server),
+        record_type,
+        records,
+        ttl,
+        latency_ms,
+        error,
+    };
+    let udp_budget = timeout / 2;
+    match tokio::time::timeout(udp_budget, resolver_lookup(&resolvers.udp, &host, record_type)).await {
+        Ok(Ok((records, ttl))) => {
+            return make(Some(start.elapsed().as_millis() as u64), records, ttl, None);
+        }
+        Ok(Err(err)) if is_nodata(&err) => {
+            return make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None);
+        }
+        Ok(Err(err)) if !should_fallback_to_tcp(&err) => {
+            return make(
+                None,
+                Vec::new(),
+                None,
+                Some(net_error_probe_error(&host, record_type, timeout, &err)),
+            );
+        }
+        Ok(Err(_)) | Err(_) => {}
+    }
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return make(
+            None,
+            Vec::new(),
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+                stage: None,
+            }),
+        );
+    }
+    match tokio::time::timeout(remaining, resolver_lookup(&resolvers.tcp, &host, record_type)).await {
+        Ok(Ok((records, ttl))) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        Ok(Err(err)) if is_nodata(&err) => make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
+        Ok(Err(err)) => make(
+            None,
+            Vec::new(),
+            None,
+            Some(net_error_probe_error(&host, record_type, timeout, &err)),
+        ),
+        Err(_) => make(
+            None,
+            Vec::new(),
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
+                stage: None,
+            }),
+        ),
+    }
+}
+
+pub(super) fn net_error_probe_error(
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    err: &hickory_resolver::net::NetError,
+) -> ProbeError {
+    let kind = match err {
+        hickory_resolver::net::NetError::Timeout => FailureKind::Timeout,
+        hickory_resolver::net::NetError::Io(io_error) => crate::tcp::classify_io_error(io_error.as_ref()),
+        _ => FailureKind::Dns,
+    };
+    ProbeError {
+        kind,
+        message: lookup_error_message(host, record_type, timeout, err),
+        stage: Some(ProbeStage::Dns),
+    }
+}
+
+pub(super) fn lookup_error_message(
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    err: &hickory_resolver::net::NetError,
+) -> String {
+    if matches!(err, hickory_resolver::net::NetError::Timeout) {
+        format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}")
+    } else if err.is_nx_domain() {
+        format!("{host} does not exist (NXDOMAIN)")
+    } else if let hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(nr)) = err {
+        format!("{host} resolution failed: resolver answered {:?}", nr.response_code)
+    } else {
+        err.to_string()
+    }
+}
+
+pub(super) const fn proto_record_type(record_type: DnsRecordType) -> RecordType {
+    match record_type {
+        DnsRecordType::A => RecordType::A,
+        DnsRecordType::Aaaa => RecordType::AAAA,
+        DnsRecordType::Cname => RecordType::CNAME,
+        DnsRecordType::Mx => RecordType::MX,
+        DnsRecordType::Txt => RecordType::TXT,
+        DnsRecordType::Ns => RecordType::NS,
+        DnsRecordType::Soa => RecordType::SOA,
+        DnsRecordType::Caa => RecordType::CAA,
+        DnsRecordType::Srv => RecordType::SRV,
+        DnsRecordType::Ptr => RecordType::PTR,
+    }
+}
+
+pub(super) fn name_text(name: &Name) -> String {
+    let text = name.to_string();
+    text.strip_suffix('.').unwrap_or(&text).to_string()
+}
+
+pub(super) fn wire_name_text(name: &Name) -> String {
+    let mut out = String::new();
+    for (idx, label) in name.iter().enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(&String::from_utf8_lossy(label));
+    }
+    if out.is_empty() { ".".to_string() } else { out }
+}
+
+async fn resolver_lookup(
+    resolver: &TokioResolver,
+    host: &str,
+    record_type: DnsRecordType,
+) -> Result<(Vec<DnsRecord>, Option<u32>), hickory_resolver::net::NetError> {
+    let lookup = resolver.lookup(host, proto_record_type(record_type)).await?;
+    let mut records = Vec::new();
+    let mut ttl = None;
+    for rec in lookup.answers() {
+        if let Some(record) = record_from_rdata(record_type, &rec.data) {
+            if ttl.is_none() {
+                ttl = Some(rec.ttl);
+            }
+            records.push(record);
+        }
+    }
+    Ok((records, ttl))
+}
+
+pub(super) fn record_from_rdata(record_type: DnsRecordType, rdata: &RData) -> Option<DnsRecord> {
+    record_from_rdata_with(record_type, rdata, name_text)
+}
+
+pub(super) fn wire_record_from_rdata(record_type: DnsRecordType, rdata: &RData) -> Option<DnsRecord> {
+    record_from_rdata_with(record_type, rdata, wire_name_text)
+}
+
+pub(super) fn record_from_rdata_with(
+    record_type: DnsRecordType,
+    rdata: &RData,
+    name_of: fn(&Name) -> String,
+) -> Option<DnsRecord> {
+    match (record_type, rdata) {
+        (DnsRecordType::A, RData::A(ip)) => Some(DnsRecord::A(**ip)),
+        (DnsRecordType::Aaaa, RData::AAAA(ip)) => Some(DnsRecord::Aaaa(**ip)),
+        (DnsRecordType::Cname, RData::CNAME(name)) => Some(DnsRecord::Cname(name_of(name))),
+        (DnsRecordType::Mx, RData::MX(mx)) => Some(DnsRecord::Mx {
+            preference: mx.preference,
+            exchange: name_of(&mx.exchange),
+        }),
+        (DnsRecordType::Txt, RData::TXT(txt)) => {
+            let mut bytes = Vec::new();
+            for part in &txt.txt_data {
+                bytes.extend_from_slice(part);
+            }
+            Some(DnsRecord::Txt(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        (DnsRecordType::Ns, RData::NS(name)) => Some(DnsRecord::Ns(name_of(name))),
+        (DnsRecordType::Soa, RData::SOA(soa)) => Some(DnsRecord::Soa(format!(
+            "{} {} serial {} refresh {} retry {} expire {} minimum {}",
+            name_of(&soa.mname),
+            name_of(&soa.rname),
+            soa.serial,
+            soa.refresh,
+            soa.retry,
+            soa.expire,
+            soa.minimum
+        ))),
+        (DnsRecordType::Caa, RData::CAA(caa)) => {
+            let flags = (u8::from(caa.issuer_critical) << 7) | caa.reserved_flags;
+            Some(DnsRecord::Caa {
+                flags,
+                tag: caa.tag.clone(),
+                value: String::from_utf8_lossy(&caa.value).into_owned(),
+            })
+        }
+        (DnsRecordType::Ptr, RData::PTR(name)) => Some(DnsRecord::Ptr(name_of(name))),
+        (DnsRecordType::Srv, RData::SRV(srv)) => Some(DnsRecord::Srv {
+            priority: srv.priority,
+            weight: srv.weight,
+            port: srv.port,
+            target: name_of(&srv.target),
+        }),
+        _ => None,
+    }
+}

@@ -1,0 +1,402 @@
+use super::DEFAULT_PORT;
+use clap::ArgMatches;
+use ip_tools::dns::DnsClient;
+use ip_tools::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
+use ip_tools::target::{Target, strip_host_brackets};
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+pub(super) struct ResolvedTarget {
+    pub(super) addresses: Vec<IpAddr>,
+    pub(super) warnings: Vec<String>,
+}
+
+pub(super) fn record_resolution(
+    obs: &DnsObservation,
+    addrs: &mut Vec<IpAddr>,
+    explicit: &mut std::collections::BTreeMap<(String, String), (bool, Option<String>)>,
+) {
+    let explicit_resolver = !matches!(&obs.resolver, ResolverKind::System);
+    let key = (obs.resolver.label(), obs.record_type.to_string());
+    if let Some(error) = &obs.error {
+        if explicit_resolver {
+            let entry = explicit.entry(key).or_insert((false, None));
+            if entry.1.is_none() {
+                entry.1 = Some(error.message.clone());
+            }
+        }
+    } else {
+        if explicit_resolver && !obs.records.is_empty() {
+            explicit.entry(key).or_insert((false, None)).0 = true;
+        }
+        addrs.extend(obs.records.iter().filter_map(DnsRecord::address));
+    }
+}
+
+pub(super) async fn resolve_dns_sources(
+    client: &std::sync::Arc<DnsClient>,
+    host: &str,
+    record_types: &[DnsRecordType],
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    timeout: Duration,
+    insecure: bool,
+) -> Vec<DnsObservation> {
+    let slots = record_types.len() * (1 + doh_endpoints.len() + dot_eps.len());
+    if slots == 0 {
+        return Vec::new();
+    }
+    let host_owned = host.to_owned();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut slot = 0usize;
+    for &record_type in record_types {
+        let current = slot;
+        slot += 1;
+        let client = std::sync::Arc::clone(client);
+        let task_host = host_owned.clone();
+        tasks.spawn(async move { (current, client.resolve(&task_host, record_type).await) });
+
+        for endpoint in doh_endpoints {
+            let current = slot;
+            slot += 1;
+            let endpoint = endpoint.clone();
+            let task_host = host_owned.clone();
+            tasks.spawn(async move {
+                (
+                    current,
+                    vec![ip_tools::dns::doh_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                )
+            });
+        }
+        for endpoint in dot_eps {
+            let current = slot;
+            slot += 1;
+            let endpoint = endpoint.clone();
+            let task_host = host_owned.clone();
+            tasks.spawn(async move {
+                (
+                    current,
+                    vec![ip_tools::dns::dot_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                )
+            });
+        }
+    }
+    let mut ordered: Vec<Vec<DnsObservation>> = vec![Vec::new(); slots];
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((current, observations)) => ordered[current] = observations,
+            Err(error) => eprintln!("Error: DNS resolution task failed and its result was dropped: {error}"),
+        }
+    }
+    ordered.into_iter().flatten().collect()
+}
+
+pub(super) async fn resolve_target_with_client(
+    host: &str,
+    client: &std::sync::Arc<DnsClient>,
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    insecure: bool,
+    timeout: Duration,
+) -> Result<ResolvedTarget, String> {
+    let host = strip_host_brackets(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ResolvedTarget {
+            addresses: vec![ip],
+            warnings: Vec::new(),
+        });
+    }
+    let observations = resolve_dns_sources(
+        client,
+        host,
+        &[DnsRecordType::A, DnsRecordType::Aaaa],
+        doh_endpoints,
+        dot_eps,
+        timeout,
+        insecure,
+    )
+    .await;
+    let mut addrs = Vec::new();
+    let mut explicit: std::collections::BTreeMap<(String, String), (bool, Option<String>)> =
+        std::collections::BTreeMap::new();
+    for obs in &observations {
+        record_resolution(obs, &mut addrs, &mut explicit);
+    }
+    let warnings: Vec<String> = explicit
+        .into_iter()
+        .filter_map(|((label, _record_type), (had_success, error))| {
+            (!had_success)
+                .then_some(error)
+                .flatten()
+                .map(|error| format!("resolver {label} failed for {host}: {error}"))
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    addrs.retain(|a| seen.insert(*a));
+    if addrs.is_empty() {
+        let detail = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", warnings.join("; "))
+        };
+        return Err(format!(
+            "hostname {host} did not resolve to any address via the configured resolvers{detail}"
+        ));
+    }
+    Ok(ResolvedTarget {
+        addresses: addrs,
+        warnings,
+    })
+}
+
+pub(super) async fn resolve_target_addresses(
+    host: &str,
+    servers: &[SocketAddr],
+    doh_endpoints: &[String],
+    dot_eps: &[String],
+    insecure: bool,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    let client = std::sync::Arc::new(DnsClient::new(servers, timeout, 1));
+    resolve_target_with_client(host, &client, doh_endpoints, dot_eps, insecure, timeout)
+        .await
+        .map(|resolution| resolution.addresses)
+}
+
+pub(super) fn preflight_output_body(path: &str) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            drop(file);
+            std::fs::remove_file(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, String> {
+    let mut servers = Vec::new();
+    if let Some(values) = sub_m.get_many::<String>("server") {
+        for raw in values {
+            servers.push(ip_tools::dns::parse_server_addr(raw)?);
+        }
+    }
+    Ok(servers)
+}
+
+pub(super) fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+pub(super) fn parse_header_line(line: &str) -> Result<(String, String), String> {
+    let Some((raw_name, raw_value)) = line.split_once(':') else {
+        return Err(format!(
+            "invalid header {line:?}; expected NAME:VALUE, e.g. --header 'authorization: Bearer abc'"
+        ));
+    };
+    if raw_name
+        .bytes()
+        .chain(raw_value.bytes())
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(format!(
+            "invalid header {line:?}: the value contains a control character"
+        ));
+    }
+    let name = raw_name.trim();
+    let value = raw_value.trim();
+    if !valid_header_name(name) {
+        return Err(format!(
+            "invalid header {line:?}: the name must be a valid HTTP token (e.g. 'authorization', not 'foo bar')"
+        ));
+    }
+    if !value.is_ascii() {
+        return Err(format!(
+            "invalid header {line:?}: the value must be ASCII (HTTP/2 field values are visible ASCII or HTAB)"
+        ));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+pub(super) fn push_header_lines(headers: &mut Vec<(String, String)>, text: &str, source: &str) -> Result<(), String> {
+    for raw_line in text.lines() {
+        if !raw_line.trim().is_empty() {
+            headers.push(parse_header_line(raw_line).map_err(|e| format!("{e} (from {source})"))?);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>, String> {
+    let mut headers = Vec::new();
+    if let Some(values) = sub_m.get_many::<String>("header") {
+        for raw in values {
+            if raw == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("could not read headers from stdin: {e}"))?;
+                push_header_lines(&mut headers, &text, "stdin")?;
+            } else if let Some(path) = raw.strip_prefix('@') {
+                if path.is_empty() {
+                    return Err("--header @<file> requires a file path after '@'".to_string());
+                }
+                let text =
+                    std::fs::read_to_string(path).map_err(|e| format!("could not read header file {path:?}: {e}"))?;
+                push_header_lines(&mut headers, &text, &format!("file {path:?}"))?;
+            } else {
+                headers.push(parse_header_line(raw)?);
+            }
+        }
+    }
+    validate_host_header(&headers)?;
+    Ok(headers)
+}
+
+pub(super) fn validate_host_header(headers: &[(String, String)]) -> Result<(), String> {
+    let Some((_, value)) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("host")) else {
+        return Ok(());
+    };
+    ip_tools::http::validate_request_authority(value, 0)
+        .map_err(|reason| format!("invalid 'host' header {value:?}: {reason}"))
+}
+
+pub(super) fn ipv6_port_hint(input: &str) -> Option<String> {
+    if input.parse::<std::net::Ipv6Addr>().is_ok() {
+        return None;
+    }
+    let (addr, port) = input.rsplit_once(':')?;
+    if addr.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if addr.parse::<std::net::Ipv6Addr>().is_err() || port.parse::<u16>().is_err() {
+        return None;
+    }
+    Some(format!(
+        "hint: IPv6 literals with a port need brackets — did you mean [{addr}]:{port}?"
+    ))
+}
+
+pub(super) fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
+    let stdin_uses = |vals: Option<clap::parser::ValuesRef<'_, String>>| -> usize {
+        vals.map_or(0, |v| v.filter(|s| s.as_str() == "-").count())
+    };
+    let count = stdin_uses(sub_m.get_many::<String>("target"))
+        + stdin_uses(sub_m.get_many::<String>("header"))
+        + stdin_uses(sub_m.get_many::<String>("body"));
+    if count > 1 {
+        return Err(
+            "only one input may come from stdin ('-'): the target list, --header, and --body all read the same stdin"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
+    parse_targets_with_port(sub_m, DEFAULT_PORT)
+}
+
+pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
+    fn parse_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(None);
+        }
+        if raw.chars().any(char::is_control) {
+            return Target::parse(raw, default_port).map(Some).map_err(|e| e.to_string());
+        }
+        if let Some(hint) = ipv6_port_hint(line) {
+            eprintln!("{hint}");
+        }
+        Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
+    }
+
+    let mut targets = Vec::new();
+    if let Some(values) = sub_m.get_many::<String>("target") {
+        for raw in values {
+            if raw == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("could not read targets from stdin: {e}"))?;
+                for line in text.lines() {
+                    if let Some(t) = parse_line(line, default_port)? {
+                        targets.push(t);
+                    }
+                }
+            } else if let Some(path) = raw.strip_prefix('@') {
+                if path.is_empty() {
+                    return Err("target @<file> requires a file path after '@'".to_string());
+                }
+                let text =
+                    std::fs::read_to_string(path).map_err(|e| format!("could not read target file {path:?}: {e}"))?;
+                for line in text.lines() {
+                    if let Some(t) = parse_line(line, default_port)? {
+                        targets.push(t);
+                    }
+                }
+            } else if let Some(t) = parse_line(raw, default_port)? {
+                targets.push(t);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+pub(super) fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> {
+    fn read_bounded(mut reader: impl std::io::Read, what: &str) -> Result<Vec<u8>, String> {
+        use std::io::Read as _;
+        let limit = ip_tools::http::MAX_REQUEST_BODY_BYTES;
+        let mut buf = Vec::new();
+        reader
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("could not read request body from {what}: {e}"))?;
+        if buf.len() > limit {
+            return Err(format!("request body from {what} exceeds the maximum of {limit} bytes"));
+        }
+        Ok(buf)
+    }
+    let Some(raw) = sub_m.get_one::<String>("body") else {
+        return Ok(None);
+    };
+    if raw == "-" {
+        return read_bounded(std::io::stdin(), "stdin").map(Some);
+    }
+    if let Some(path) = raw.strip_prefix('@') {
+        if path.is_empty() {
+            return Err("--body @<file> requires a file path after '@'".to_string());
+        }
+        let file = std::fs::File::open(path).map_err(|e| format!("could not read request body file {path:?}: {e}"))?;
+        return read_bounded(file, &format!("file {path:?}")).map(Some);
+    }
+    if raw.len() > ip_tools::http::MAX_REQUEST_BODY_BYTES {
+        return Err(format!(
+            "request body exceeds the maximum of {} bytes",
+            ip_tools::http::MAX_REQUEST_BODY_BYTES
+        ));
+    }
+    Ok(Some(raw.as_bytes().to_vec()))
+}
