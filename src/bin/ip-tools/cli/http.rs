@@ -26,6 +26,10 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let plain = sub_m.get_flag("plain");
     let insecure = sub_m.get_flag("insecure");
     let protocol = super::parse_tls_protocol(sub_m);
+    let expect_check = match super::parse_expectation(sub_m) {
+        Ok(e) => expect_check(e),
+        Err(e) => return super::usage_error(e),
+    };
     let headers = match super::parse_custom_headers(sub_m) {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
@@ -38,10 +42,6 @@ pub(super) async fn run_http(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let max_body_bytes = *sub_m
         .get_one::<u64>("max-body-bytes")
         .expect("max-body-bytes has default");
-    let expect_check = match super::parse_expectation(sub_m) {
-        Ok(e) => expect_check(e),
-        Err(e) => return super::usage_error(e),
-    };
     // A cleartext run has no TLS layer at all, so its block is headed `HTTP`
     // rather than `HTTPS` — the observations alone cannot signal this (a
     // failed TLS handshake also leaves `tls: None`), so the renderer is

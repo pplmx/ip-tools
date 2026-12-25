@@ -303,6 +303,14 @@ fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -> NameServe
     NameServerConfig::new(ip, true, vec![connection])
 }
 
+/// Whether a hickory failure is a true NODATA answer (NOERROR with zero records
+/// of the requested type). Hickory reports both NODATA and NXDOMAIN as
+/// `NoRecordsFound`; only `is_nx_domain` distinguishes them, so callers must
+/// not treat every `NoRecordsFound` as a successful empty answer.
+fn is_nodata(err: &hickory_resolver::net::NetError) -> bool {
+    err.is_no_records_found() && !err.is_nx_domain()
+}
+
 /// Perform a single bounded DNS query and build its observation.
 async fn query(
     resolver: TokioResolver,
@@ -319,8 +327,9 @@ async fn query(
         // NOERROR with zero records of the requested type is NODATA: a
         // successful DNS answer (the name exists, it simply has none of this
         // type), not a lookup failure. Keeping `error: None` + a latency makes
-        // strict/repeat/CSV accounting and diagnostics all agree.
-        Ok(Err(e)) if e.is_no_records_found() => (Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
+        // strict/repeat/CSV accounting and diagnostics all agree. NXDOMAIN also
+        // arrives as `NoRecordsFound`, so exclude it via `is_nodata`.
+        Ok(Err(e)) if is_nodata(&e) => (Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
         Ok(Err(e)) => (
             None,
             Vec::new(),
@@ -387,7 +396,7 @@ async fn query_custom(
         Ok(Ok((records, ttl))) => {
             return make(Some(start.elapsed().as_millis() as u64), records, ttl, None);
         }
-        Ok(Err(err)) if err.is_no_records_found() => {
+        Ok(Err(err)) if is_nodata(&err) => {
             return make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None);
         }
         Ok(Err(err)) if !should_fallback_to_tcp(&err) => {
@@ -415,9 +424,7 @@ async fn query_custom(
     }
     match tokio::time::timeout(remaining, resolver_lookup(&resolvers.tcp, &host, record_type)).await {
         Ok(Ok((records, ttl))) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
-        Ok(Err(err)) if err.is_no_records_found() => {
-            make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None)
-        }
+        Ok(Err(err)) if is_nodata(&err) => make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
         Ok(Err(err)) => make(
             None,
             Vec::new(),
@@ -468,7 +475,7 @@ fn net_error_probe_error(
 fn lookup_error_message(host: &str, record_type: DnsRecordType, err: &hickory_resolver::net::NetError) -> String {
     if err.is_nx_domain() {
         format!("{host} does not exist (NXDOMAIN)")
-    } else if err.is_no_records_found() {
+    } else if is_nodata(err) {
         format!("no {record_type} records found for {host}")
     } else {
         err.to_string()
@@ -1823,14 +1830,22 @@ mod tests {
 
     impl FakeDns {
         fn start(ipv4: &[&str], ipv6: &[&str]) -> Self {
-            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("bind fake dns server"));
-            let addr = sock.local_addr().expect("fake dns local addr");
             let ipv4: Vec<IpAddr> = ipv4.iter().map(|a| a.parse().unwrap()).collect();
             let ipv6: Vec<IpAddr> = ipv6.iter().map(|a| a.parse().unwrap()).collect();
+            Self::spawn(move |query| fake_dns_response(query, &ipv4, &ipv6))
+        }
+
+        fn start_nxdomain() -> Self {
+            Self::spawn(fake_nxdomain_response)
+        }
+
+        fn spawn(build: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + 'static) -> Self {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("bind fake dns server"));
+            let addr = sock.local_addr().expect("fake dns local addr");
             std::thread::spawn(move || {
                 let mut buf = [0u8; 512];
                 while let Ok((n, peer)) = sock.recv_from(&mut buf) {
-                    if let Some(resp) = fake_dns_response(&buf[..n], &ipv4, &ipv6) {
+                    if let Some(resp) = build(&buf[..n]) {
                         let _ = sock.send_to(&resp, peer);
                     }
                 }
@@ -1900,6 +1915,13 @@ mod tests {
         Some(out)
     }
 
+    /// Build an NXDOMAIN response for one query (empty answer, rcode 3).
+    fn fake_nxdomain_response(query: &[u8]) -> Option<Vec<u8>> {
+        let mut resp = fake_dns_response(query, &[], &[])?;
+        resp[3] = 0x83; // flags: QR|RD|RA, rcode NXDomain
+        Some(resp)
+    }
+
     fn custom(servers: &[SocketAddr], timeout: Duration) -> DnsClient {
         DnsClient::new(servers, timeout, 1)
     }
@@ -1918,6 +1940,25 @@ mod tests {
         assert_eq!(o.records, expected);
         assert!(o.latency_ms.is_some());
         assert_eq!(o.record_type, DnsRecordType::A);
+    }
+
+    #[tokio::test]
+    async fn custom_server_nxdomain_is_a_failure_not_nodata() {
+        // hickory maps both NODATA and NXDOMAIN to `NoRecordsFound`; only the
+        // response code distinguishes them. NXDOMAIN must stay a failed lookup,
+        // not a successful empty answer.
+        let fake = FakeDns::start_nxdomain();
+        let client = custom(&[fake.addr()], Duration::from_secs(2));
+        let obs = client.resolve("missing.example", DnsRecordType::A).await;
+        let o = obs
+            .iter()
+            .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+            .expect("custom resolver observation");
+        assert!(o.latency_ms.is_none(), "NXDOMAIN must not count as success: {o:?}");
+        assert!(o.records.is_empty(), "NXDOMAIN has no records: {o:?}");
+        let err = o.error.as_ref().expect("NXDOMAIN must carry an error");
+        assert_eq!(err.kind, FailureKind::Dns);
+        assert!(err.message.contains("NXDOMAIN"), "error must name NXDOMAIN: {err:?}");
     }
 
     #[tokio::test]

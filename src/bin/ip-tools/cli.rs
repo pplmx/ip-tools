@@ -2025,23 +2025,28 @@ fn valid_header_name(name: &str) -> bool {
 /// invalid) and a value must contain no control character (which the wire
 /// would reject anyway).
 fn parse_header_line(line: &str) -> Result<(String, String), String> {
-    let Some((name, value)) = line.split_once(':') else {
+    let Some((raw_name, raw_value)) = line.split_once(':') else {
         return Err(format!(
             "invalid header {line:?}; expected NAME:VALUE, e.g. --header 'authorization: Bearer abc'"
         ));
     };
-    let name = name.trim();
-    let value = value.trim();
+    // Check control bytes before trimming (HTAB is a legal field vchar): a
+    // trailing CR/LF/VT pasted into an inline `--header` must be rejected, not
+    // silently normalized away by `trim()`.
+    if raw_name
+        .bytes()
+        .chain(raw_value.bytes())
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(format!(
+            "invalid header {line:?}: the value contains a control character"
+        ));
+    }
+    let name = raw_name.trim();
+    let value = raw_value.trim();
     if !valid_header_name(name) {
         return Err(format!(
             "invalid header {line:?}: the name must be a valid HTTP token (e.g. 'authorization', not 'foo bar')"
-        ));
-    }
-    // Control characters are rejected at the boundary (HTAB is a legal field
-    // vchar); the wire would refuse the same value mid-probe otherwise.
-    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-        return Err(format!(
-            "invalid header {line:?}: the value contains a control character"
         ));
     }
     if !value.is_ascii() {
@@ -2212,6 +2217,12 @@ pub fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             return Ok(None);
+        }
+        // Check the raw line before trimming: `Target::parse` rejects control
+        // characters so they cannot reach DNS errors or reports unescaped, but
+        // trimming first would silently normalize a trailing tab/CR/LF away.
+        if raw.chars().any(char::is_control) {
+            return Target::parse(raw, default_port).map(Some).map_err(|e| e.to_string());
         }
         if let Some(hint) = ipv6_port_hint(line) {
             eprintln!("{hint}");
@@ -2582,8 +2593,10 @@ mod tests {
         // must fail here, before any probe runs.
         assert!(parse_header_line("foo bar: baz").unwrap_err().contains("HTTP token"));
         assert!(parse_header_line(": v").unwrap_err().contains("HTTP token"));
-        // A control character in the value (CR/LF/NUL, DEL) is rejected.
+        // A control character in the value (CR/LF/NUL, DEL) is rejected, even
+        // when it sits at the edge where `trim()` would otherwise hide it.
         assert!(parse_header_line("x: a\nb").unwrap_err().contains("control character"));
+        assert!(parse_header_line("x: a\n").unwrap_err().contains("control character"));
         assert!(
             parse_header_line("x: a\x7fb")
                 .unwrap_err()

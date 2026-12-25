@@ -42,6 +42,24 @@ fn local_dns_server(ipv4: &[&str], ipv6: &[&str]) -> SocketAddr {
     addr
 }
 
+/// A local DNS server answering every query with NXDOMAIN (rcode 3, empty
+/// answer). Used to verify that a custom resolver's nonexistent-name response
+/// stays a failure rather than being mistaken for NODATA.
+fn nxdomain_dns_server() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind nxdomain dns server");
+    let addr = sock.local_addr().expect("dns server address");
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            if let Some(mut resp) = response(&buf[..n], &[], &[]) {
+                resp[3] = 0x83; // flags: QR|RD|RA, rcode NXDomain
+                let _ = sock.send_to(&resp, peer);
+            }
+        }
+    });
+    addr
+}
+
 /// A DNS server that holds the first query until a second query arrives, then
 /// answers both. A sequential A-then-AAAA resolver times out on the first
 /// lookup; a concurrent fan-out delivers both records within one timeout.
@@ -924,6 +942,39 @@ fn probe_cli_expect_status_requires_an_http_protocol() {
 }
 
 #[test]
+fn expectation_validation_precedes_header_and_body_reads() {
+    // `--expect-*` applicability/emptiness checks are cheap usage guards; they
+    // must run before reading stdin or files so an invalid expectation never
+    // consumes input (or surfaces a missing-file error instead).
+    for sub in ["http", "http2", "http3"] {
+        cmd()
+            .args([
+                sub,
+                "127.0.0.1",
+                "--expect-contains",
+                "",
+                "--header",
+                "@/definitely/missing/headers",
+            ])
+            .assert()
+            .code(2)
+            .stderr(contains("--expect-contains cannot be an empty string"));
+    }
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1",
+            "--expect-contains",
+            "",
+            "--body",
+            "@/definitely/missing/body",
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("--expect-contains cannot be an empty string"));
+}
+
+#[test]
 fn probe_cli_notes_ignored_resolvers_for_ip_literal_targets() {
     // An IP-literal target is probed directly, so `--doh`/`--dot`/`--server`
     // are never consulted — but an operator who configured an encrypted
@@ -958,6 +1009,32 @@ fn probe_cli_notes_ignored_resolvers_for_ip_literal_targets() {
     assert!(
         !stderr.contains("ignored for an IP-literal target"),
         "no resolver configured -> no note: {stderr}"
+    );
+}
+
+#[test]
+fn diagnose_notes_ignored_resolver_once_for_a_literal_sweep() {
+    let out = cmd()
+        .args([
+            "diagnose",
+            "127.0.0.1:1",
+            "127.0.0.1:2",
+            "--server",
+            "127.0.0.1:53",
+            "--plain",
+            "--timeout",
+            "100",
+            "--count",
+            "1",
+        ])
+        .output()
+        .expect("run literal diagnose sweep");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "diagnose without --strict exits 0: {stderr}");
+    assert_eq!(
+        stderr.matches("ignored for an IP-literal forward diagnosis").count(),
+        1,
+        "the sweep-level note must appear once, not per literal host: {stderr}"
     );
 }
 
@@ -1167,6 +1244,48 @@ fn dns_cli_nodata_is_a_successful_empty_answer() {
         "NODATA still carries a latency: {custom}"
     );
     assert_eq!(custom["records"].as_array().map(Vec::len), Some(0));
+}
+
+#[test]
+fn dns_cli_custom_resolver_nxdomain_is_a_failure_observation() {
+    let server = nxdomain_dns_server();
+    let server_label = server.to_string();
+    let base = [
+        "dns",
+        "missing.example",
+        "--server",
+        server_label.as_str(),
+        "--record-type",
+        "A",
+        "--timeout",
+        "1200",
+    ];
+    let out = stdout(&cmd().args(base).assert().success());
+    assert!(
+        out.contains("does not exist (NXDOMAIN)"),
+        "NXDOMAIN must render as a failure: {out}"
+    );
+    assert!(
+        !out.contains("no A records found"),
+        "NXDOMAIN must not be reported as NODATA: {out}"
+    );
+
+    let json = stdout(&cmd().args(base).arg("--json").assert().success());
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("dns JSON output");
+    let rows = parsed.as_array().expect("dns JSON array");
+    let custom = rows
+        .iter()
+        .find(|row| row["resolver"].as_str() == Some(server_label.as_str()) && row["record_type"] == "A")
+        .expect("custom resolver A row");
+    assert!(
+        custom["error"]["message"]
+            .as_str()
+            .is_some_and(|e| e.contains("NXDOMAIN")),
+        "NXDOMAIN must remain a failure observation: {custom}"
+    );
+    assert_eq!(custom["records"].as_array().map(Vec::len), Some(0));
+
+    cmd().args(base).arg("--strict").assert().code(1);
 }
 
 #[test]

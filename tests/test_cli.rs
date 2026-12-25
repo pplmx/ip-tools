@@ -147,6 +147,21 @@ fn test_dns_bracketed_ipv6_literal_reports_the_address_itself() {
 }
 
 #[test]
+fn test_targets_with_control_characters_are_rejected() {
+    // `Target::parse` checks raw input before trimming, so a trailing tab must
+    // not be silently normalized away by the CLI target list parser either.
+    for target in ["127.0.0.1:1\t", "127.0.0.1:1\n", "exa\x1bmple.com"] {
+        let mut cmd = Command::cargo_bin("ip-tools").unwrap();
+        let output = cmd.args(["tcp", target, "--timeout", "100"]).assert().code(2);
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            stderr.contains("control characters"),
+            "control characters must be rejected at usage: {stderr:?}"
+        );
+    }
+}
+
+#[test]
 fn test_dns_literal_forward_lookup_notes_an_ignored_resolver() {
     // `dns 1.1.1.1 --server …` reports the literal straight from the address
     // and never touches the configured resolver — but the PTR branch *does*

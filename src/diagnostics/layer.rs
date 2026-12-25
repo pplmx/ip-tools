@@ -24,7 +24,23 @@ pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>)
     let mut failing: Vec<String> = Vec::new();
     for t in input.tls.iter().filter(|o| !o.success) {
         if t.failure.as_ref().is_some_and(is_tls_handshake_failure) {
-            failing.push(t.destination.to_string());
+            let dest = t.destination.to_string();
+            if !failing.contains(&dest) {
+                failing.push(dest);
+            }
+        }
+    }
+    // An HTTP probe carries its own TLS handshake: HTTP/1.1 and HTTP/2 offer
+    // narrower ALPN sets than the standalone TLS probe, and HTTP/3 performs
+    // its handshake over QUIC. A TLS/certificate failure there with no
+    // completed handshake (`tls: None`) is a TLS-layer verdict even when the
+    // standalone TLS probe succeeded (or was not provided).
+    for h in input.http.iter().filter(|o| o.tls.is_none()) {
+        if h.failure.as_ref().is_some_and(is_tls_handshake_failure) {
+            let dest = h.destination.to_string();
+            if !failing.contains(&dest) {
+                failing.push(dest);
+            }
         }
     }
     if !failing.is_empty() {
@@ -179,9 +195,12 @@ pub(super) fn quic_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     // e.g. an h3 response timeout) is owned by the HTTP-layer rule instead.
     let quic_transport_failed = quic_http.clone().any(|h| {
         h.tls.is_none()
-            && h.failure
-                .as_ref()
-                .is_some_and(|e| !matches!(e.kind, FailureKind::Protocol | FailureKind::Other))
+            && h.failure.as_ref().is_some_and(|e| {
+                !matches!(
+                    e.kind,
+                    FailureKind::Protocol | FailureKind::Other | FailureKind::TlsHandshake | FailureKind::Certificate
+                )
+            })
     });
     if has_quic && tcp_http_ok && !quic_ok && quic_transport_failed {
         out.push(Diagnosis {
@@ -222,6 +241,15 @@ pub(super) fn intermittent_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosi
         if p.attempts <= 1 || p.failures == 0 || reported.contains(&p.destination) {
             continue;
         }
+        // `diagnose` supplies a TCP repeat and an HTTP repeat for the same
+        // destination. If any repeat for that destination succeeded, a 0/N
+        // repeat is a layer-specific failure (e.g. deterministic TLS
+        // handshake failure while raw TCP is stable), not "all repeated
+        // probes failed" intermittency — layer rules own it.
+        let other_repeat_succeeded = input
+            .probes
+            .iter()
+            .any(|other| other.destination == p.destination && other.successes > 0);
         if p.successes > 0 {
             reported.push(p.destination);
             let rate = p.success_rate * 100.0;
@@ -245,7 +273,7 @@ pub(super) fn intermittent_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosi
                     "intermittent filtering".into(),
                 ],
             });
-        } else if single_shot_ok(p.destination) {
+        } else if !other_repeat_succeeded && single_shot_ok(p.destination) {
             // Every stability attempt failed even though at least one
             // single-shot observation of the same address succeeded. Without
             // this branch the other repeat rules require either a success or
@@ -869,6 +897,15 @@ mod tests {
         }
     }
 
+    fn http_failure(dest: &str, protocol: &str, kind: FailureKind) -> HttpObservation {
+        let mut obs = http(dest, protocol, None, Some("stage failure"));
+        obs.failure = Some(ProbeError {
+            kind,
+            message: "stage failure".into(),
+        });
+        obs
+    }
+
     fn probes(failures: usize, attempts: usize) -> ProbeResult {
         let mut stats = LatencyStats::default();
         for _ in 0..(attempts - failures) {
@@ -1012,6 +1049,74 @@ mod tests {
         assert!(
             quic_out.iter().any(|d| d.category == DiagnosticCategory::Quic),
             "pre-handshake timeout must be a QUIC verdict: {quic_out:?}"
+        );
+    }
+
+    #[test]
+    fn tls_layer_reports_http_probe_tls_failure_even_when_general_tls_succeeds() {
+        // HTTP/1.1 requests only ALPN http/1.1, while the standalone TLS probe
+        // offers [h2, http/1.1]; a server can therefore fail the HTTP ALPN
+        // handshake while the general TLS guess succeeds. The HTTP observation
+        // carries no standalone TLS failure to inherit — it must still surface
+        // as a TLS-layer verdict instead of disappearing.
+        let tls_ok = TlsObservation {
+            destination: "1.1.1.1:443".parse().unwrap(),
+            sni: "example.com".into(),
+            success: true,
+            version: Some("TLSv1.3".into()),
+            cipher: None,
+            alpn: Some("h2".into()),
+            certificate: None,
+            latency_ms: Some(5),
+            failure: None,
+        };
+        let http_fail = http_failure("1.1.1.1:443", "HTTP/1.1", FailureKind::TlsHandshake);
+        let mut out = Vec::new();
+        tls_layer_rules(
+            &input(std::slice::from_ref(&tls_ok), std::slice::from_ref(&http_fail), &[]),
+            &mut out,
+        );
+        let d = out
+            .iter()
+            .find(|d| d.category == DiagnosticCategory::Tls)
+            .expect("HTTP-stage TLS failure must raise a TLS diagnosis");
+        assert!(d.summary.contains("1.1.1.1:443"), "{d:?}");
+
+        // When the standalone TLS probe also failed for the same address, the
+        // two observations compose into one verdict, not duplicate rows.
+        let mut tls_fail = tls_ok;
+        tls_fail.success = false;
+        tls_fail.failure = Some(ProbeError {
+            kind: FailureKind::TlsHandshake,
+            message: "handshake failed".into(),
+        });
+        let mut out = Vec::new();
+        tls_layer_rules(&input(&[tls_fail], &[http_fail], &[]), &mut out);
+        assert_eq!(
+            out.iter().filter(|d| d.category == DiagnosticCategory::Tls).count(),
+            1,
+            "one destination must yield one TLS verdict: {out:?}"
+        );
+    }
+
+    #[test]
+    fn quic_certificate_failure_is_tls_not_quic_path() {
+        let h1_ok = http("1.1.1.1:443", "HTTP/1.1", Some(200), None);
+        let h3_cert = http_failure("1.1.1.1:443", "HTTP/3", FailureKind::Certificate);
+        let obs = [h1_ok, h3_cert];
+
+        let mut tls_out = Vec::new();
+        tls_layer_rules(&input(&[], &obs, &[]), &mut tls_out);
+        assert!(
+            tls_out.iter().any(|d| d.category == DiagnosticCategory::Tls),
+            "a pre-handshake certificate rejection is a TLS verdict: {tls_out:?}"
+        );
+
+        let mut quic_out = Vec::new();
+        quic_rules(&input(&[], &obs, &[]), &mut quic_out);
+        assert!(
+            quic_out.is_empty(),
+            "a certificate rejection must not be reported as QUIC path filtering: {quic_out:?}"
         );
     }
 
@@ -1571,6 +1676,56 @@ mod tests {
             &mut out,
         );
         assert!(out.iter().any(|d| d.category == DiagnosticCategory::Tls));
+    }
+
+    #[test]
+    fn intermittent_skips_zero_success_repeat_when_another_repeat_succeeded() {
+        let dest: std::net::SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let tcp_ok = [TcpObservation {
+            destination: dest,
+            success: true,
+            latency_ms: Some(5),
+            failure: None,
+        }];
+        let tcp_repeat = ProbeResult {
+            destination: dest,
+            attempts: 3,
+            successes: 3,
+            failures: 0,
+            success_rate: 1.0,
+            latency: LatencyStats::default().summarize(),
+            ttfb: LatencyStats::default().summarize(),
+            failure_counts: Vec::new(),
+            status_counts: Vec::new(),
+        };
+        let http_repeat_failed = ProbeResult {
+            destination: dest,
+            attempts: 3,
+            successes: 0,
+            failures: 3,
+            success_rate: 0.0,
+            latency: LatencyStats::default().summarize(),
+            ttfb: LatencyStats::default().summarize(),
+            failure_counts: vec![FailureCount {
+                kind: FailureKind::TlsHandshake,
+                count: 3,
+            }],
+            status_counts: Vec::new(),
+        };
+        let input = DiagnosticInput {
+            hostname: "example.com",
+            dns: &[],
+            tcp: &tcp_ok,
+            tls: &[],
+            http: &[],
+            probes: &[tcp_repeat, http_repeat_failed],
+        };
+        let mut out = Vec::new();
+        intermittent_rules(&input, &mut out);
+        assert!(
+            out.iter().all(|d| d.category != DiagnosticCategory::Intermittent),
+            "a layer-specific 0/N repeat alongside a successful repeat is not intermittent: {out:?}"
+        );
     }
 
     #[test]

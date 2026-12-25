@@ -144,6 +144,16 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let dot_eps: Vec<String> = sub_m
         .get_many::<String>("dot")
         .map_or_default(|vals| vals.cloned().collect());
+    if !reverse
+        && (!custom_servers.is_empty() || !doh_endpoints.is_empty() || !dot_eps.is_empty())
+        && targets
+            .iter()
+            .any(|t| strip_host_brackets(&t.host).parse::<IpAddr>().is_ok())
+    {
+        eprintln!(
+            "Note: --server/--doh/--dot are ignored for an IP-literal forward diagnosis unless --reverse is given (the address is probed directly, nothing is resolved)"
+        );
+    }
     // Sweep the fleet: probe targets concurrently (bounded by `--concurrency`,
     // 1 keeps the original per-host sequential behavior). `parallel_map`
     // returns in completion order, so each item carries its input index and
@@ -164,7 +174,6 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     // Build the resolver pools once for the whole sweep (same rationale as
     // the probe commands): system config and custom resolvers are shared by
     // every target instead of being rebuilt per host.
-    let has_custom_resolvers = !custom_servers.is_empty();
     let dns_client = std::sync::Arc::new(DnsClient::new(&custom_servers, timeout, 1));
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
     let mut indexed: Vec<(usize, Option<DiagnoseReport>)> =
@@ -181,15 +190,6 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
             let progress = progress_for_tasks.clone();
             let probe_limit = probe_limit.clone();
             async move {
-                let literal = strip_host_brackets(&target.host).parse::<IpAddr>().is_ok();
-                if !reverse
-                    && literal
-                    && (has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty())
-                {
-                    eprintln!(
-                        "Note: --server/--doh/--dot are ignored for an IP-literal forward diagnosis unless --reverse is given (the address is probed directly, nothing is resolved)"
-                    );
-                }
                 let report = diagnose_one(DiagnoseRequest {
                     target: &target,
                     presented: &presented,

@@ -20,6 +20,10 @@ pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let method = sub_m.get_one::<String>("method").expect("method has default").clone();
     let path = sub_m.get_one::<String>("path").expect("path has default").clone();
     let insecure = sub_m.get_flag("insecure");
+    let expect_check = match super::parse_expectation(sub_m) {
+        Ok(e) => super::http::expect_check(e),
+        Err(e) => return super::usage_error(e),
+    };
     let headers = match super::parse_custom_headers(sub_m) {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
@@ -35,10 +39,6 @@ pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let max_body_bytes = *sub_m
         .get_one::<u64>("max-body-bytes")
         .expect("max-body-bytes has default");
-    let expect_check = match super::parse_expectation(sub_m) {
-        Ok(e) => super::http::expect_check(e),
-        Err(e) => return super::usage_error(e),
-    };
     run_probe_flow(
         sub_m,
         ProbeFlowConfig {

@@ -230,6 +230,15 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     {
         return super::usage_error("--tls-version does not apply to --protocol http3 (QUIC is always TLS 1.3)");
     }
+    // Validate `--expect-*` before reading headers/body: both may read stdin
+    // or files, and an inapplicable expectation (e.g. `--expect-status` on
+    // `--protocol tcp`) must fail fast without consuming input.
+    let expectations = match parse_probe_expectation(sub_m, &protocol) {
+        Ok(e) => e,
+        Err(e) => return super::usage_error(e),
+    };
+    let expect_check =
+        expectations.map(|e| -> super::ExpectCheck<ProbeResult> { Box::new(move |r: &ProbeResult| e.violation(r)) });
     let headers = match super::parse_custom_headers(sub_m) {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
@@ -243,17 +252,6 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(b) => b,
         Err(e) => return super::usage_error(e),
     };
-    // `--expect-status`/`--expect-rate`: the repeat probe's assertion gate
-    // (DEC-075), the stability-dimension counterpart of the single-shot
-    // `--expect-*` (DEC-074). Each per-address aggregate must satisfy the
-    // asserted status distribution and success-rate threshold; violations are
-    // verdicts on the run, gated independently of `--strict`.
-    let expectations = match parse_probe_expectation(sub_m, &protocol) {
-        Ok(e) => e,
-        Err(e) => return super::usage_error(e),
-    };
-    let expect_check =
-        expectations.map(|e| -> super::ExpectCheck<ProbeResult> { Box::new(move |r: &ProbeResult| e.violation(r)) });
     run_probe_flow(
         sub_m,
         ProbeFlowConfig {
