@@ -1,6 +1,6 @@
 [package]
 name = "ip-x"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Network observability and diagnostics: DNS, TCP, TLS, HTTP/1.1, HTTP/2, HTTP/3/QUIC, route, and repeated probes with evidence-based diagnosis"
