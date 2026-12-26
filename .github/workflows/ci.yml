@@ -20,7 +20,8 @@ jobs:
         runs-on: ${{ matrix.os }}
         strategy:
             matrix:
-                os: [ubuntu-latest, windows-latest, macos-latest]
+                # macos-15-intel avoids arm64 hosted-runner capacity queues.
+                os: [ubuntu-latest, windows-latest, macos-15-intel]
         steps:
             -   name: Checkout repository
                 uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

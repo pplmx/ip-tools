@@ -65,6 +65,8 @@ All notable changes are documented here. The format follows
 - The Security audit workflow installs the pinned `cargo-audit` with
   `cargo install` instead of the failing cargo-binstall fallback, and release
   workflows share validation, cross-dependency, and packaging scripts.
+- CI macOS tests run on the `macos-15-intel` runner to avoid arm64 hosted
+  runner capacity queues.
 - README and contributor docs document the revised CLI, HTTP, DNS, diagnose,
   and route contracts; `AGENTS.md` records the actual release-asset inputs.
 

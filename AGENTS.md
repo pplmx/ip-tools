@@ -82,9 +82,9 @@
 
 - `publish-cargo` 必须只依赖 `test`，不能依赖二进制资产矩阵或 `release`；
   某个平台 runner 容量不足不能阻塞 crate 发布。
-- macOS 二进制资产使用 `macos-15-intel`，其中 `aarch64-apple-darwin` 通过
-  交叉编译生成；不要把 macOS asset job 改回 `macos-latest`，避免再次受
-  GitHub 托管 arm64 runner 容量排队影响。
+- macOS 二进制资产与 CI 测试使用 `macos-15-intel`，其中
+  `aarch64-apple-darwin` 通过交叉编译生成；不要把 macOS job 改回
+  `macos-latest`，避免再次受 GitHub 托管 arm64 runner 容量排队影响。
 - `publish` matrix 必须保持 `fail-fast: false`，避免一个平台失败取消其他
   平台资产上传。
 - release 资产文件名格式固定为
