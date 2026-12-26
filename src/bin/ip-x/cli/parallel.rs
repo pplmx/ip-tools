@@ -40,21 +40,33 @@ where
 {
     let f = std::sync::Arc::new(f);
     let mut tasks = tokio::task::JoinSet::new();
-    for item in items {
-        let permit = limit.clone().acquire_owned().await.expect("semaphore not closed");
-        let f = std::sync::Arc::clone(&f);
-        tasks.spawn(async move {
-            let result = f(item).await;
-            drop(permit);
-            result
-        });
-    }
-    let mut out = Vec::with_capacity(tasks.len());
-    while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(value) => out.push(value),
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(err) => eprintln!("Error: a parallel probe task was cancelled: {err}"),
+    let mut items = items.into_iter();
+    let mut next = items.next();
+    let mut out = Vec::new();
+    while next.is_some() || !tasks.is_empty() {
+        tokio::select! {
+            permit = limit.clone().acquire_owned(), if next.is_some() => {
+                let permit = permit.expect("semaphore not closed");
+                let item = next.take().expect("next item is present");
+                let f = std::sync::Arc::clone(&f);
+                tasks.spawn(async move {
+                    let result = f(item).await;
+                    drop(permit);
+                    result
+                });
+                next = items.next();
+            }
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                match res {
+                    Ok(value) => out.push(value),
+                    Err(err) if err.is_panic() => {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        std::panic::resume_unwind(err.into_panic());
+                    }
+                    Err(err) => eprintln!("Error: a parallel probe task was cancelled: {err}"),
+                }
+            }
         }
     }
     out

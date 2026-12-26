@@ -166,6 +166,14 @@ fn stdin_conflict_fails_fast_without_consuming_stdin() {
         .write_stdin(format!("{addr}\n"))
         .assert()
         .success();
+    for sub in ["tcp", "tls", "dns"] {
+        cmd()
+            .args([sub, "-", "-"])
+            .write_stdin("127.0.0.1\n")
+            .assert()
+            .code(2)
+            .stderr(contains("only one input may come from stdin"));
+    }
 }
 
 #[test]

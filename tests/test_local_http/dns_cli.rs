@@ -343,10 +343,23 @@ fn dns_cli_doh_escapes_control_bytes_in_wire_decoded_names() {
             !stdout.contains('\u{1b}'),
             "{fmt:?} output must not carry a raw ANSI ESC: {stdout:?}"
         );
-        assert!(
-            stdout.contains("\\033[31mEVIL"),
-            "{fmt:?} output must show the ESC octal-escaped: {stdout}"
-        );
+        if fmt == "--json" {
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dns escape JSON");
+            let found = parsed["targets"][0]["observations"]
+                .as_array()
+                .expect("observations")
+                .iter()
+                .filter_map(|obs| obs["records"].as_array())
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .any(|record| record == "\\033\\[31mEVIL");
+            assert!(found, "JSON record must carry the canonical escaped label: {stdout}");
+        } else {
+            assert!(
+                stdout.contains("\\033\\[31mEVIL"),
+                "{fmt:?} output must show the canonical escaped label: {stdout}"
+            );
+        }
     }
 }
 

@@ -101,11 +101,16 @@ pub fn render_cert(style: Style, cert: &CertificateSummary) -> String {
                 String::new()
             }
         });
+    let not_yet_valid = cert.not_before_utc.as_deref().map_or_else(String::new, |not_before| {
+        days_until_from_rfc3339(not_before)
+            .filter(|&days| days > 0 || (days == 0 && !rfc3339_is_in_past(not_before)))
+            .map_or_else(String::new, |_| style.fail(" (not yet valid)"))
+    });
     let sans = if cert.sans.is_empty() {
         String::new()
     } else {
         let sans: Vec<String> = cert.sans.iter().map(|s| escape_control_chars(s)).collect();
         format!("; sans: {}", sans.join(", "))
     };
-    format!("{subject} issued by {issuer}{valid}{lifetime}{sans}")
+    format!("{subject} issued by {issuer}{valid}{lifetime}{not_yet_valid}{sans}")
 }

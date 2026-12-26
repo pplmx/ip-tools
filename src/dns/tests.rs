@@ -576,6 +576,84 @@ fn parse_dns_response_rejects_query_echo_and_truncated_answers() {
 }
 
 #[test]
+fn endpoint_address_interleaving_and_attempt_budget_preserve_families() {
+    let v4: Vec<IpAddr> = vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()];
+    let v6: Vec<IpAddr> = vec!["2001:db8::1".parse().unwrap()];
+    assert_eq!(
+        interleave_addresses(v4, v6),
+        vec![
+            "192.0.2.1".parse::<IpAddr>().unwrap(),
+            "2001:db8::1".parse::<IpAddr>().unwrap(),
+            "192.0.2.2".parse::<IpAddr>().unwrap(),
+        ]
+    );
+    assert_eq!(
+        attempt_budget(Duration::from_millis(100), 1),
+        Duration::from_millis(100)
+    );
+    assert_eq!(attempt_budget(Duration::from_millis(100), 2), Duration::from_millis(50));
+    assert_eq!(attempt_budget(Duration::from_millis(100), 4), Duration::from_millis(25));
+}
+
+#[tokio::test]
+async fn endpoint_host_resolution_uses_the_configured_dns_client() {
+    let server = FakeDns::start(&["192.0.2.77"], &[]);
+    let client = DnsClient::new(&[server.addr()], Duration::from_secs(1), 1);
+    let ips = resolve_endpoint_host("endpoint.example", Duration::from_secs(1), Some(&client))
+        .await
+        .expect("configured resolver must resolve endpoint host");
+    assert_eq!(ips, vec!["192.0.2.77".parse::<IpAddr>().unwrap()]);
+}
+
+#[tokio::test]
+async fn endpoint_host_resolution_does_not_wait_for_a_silent_resolver() {
+    let good = FakeDns::start(&["192.0.2.77"], &[]);
+    let silent = UdpSocket::bind("127.0.0.1:0").expect("bind silent dns server");
+    let silent_addr = silent.local_addr().expect("silent dns local addr");
+    let client = DnsClient::new(&[good.addr(), silent_addr], Duration::from_secs(2), 1);
+    let ips = resolve_endpoint_host("fast-endpoint.example", Duration::from_millis(500), Some(&client))
+        .await
+        .expect("a responsive resolver must win over a silent configured resolver");
+    assert_eq!(ips, vec!["192.0.2.77".parse::<IpAddr>().unwrap()]);
+    drop(silent);
+}
+
+#[tokio::test]
+async fn endpoint_host_resolution_caches_configured_resolver_answers() {
+    let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&answered);
+    let server = FakeDns::spawn(move |query| {
+        (counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2)
+            .then(|| fake_dns_response(query, &["192.0.2.78".parse().unwrap()], &[]))
+            .flatten()
+    });
+    let client = DnsClient::new(&[server.addr()], Duration::from_secs(1), 1);
+    let first = resolve_endpoint_host("cached-endpoint.example", Duration::from_millis(500), Some(&client))
+        .await
+        .expect("first lookup");
+    let second = resolve_endpoint_host("cached-endpoint.example", Duration::from_millis(50), Some(&client))
+        .await
+        .expect("cached lookup must not need the resolver again");
+    assert_eq!(first, vec!["192.0.2.78".parse::<IpAddr>().unwrap()]);
+    assert_eq!(first, second);
+    assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn endpoint_validation_rejects_invisible_format_characters() {
+    for endpoint in [
+        "https://dns.example/dns-query\u{202e}",
+        "https://dns.example/dns-query?x=\u{110bd}",
+        "https://dns.example/dns-query#\u{110cd}",
+    ] {
+        let err = validate_doh_endpoint(endpoint).expect_err("format characters must be rejected");
+        assert!(err.contains("invisible format characters"), "unexpected error: {err}");
+    }
+    let err = validate_dot_endpoint("dns.example\u{202e}").expect_err("format characters must be rejected");
+    assert!(err.contains("invisible format characters"), "unexpected error: {err}");
+}
+
+#[test]
 fn name_matching_is_case_insensitive_and_display_drops_root_dot() {
     let a = Name::from_utf8("Host.Example").unwrap();
     let b = Name::from_utf8("host.example.").unwrap();
@@ -585,6 +663,10 @@ fn name_matching_is_case_insensitive_and_display_drops_root_dot() {
         name_text(&Name::from_utf8("www.example.com.").unwrap()),
         "www.example.com"
     );
+    assert_eq!(name_text(&Name::root()), ".");
+    assert_eq!(wire_name_text(&Name::root()), ".");
+    let host = Name::from_utf8("www.example.com.").unwrap();
+    assert_eq!(wire_name_text(&host), name_text(&host));
 }
 
 #[test]
@@ -714,8 +796,15 @@ fn record_names_drop_the_trailing_root_dot_in_both_paths() {
         record_from_rdata(DnsRecordType::Cname, &cname),
         Some(DnsRecord::Cname("target.example".into()))
     );
+    let root_cname = RData::CNAME(CNAME(Name::root()));
+    assert_eq!(
+        record_from_rdata(DnsRecordType::Cname, &root_cname),
+        Some(DnsRecord::Cname(".".into()))
+    );
     let parsed = parse_dns_response(&response_with(&[(5, vec![0xC0, 0x0C])]), DnsRecordType::Cname).unwrap();
     assert_eq!(parsed.records, vec![DnsRecord::Cname("host.example".into())]);
+    let parsed_root = parse_dns_response(&response_with(&[(5, vec![0])]), DnsRecordType::Cname).unwrap();
+    assert_eq!(parsed_root.records, vec![DnsRecord::Cname(".".into())]);
 }
 
 fn response_with(answers: &[(u16, Vec<u8>)]) -> Vec<u8> {

@@ -318,6 +318,14 @@ fn partial_configured_resolver_failure_is_flagged_but_system_split_horizon_is_no
         !categories(&out).contains(&DiagnosticCategory::Dns),
         "system split-horizon miss must not be a Dns diagnosis: {out:?}"
     );
+    assert!(
+        !categories(&out).contains(&DiagnosticCategory::Unknown),
+        "system split-horizon miss must not fall through to an Unknown anomaly: {out:?}"
+    );
+    assert!(
+        out.iter().any(|d| d.rule == "healthy"),
+        "an explicit resolver answer must keep the target Healthy: {out:?}"
+    );
 }
 #[test]
 fn certificate_coverage_uses_http_embedded_tls_evidence() {

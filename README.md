@@ -37,12 +37,16 @@ Requires Rust 1.100 (edition 2024). Run `ip-x <command> --help` for flags.
 
 - Targets: hostnames, IP literals, `host:port`, and bracketed IPv6. URL
   delimiters (`/`, `?`, `#`, `%`, `\`) are rejected (`--path` carries the HTTP
-  request target). Default port is `443` (`80` with `--plain`). Multi-target
-  commands accept `@file` and `-` (stdin). `--ipv4`/`--ipv6` restrict the
-  address family.
+  request target); `%` rejection also means scoped IPv6 zone IDs are not
+  supported. Default port is `443` (`80` with `--plain`). Multi-target
+  commands accept `@file` and `-` (stdin); target input is bounded to 1 MiB and
+  10,000 targets, header input to 256 KiB and 1,024 headers, and only one
+  input source may read stdin. `--ipv4`/`--ipv6` restrict the address family.
 - Resolvers: `--server IP[:PORT]`, `--doh URL`, and `--dot HOST[:PORT]` are
   repeatable; answers are merged, deduplicated, and probed per address.
-  `--insecure` skips certificate validation for encrypted resolvers and probes.
+  DoH/DoT endpoint hostnames are resolved through the configured resolvers
+  (system plus `--server`). `--insecure` skips certificate validation for
+  encrypted resolvers and probes.
 - Time/concurrency: `--timeout` is milliseconds (`5000` default; `1000` for
   `route`); `--concurrency` caps parallel work (`256` max; `32` default for
   probes, `1` for `dns` sweeps). TLS probes support `--tls-version 1.2|1.3|auto`.
@@ -54,10 +58,12 @@ Requires Rust 1.100 (edition 2024). Run `ip-x <command> --help` for flags.
   `error` string, DNS entries add `mode` (`single`/`repeat`), `diagnose` entries
   are report objects whose diagnoses carry `rule`, `category`, and `confidence`
   (unresolved targets carry an `error`), `route` entries add `mode`
-  (`single`/`repeat`), and `get`/`list` emit `ip`/`interfaces`. CSV uses
-  RFC 4180 escaping and snake_case failure fields; probe-family CSVs include a
-  trailing `error` column with one row for each unresolved target, and
-  `diagnose` CSV carries `rule`, `possible_causes`, and `error`.
+  (`single`/`repeat`), `reached`, and optional `error`, and `get`/`list` emit
+  `ip`/`interfaces`. Runtime failures for `route`/`get`/`list` with `--json`
+  emit a schema-v1 object with an `error` field. CSV uses RFC 4180 escaping and
+  snake_case failure fields; probe-family CSVs include a trailing `error` column
+  with one row for each unresolved target, and `diagnose` CSV carries `rule`,
+  `possible_causes`, and `error`.
 - Exit codes: `0` completed and gates passed; `1` runtime or gate failure; `2`
   invalid invocation. A completed probe with connection failures exits `0`
   unless a gate is requested.
@@ -80,7 +86,11 @@ ip-x route example.com --count 5
   SERVFAIL, REFUSED, timeouts, and CNAME-only wire answers fail. IP-literal
   targets support A/AAAA and PTR only; other forward record types are rejected
   as invalid invocations. `--strict` fails on any failed lookup except
-  split-horizon system misses answered by an explicit resolver.
+  split-horizon system misses answered by an explicit resolver. DNS names are
+  rendered consistently for system/custom and DoH/DoT paths, including root
+  `"."`; TXT JSON values are plain text while human/CSV display quotes them.
+  DoH/DoT endpoint hostnames resolve through the configured resolvers, racing
+  resolvers so a silent one cannot consume the whole budget, and cached briefly.
 - `tls` reports SNI, version, cipher, ALPN, certificate validity/SAN coverage,
   and expiry. `--sni NAME` connects to the target address while presenting a
   different name.
@@ -90,16 +100,23 @@ ip-x route example.com --count 5
   `--output-body`, and `--max-body-bytes` shape the request/response handling.
   `--max-body-bytes 0` reads response headers only and marks a body-bearing
   response `body_capped: true`; HTTP/1.1 and HTTP/2 retain a failed TLS
-  observation (including a captured certificate) when certificate validation
-  fails. HTTP/3 uses QUIC TLS 1.3 only and reports `cipher` as `null`/empty
-  because quinn does not expose the negotiated cipher suite.
+  observation (including a captured certificate) only when certificate
+  validation fails, not for pre-connect TCP or SNI errors. HTTP/2 and HTTP/3
+  validate response `Content-Length` and report malformed, conflicting,
+  truncated, or overlong bodies as failures. A local `--output-body` write
+  failure is recorded as an I/O failure and exits non-zero. HTTP/3 uses QUIC
+  TLS 1.3 only and reports `cipher` as `null`/empty because quinn does not
+  expose the negotiated cipher suite.
 - `diagnose` runs DNS, TCP, TLS, HTTP/1.1+2+3, and stability probes (HTTP
   stability repeats honor `--max-body-bytes`). `--strict` fails on any
   non-Healthy verdict; `--fail-on low|medium|high` gates severity; `--plain`
-  skips TLS; `--reverse` adds PTR evidence; `--count` sizes repeated probes.
-  `--json` includes raw observations and structured unresolved-target errors;
-  `--csv` emits one row per diagnosis with `rule`, evidence, causes, and an
-  `error` column (or an error-only row for unresolved targets).
+  skips TLS; `--tls-version 1.2` skips HTTP/3 because QUIC is TLS 1.3-only;
+  `--reverse` adds PTR evidence; `--count` sizes repeated probes. `--json`
+  includes raw observations and structured unresolved-target errors; `--csv`
+  emits one row per diagnosis with `rule`, evidence, causes, and an `error`
+  column (or an error-only row for unresolved targets). System-resolver
+  split-horizon misses answered by an explicit resolver do not become
+  unclassified anomalies.
 - `probe` supports `tcp|tls|http|http2|http3`, sequential attempts per address,
   percentile/jitter/TTFB/status distributions, and `--expect-rate` /
   `--expect-status` gates. `--expect-status` requires every attempted exchange
@@ -107,9 +124,17 @@ ip-x route example.com --count 5
   failures.
 - `route` is Linux/IPv4 only (target port ignored) and resolves the target via
   the system resolver (it does not accept `--server`/`--doh`/`--dot`). Lost hops
-  are recorded; `--count` must be at least 1 and aggregates answer rates,
-  routers, RTT bounds, and path changes. JSON reports the normalized target
-  host.
+  are recorded; `--strict` also requires a reply from the destination address,
+  and JSON reports `reached` alongside the normalized target host. A silent hop
+  can cost up to `probes-per-hop × timeout` (default 3 × 1 s per hop) and a
+  trace has no global deadline, so a full `max-hops` trace (default 30) can
+  take up to `max-hops × probes-per-hop × timeout`; `--count` runs traces
+  sequentially and must be at least 1, multiplying that bound by the count and
+  aggregating answer rates, routers, RTT bounds, and path changes. Reverse DNS
+  for single and repeated hops is best-effort: missing PTR records are silent,
+  resolver failures are reported on stderr, lookups are bounded to 1024
+  distinct addresses at 32 concurrent queries, and changed paths join
+  per-address PTR names when available.
 
 ## Library
 

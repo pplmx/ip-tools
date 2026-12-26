@@ -121,7 +121,9 @@ jobs:
                     else
                       GCC_PREFIX=""
                     fi
-                    "$GCC_PREFIX"strip $BINARY_NAME
+                    if [[ ${{ runner.os }} != "Windows" ]]; then
+                      "$GCC_PREFIX"strip $BINARY_NAME
+                    fi
 
                     RELEASE_NAME=ip-x-${GITHUB_REF/refs\/tags\//}-${{ matrix.job.os-name }}-${{ matrix.job.architecture }}
                     tar czvf $RELEASE_NAME.tar.gz $BINARY_NAME

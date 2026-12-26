@@ -90,26 +90,34 @@ pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>)
 pub(super) fn http_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     let mut failing: Vec<String> = Vec::new();
     for h in input.http {
+        let tls_evidence = h.tls.as_ref().is_some_and(|t| {
+            t.success
+                || t.failure.as_ref().is_some_and(|e| {
+                    e.stage == Some(ProbeStage::Tls)
+                        || matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate)
+                })
+        });
         let post_connect_evidence =
-            h.tls.is_some() || h.failure.as_ref().is_some_and(|e| e.stage == Some(ProbeStage::Http));
+            tls_evidence || h.failure.as_ref().is_some_and(|e| e.stage == Some(ProbeStage::Http));
         let inherited_tcp = h.failure.is_some()
             && !post_connect_evidence
             && input.tcp.iter().any(|t| t.destination == h.destination && !t.success);
         let own_failure = h.failure.as_ref().is_some_and(|e| {
+            if matches!(
+                e.kind,
+                FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate | FailureKind::Io
+            ) || matches!(e.stage, Some(ProbeStage::Tcp | ProbeStage::Tls | ProbeStage::Quic))
+            {
+                return false;
+            }
             if h.protocol.as_deref() == Some("HTTP/3") {
-                if h.tls.is_some() {
-                    !matches!(
-                        e.kind,
-                        FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate
-                    )
+                if tls_evidence {
+                    true
                 } else {
                     matches!(e.kind, FailureKind::Http | FailureKind::Protocol)
                 }
-            } else if h.tls.is_some() {
-                !matches!(
-                    e.kind,
-                    FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate
-                )
+            } else if tls_evidence {
+                true
             } else {
                 match e.kind {
                     FailureKind::Http | FailureKind::Protocol => true,
@@ -586,8 +594,6 @@ pub(super) fn redirect_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) 
 
 #[allow(clippy::too_many_lines)] // three independent consistency signals inline
 pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
-    let content = |s: u16| (200..300).contains(&s);
-
     let mut per_dest: std::collections::BTreeMap<std::net::SocketAddr, Vec<&HttpObservation>> =
         std::collections::BTreeMap::new();
     for h in input.http {
@@ -605,9 +611,8 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
             if protocols.len() < 2 {
                 return None;
             }
-            let up = obs.iter().any(|h| content(h.status.expect("status checked")));
-            let down = obs.iter().any(|h| !content(h.status.expect("status checked")));
-            if up && down {
+            let distinct: std::collections::BTreeSet<u16> = obs.iter().filter_map(|h| h.status).collect();
+            if distinct.len() > 1 {
                 let joined = obs
                     .iter()
                     .map(|h| format!("{} -> {}", h.protocol.as_deref().unwrap_or("?"), h.status.unwrap_or(0)))
@@ -630,9 +635,8 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
     };
     let v4 = family_status(true);
     let v6 = family_status(false);
-    let fam_content = |statuses: &[u16]| statuses.iter().any(|s| content(*s));
-    let family_divergence: Option<String> = if !v4.is_empty() && !v6.is_empty() && fam_content(&v4) != fam_content(&v6)
-    {
+    let status_set = |statuses: &[u16]| statuses.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    let family_divergence: Option<String> = if !v4.is_empty() && !v6.is_empty() && status_set(&v4) != status_set(&v6) {
         let render = |name: &str, raw: &[u16]| {
             format!(
                 "{name}({})",
@@ -700,9 +704,8 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
             if by_addr.len() < 2 {
                 return None;
             }
-            let up = by_addr.values().any(|s| content(*s));
-            let down = by_addr.values().any(|s| !content(*s));
-            if !(up && down) {
+            let distinct: std::collections::BTreeSet<u16> = by_addr.values().copied().collect();
+            if distinct.len() < 2 {
                 return None;
             }
             let joined = by_addr

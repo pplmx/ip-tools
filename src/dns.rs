@@ -4,7 +4,10 @@ mod client;
 mod wire;
 
 pub use client::{DnsClient, aggregate_repeat};
-pub use wire::{doh_query, dot_query, parse_server_addr, validate_doh_endpoint, validate_dot_endpoint};
+pub use wire::{
+    doh_query, doh_query_with_client, dot_query, dot_query_with_client, parse_server_addr, validate_doh_endpoint,
+    validate_dot_endpoint,
+};
 
 #[cfg(test)]
 mod tests;

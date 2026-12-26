@@ -1,6 +1,7 @@
-use crate::model::{CertificateSummary, FailureKind, HttpObservation, ProbeError, TlsObservation};
+use crate::model::{CertificateSummary, FailureKind, HttpObservation, ProbeError, ProbeStage, TlsObservation};
 use crate::tls;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default response-body read cap.
@@ -289,12 +290,78 @@ pub fn build_failed_tls_observation(
     }
 }
 
+/// Retain failed TLS evidence only when the failure actually belongs to the
+/// TLS layer (certificate validation or a captured leaf certificate), not for
+/// pre-connect TCP errors or pre-network SNI validation.
+pub fn retain_failed_tls_observation(
+    destination: SocketAddr,
+    host: &str,
+    failure: &ProbeError,
+    certificate: Option<CertificateSummary>,
+) -> Option<TlsObservation> {
+    let retain = failure.kind == FailureKind::Certificate || certificate.is_some();
+    retain.then(|| build_failed_tls_observation(destination, host, failure.clone(), certificate))
+}
+
 pub fn http_error(step: &str, e: impl std::fmt::Display) -> ProbeError {
     ProbeError {
         kind: FailureKind::Http,
         message: format!("{step} failed: {e}"),
         stage: Some(crate::model::ProbeStage::Http),
     }
+}
+
+/// Build the failure recorded when a bounded response body cannot be written
+/// to the requested output path.
+///
+/// Only the stable error kind is included so reports do not leak local
+/// filesystem paths or OS error details.
+pub fn body_write_failure(error: &std::io::Error) -> ProbeError {
+    ProbeError {
+        kind: FailureKind::Io,
+        message: format!("could not write response body ({:?})", error.kind()),
+        stage: Some(ProbeStage::Http),
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn body_temp_path(path: &Path) -> std::io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "output body path has no file name"))?;
+    Ok(parent.join(format!(
+        ".{}.tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )))
+}
+
+/// Validate that an output body can be written through the same parent
+/// directory temporary-file path used by the atomic writer.
+///
+/// # Errors
+///
+/// Returns an I/O error when the destination is a directory, has no file
+/// name, or the parent directory cannot create a temporary file.
+pub fn preflight_body_output(path: &Path) -> std::io::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output-body path is a directory",
+        ));
+    }
+    let temp = body_temp_path(path)?;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    drop(file);
+    std::fs::remove_file(&temp)
 }
 
 #[must_use]
@@ -516,20 +583,7 @@ fn body_snippet_string(snippet: &[u8], truncated: bool) -> Option<String> {
 
 fn write_body_to_file(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "output body path has no file name"))?;
-    let temp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let temp = body_temp_path(path)?;
     let result = (|| {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(body)?;

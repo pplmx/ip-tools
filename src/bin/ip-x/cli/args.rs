@@ -330,7 +330,7 @@ pub(super) fn concurrency_arg() -> Arg {
         .value_name("N")
         .value_parser(nonzero_usize)
         .default_value("32")
-        .help("maximum number of parallel probes")
+        .help("maximum number of parallel probes (values above 256 are capped at 256 with a note)")
 }
 
 pub(super) fn dns_concurrency_arg() -> Arg {
@@ -339,7 +339,7 @@ pub(super) fn dns_concurrency_arg() -> Arg {
         .value_name("N")
         .value_parser(nonzero_usize)
         .default_value("1")
-        .help("maximum number of target hosts to resolve in parallel; 1 runs a sweep sequentially (default)")
+        .help("maximum number of target hosts to resolve in parallel; 1 runs a sweep sequentially (default); values above 256 are capped at 256 with a note")
 }
 
 pub(super) fn ipv4_arg() -> Arg {

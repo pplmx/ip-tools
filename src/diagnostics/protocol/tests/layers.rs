@@ -700,3 +700,92 @@ fn tls_layer_recognizes_failed_certificate_embedded_in_http_observation() {
         "embedded failed TLS evidence must raise a TLS diagnosis: {out:?}"
     );
 }
+
+#[test]
+fn http_layer_ignores_tcp_stage_failed_tls_evidence() {
+    let failed_tls = TlsObservation {
+        destination: "1.1.1.1:443".parse().unwrap(),
+        sni: "example.com".into(),
+        success: false,
+        version: None,
+        cipher: None,
+        alpn: None,
+        certificate: None,
+        latency_ms: None,
+        failure: Some(ProbeError {
+            kind: FailureKind::ConnectionRefused,
+            message: "connection refused".into(),
+            stage: Some(ProbeStage::Tcp),
+        }),
+    };
+    let mut http_obs = http("1.1.1.1:443", "HTTP/1.1", None, Some("connection refused"));
+    http_obs.failure = Some(ProbeError {
+        kind: FailureKind::ConnectionRefused,
+        message: "connection refused".into(),
+        stage: Some(ProbeStage::Tcp),
+    });
+    http_obs.tls = Some(failed_tls);
+    let tcp_fail = [TcpObservation {
+        destination: "1.1.1.1:443".parse().unwrap(),
+        success: false,
+        latency_ms: None,
+        failure: Some(ProbeError {
+            kind: FailureKind::ConnectionRefused,
+            message: "connection refused".into(),
+            stage: Some(ProbeStage::Tcp),
+        }),
+    }];
+    let mut out = Vec::new();
+    http_layer_rules(
+        &DiagnosticInput {
+            hostname: "example.com",
+            dns: &[],
+            tcp: &tcp_fail,
+            tls: &[],
+            http: &[http_obs],
+            probes: &[],
+        },
+        &mut out,
+    );
+    assert!(
+        !out.iter().any(|d| d.category == DiagnosticCategory::Http),
+        "TCP-stage failure with embedded TLS data must not be an HTTP-layer error: {out:?}"
+    );
+}
+
+#[test]
+fn http_layer_ignores_local_io_failure() {
+    let mut obs = http("1.1.1.1:443", "HTTP/1.1", Some(200), None);
+    obs.failure = Some(ProbeError {
+        kind: FailureKind::Io,
+        message: "could not write response body".into(),
+        stage: Some(ProbeStage::Http),
+    });
+    let mut out = Vec::new();
+    http_layer_rules(&input(&[], &[obs], &[]), &mut out);
+    assert!(
+        out.is_empty(),
+        "local I/O failure must not be an HTTP-layer diagnosis: {out:?}"
+    );
+}
+
+#[test]
+fn consistency_flags_differing_error_statuses() {
+    let obs = [
+        http("1.1.1.1:443", "HTTP/1.1", Some(403), None),
+        http("1.1.1.1:443", "HTTP/2", Some(503), None),
+    ];
+    let mut out = Vec::new();
+    http_consistency_rules(&input(&[], &obs, &[]), &mut out);
+    let diagnosis = out
+        .iter()
+        .find(|d| d.rule == "http_protocol_divergence")
+        .expect("distinct error statuses must be a protocol divergence");
+    assert!(
+        diagnosis
+            .evidence
+            .iter()
+            .any(|e| e.detail.contains("403") && e.detail.contains("503")),
+        "evidence must name both error statuses: {out:?}"
+    );
+}

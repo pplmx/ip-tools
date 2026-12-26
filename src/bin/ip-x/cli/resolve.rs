@@ -6,6 +6,11 @@ use ip_x::target::{Target, strip_host_brackets};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+const MAX_TARGET_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_TARGET_COUNT: usize = 10_000;
+const MAX_HEADER_INPUT_BYTES: usize = 256 * 1024;
+const MAX_HEADER_COUNT: usize = 1024;
+
 pub(super) struct ResolvedTarget {
     pub(super) addresses: Vec<IpAddr>,
     pub(super) warnings: Vec<String>,
@@ -52,19 +57,30 @@ pub(super) async fn resolve_dns_sources(
     for &record_type in record_types {
         let current = slot;
         slot += 1;
-        let client = std::sync::Arc::clone(client);
+        let system_client = std::sync::Arc::clone(client);
         let task_host = host_owned.clone();
-        tasks.spawn(async move { (current, client.resolve(&task_host, record_type).await) });
+        tasks.spawn(async move { (current, system_client.resolve(&task_host, record_type).await) });
 
         for endpoint in doh_endpoints {
             let current = slot;
             slot += 1;
             let endpoint = endpoint.clone();
             let task_host = host_owned.clone();
+            let client = std::sync::Arc::clone(client);
             tasks.spawn(async move {
                 (
                     current,
-                    vec![ip_x::dns::doh_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                    vec![
+                        ip_x::dns::doh_query_with_client(
+                            &endpoint,
+                            &task_host,
+                            record_type,
+                            timeout,
+                            insecure,
+                            client.as_ref(),
+                        )
+                        .await,
+                    ],
                 )
             });
         }
@@ -73,10 +89,21 @@ pub(super) async fn resolve_dns_sources(
             slot += 1;
             let endpoint = endpoint.clone();
             let task_host = host_owned.clone();
+            let client = std::sync::Arc::clone(client);
             tasks.spawn(async move {
                 (
                     current,
-                    vec![ip_x::dns::dot_query(&endpoint, &task_host, record_type, timeout, insecure).await],
+                    vec![
+                        ip_x::dns::dot_query_with_client(
+                            &endpoint,
+                            &task_host,
+                            record_type,
+                            timeout,
+                            insecure,
+                            client.as_ref(),
+                        )
+                        .await,
+                    ],
                 )
             });
         }
@@ -165,16 +192,7 @@ pub(super) async fn resolve_target_addresses(
 }
 
 pub(super) fn preflight_output_body(path: &str) -> std::io::Result<()> {
-    let path = std::path::Path::new(path);
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-            drop(file);
-            std::fs::remove_file(path)
-        }
-        Err(e) => Err(e),
-    }
+    ip_x::http::preflight_body_output(std::path::Path::new(path))
 }
 
 pub(super) fn parse_custom_servers(sub_m: &ArgMatches) -> Result<Vec<SocketAddr>, String> {
@@ -244,10 +262,29 @@ pub(super) fn parse_header_line(line: &str) -> Result<(String, String), String> 
 pub(super) fn push_header_lines(headers: &mut Vec<(String, String)>, text: &str, source: &str) -> Result<(), String> {
     for raw_line in text.lines() {
         if !raw_line.trim().is_empty() {
+            if headers.len() >= MAX_HEADER_COUNT {
+                return Err(format!(
+                    "too many request headers (maximum {MAX_HEADER_COUNT}, from {source})"
+                ));
+            }
             headers.push(parse_header_line(raw_line).map_err(|e| format!("{e} (from {source})"))?);
         }
     }
     Ok(())
+}
+
+fn read_bounded_utf8(mut reader: impl std::io::Read, limit: usize, what: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read {what}: {e}"))?;
+    if buf.len() > limit {
+        return Err(format!("{what} exceeds the maximum of {limit} bytes"));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{what} is not valid UTF-8"))
 }
 
 pub(super) fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>, String> {
@@ -255,18 +292,20 @@ pub(super) fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, St
     if let Some(values) = sub_m.get_many::<String>("header") {
         for raw in values {
             if raw == "-" {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                    .map_err(|e| format!("could not read headers from stdin: {e}"))?;
+                let text = read_bounded_utf8(std::io::stdin().lock(), MAX_HEADER_INPUT_BYTES, "headers from stdin")?;
                 push_header_lines(&mut headers, &text, "stdin")?;
             } else if let Some(path) = raw.strip_prefix('@') {
                 if path.is_empty() {
                     return Err("--header @<file> requires a file path after '@'".to_string());
                 }
-                let text =
-                    std::fs::read_to_string(path).map_err(|e| format!("could not read header file {path:?}: {e}"))?;
+                let file =
+                    std::fs::File::open(path).map_err(|e| format!("could not read header file {path:?}: {e}"))?;
+                let text = read_bounded_utf8(file, MAX_HEADER_INPUT_BYTES, &format!("header file {path:?}"))?;
                 push_header_lines(&mut headers, &text, &format!("file {path:?}"))?;
             } else {
+                if headers.len() >= MAX_HEADER_COUNT {
+                    return Err(format!("too many request headers (maximum {MAX_HEADER_COUNT})"));
+                }
                 headers.push(parse_header_line(raw)?);
             }
         }
@@ -308,12 +347,14 @@ pub(super) fn ipv6_port_hint(input: &str) -> Option<String> {
 }
 
 pub(super) fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
-    let stdin_uses = |vals: Option<clap::parser::ValuesRef<'_, String>>| -> usize {
-        vals.map_or(0, |v| v.filter(|s| s.as_str() == "-").count())
+    let stdin_uses = |id: &str| -> usize {
+        sub_m
+            .try_get_many::<String>(id)
+            .ok()
+            .flatten()
+            .map_or(0, |vals| vals.filter(|s| s.as_str() == "-").count())
     };
-    let count = stdin_uses(sub_m.get_many::<String>("target"))
-        + stdin_uses(sub_m.get_many::<String>("header"))
-        + stdin_uses(sub_m.get_many::<String>("body"));
+    let count = stdin_uses("target") + stdin_uses("header") + stdin_uses("body");
     if count > 1 {
         return Err(
             "only one input may come from stdin ('-'): the target list, --header, and --body all read the same stdin"
@@ -327,46 +368,51 @@ pub(super) fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
     parse_targets_with_port(sub_m, DEFAULT_PORT)
 }
 
-pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
-    fn parse_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            return Ok(None);
-        }
-        if raw.chars().any(char::is_control) {
-            return Target::parse(raw, default_port).map(Some).map_err(|e| e.to_string());
-        }
-        if let Some(hint) = ipv6_port_hint(line) {
-            eprintln!("{hint}");
-        }
-        Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
+fn parse_target_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(None);
     }
+    if raw.chars().any(char::is_control) {
+        return Target::parse(raw, default_port).map(Some).map_err(|e| e.to_string());
+    }
+    if let Some(hint) = ipv6_port_hint(line) {
+        eprintln!("{hint}");
+    }
+    Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
+}
 
+pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
+    check_stdin_conflict(sub_m)?;
     let mut targets = Vec::new();
+    let mut push_target = |target: Option<Target>| -> Result<(), String> {
+        if let Some(target) = target {
+            if targets.len() >= MAX_TARGET_COUNT {
+                return Err(format!("too many targets (maximum {MAX_TARGET_COUNT})"));
+            }
+            targets.push(target);
+        }
+        Ok(())
+    };
     if let Some(values) = sub_m.get_many::<String>("target") {
         for raw in values {
             if raw == "-" {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                    .map_err(|e| format!("could not read targets from stdin: {e}"))?;
+                let text = read_bounded_utf8(std::io::stdin().lock(), MAX_TARGET_INPUT_BYTES, "targets from stdin")?;
                 for line in text.lines() {
-                    if let Some(t) = parse_line(line, default_port)? {
-                        targets.push(t);
-                    }
+                    push_target(parse_target_line(line, default_port)?)?;
                 }
             } else if let Some(path) = raw.strip_prefix('@') {
                 if path.is_empty() {
                     return Err("target @<file> requires a file path after '@'".to_string());
                 }
-                let text =
-                    std::fs::read_to_string(path).map_err(|e| format!("could not read target file {path:?}: {e}"))?;
+                let file =
+                    std::fs::File::open(path).map_err(|e| format!("could not read target file {path:?}: {e}"))?;
+                let text = read_bounded_utf8(file, MAX_TARGET_INPUT_BYTES, &format!("target file {path:?}"))?;
                 for line in text.lines() {
-                    if let Some(t) = parse_line(line, default_port)? {
-                        targets.push(t);
-                    }
+                    push_target(parse_target_line(line, default_port)?)?;
                 }
-            } else if let Some(t) = parse_line(raw, default_port)? {
-                targets.push(t);
+            } else {
+                push_target(parse_target_line(raw, default_port)?)?;
             }
         }
     }

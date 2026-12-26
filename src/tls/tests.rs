@@ -59,6 +59,22 @@ fn plaintext_hint_fires_only_on_a_non_tls_record_parse_failure() {
 }
 
 #[test]
+fn certificate_san_extraction_only_keeps_dns_and_ip_names() {
+    use x509_parser::extensions::GeneralName;
+    assert_eq!(
+        general_name_string(&GeneralName::DNSName("example.com")),
+        Some("example.com".into())
+    );
+    assert_eq!(
+        general_name_string(&GeneralName::IPAddress(&[127, 0, 0, 1])),
+        Some("127.0.0.1".into())
+    );
+    assert_eq!(general_name_string(&GeneralName::URI("example.com")), None);
+    assert_eq!(general_name_string(&GeneralName::RFC822Name("example.com")), None);
+    assert_eq!(general_name_string(&GeneralName::IPAddress(&[127, 0, 0])), None);
+}
+
+#[test]
 fn default_verifier_and_insecure_configs_are_cached() {
     let (Some(a), Some(b)) = (default_server_verifier(), default_server_verifier()) else {
         panic!("system trust store must build a verifier in this environment");

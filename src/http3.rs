@@ -1,7 +1,7 @@
 use crate::http::HttpProbeOptions;
 use crate::http::shared::{
-    BodyCollector, collect_response_headers, parse_content_length, response_has_no_body, validate_probe_inputs,
-    validate_request_authority, write_body_file_async,
+    BodyCollector, body_write_failure, collect_response_headers, parse_content_length, response_has_no_body,
+    validate_probe_inputs, validate_request_authority, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::tls::TlsObservation;
@@ -184,7 +184,8 @@ async fn probe_impl(
                 ProbeStage::Quic,
                 format!(
                     "quic handshake to {destination} timed out after {timeout:?} \
-                     (the endpoint may not support HTTP/3, or UDP/443 may be filtered)"
+                     (the endpoint may not support HTTP/3, or UDP/{} may be filtered)",
+                    destination.port()
                 ),
             ));
         }
@@ -463,13 +464,15 @@ async fn probe_impl(
     let body_snippet = collector.snippet_string();
     let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
-    if ended
+    let write_failure = if ended
         && !header_only
         && let Some(path) = body_output
         && let Err(e) = write_body_file_async(path, collector.into_full_body()).await
     {
-        eprintln!("Warning: could not write response body to {}: {e}", path.display());
-    }
+        Some(body_write_failure(&e))
+    } else {
+        None
+    };
     HttpObservation {
         status: Some(status),
         protocol: Some("HTTP/3".to_string()),
@@ -480,6 +483,7 @@ async fn probe_impl(
         body_snippet,
         latency_ms,
         ttfb_ms,
+        failure: write_failure,
         ..base
     }
 }

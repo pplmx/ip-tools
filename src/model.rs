@@ -76,6 +76,8 @@ pub enum FailureKind {
     Http,
     /// A QUIC/HTTP3 transport error.
     Quic,
+    /// A local I/O failure, such as writing a captured response body.
+    Io,
     /// A failure that does not fit a more specific category.
     Other,
     /// The failure could not be characterised.
@@ -88,7 +90,7 @@ impl FailureKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         use FailureKind::{
-            Certificate, ConnectionRefused, ConnectionReset, Dns, HostUnreachable, Http, NetworkUnreachable, Other,
+            Certificate, ConnectionRefused, ConnectionReset, Dns, HostUnreachable, Http, Io, NetworkUnreachable, Other,
             Protocol, Quic, Timeout, TlsHandshake, Unknown,
         };
         match self {
@@ -103,6 +105,7 @@ impl FailureKind {
             Protocol => "protocol",
             Http => "http",
             Quic => "quic",
+            Io => "io",
             Other => "other",
             Unknown => "unknown",
         }
@@ -112,7 +115,7 @@ impl FailureKind {
 impl std::fmt::Display for FailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use FailureKind::{
-            Certificate, ConnectionRefused, ConnectionReset, Dns, HostUnreachable, Http, NetworkUnreachable, Other,
+            Certificate, ConnectionRefused, ConnectionReset, Dns, HostUnreachable, Http, Io, NetworkUnreachable, Other,
             Protocol, Quic, Timeout, TlsHandshake, Unknown,
         };
         let s = match self {
@@ -127,6 +130,7 @@ impl std::fmt::Display for FailureKind {
             Protocol => "protocol",
             Http => "http",
             Quic => "quic",
+            Io => "local I/O",
             Other => "other",
             Unknown => "unknown",
         };

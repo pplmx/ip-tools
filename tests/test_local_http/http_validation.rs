@@ -1,4 +1,56 @@
 use crate::common::*;
+use std::sync::Arc;
+
+#[allow(deprecated)] // rustls deprecates the ring provider; the crate runs on ring.
+async fn raw_h2_body_server(content_length: &'static str, body: &'static [u8]) -> SocketAddr {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate raw h2 cert");
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .expect("build raw h2 TLS config");
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw h2 listener");
+    let addr = listener.local_addr().expect("raw h2 local addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _peer)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut connection) = h2::server::handshake(tls).await else {
+                    return;
+                };
+                while let Some(request) = connection.accept().await {
+                    let Ok((_request, mut respond)) = request else {
+                        return;
+                    };
+                    let response = hyper::Response::builder()
+                        .status(200)
+                        .header("content-length", content_length)
+                        .body(())
+                        .expect("raw h2 response");
+                    let Ok(mut send) = respond.send_response(response, false) else {
+                        return;
+                    };
+                    if send.send_data(bytes::Bytes::from_static(body), true).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http3_probe_times_out_when_server_never_responds() {
@@ -67,6 +119,116 @@ async fn http3_rejects_tls12_option_before_network_io() {
         "failure must explain the QUIC TLS version constraint: {failure:?}"
     );
     assert!(observation.status.is_none() && observation.tls.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_h1_h2_pre_connect_failures_do_not_emit_failed_tls_evidence() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port probe");
+    let addr = listener.local_addr().expect("probe address");
+    drop(listener);
+    let h1 = http_probe(addr, http_insecure("localhost", "GET", "/", Duration::from_millis(500))).await;
+    let h2 = http2_probe(addr, http_insecure("localhost", "GET", "/", Duration::from_millis(500))).await;
+    for (label, obs) in [("h1", h1), ("h2", h2)] {
+        assert!(obs.failure.is_some(), "{label} closed port must fail: {obs:?}");
+        assert!(
+            obs.tls.is_none(),
+            "{label} pre-connect failure must not fabricate failed TLS evidence: {obs:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_h1_h2_and_http3_surface_output_body_write_failures() {
+    let fixture = FixtureServer::start().await;
+    let missing_parent = std::env::temp_dir().join(format!(
+        "ip-x-missing-output-dir-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_nanos()
+    ));
+    let output = missing_parent.join("body.bin");
+    let h1 = http_probe(
+        fixture.tcp_addr(),
+        http_insecure("localhost", "GET", "/", timeout()).output(Some(&output)),
+    )
+    .await;
+    let h2 = http2_probe(
+        fixture.tcp_addr(),
+        http_insecure("localhost", "GET", "/", timeout()).output(Some(&output)),
+    )
+    .await;
+    let h3 = http3_probe(
+        fixture.udp_addr(),
+        http_insecure("localhost", "GET", "/", timeout()).output(Some(&output)),
+    )
+    .await;
+    for (label, obs) in [("h1", h1), ("h2", h2), ("h3", h3)] {
+        assert_eq!(obs.status, Some(200), "{label} status must be retained: {obs:?}");
+        assert_eq!(obs.body_bytes, Some(2), "{label} body size must be retained: {obs:?}");
+        let failure = obs
+            .failure
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label} write failure missing: {obs:?}"));
+        assert_eq!(failure.kind, ip_x::FailureKind::Io, "{label}: {failure:?}");
+        assert!(
+            failure.message.contains("could not write response body"),
+            "{label} failure must explain the write error: {failure:?}"
+        );
+        assert!(
+            !failure.message.contains(&missing_parent.display().to_string()),
+            "{label} failure must not leak the local output path: {failure:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http2_rejects_response_content_length_mismatches() {
+    let short_addr = raw_h2_body_server("10", b"abc").await;
+    let short = http2_probe(short_addr, http_insecure("localhost", "GET", "/", timeout())).await;
+    assert!(short.failure.is_some(), "short body must fail: {short:?}");
+    assert_eq!(short.status, Some(200), "status must be retained: {short:?}");
+    assert_eq!(
+        short.protocol.as_deref(),
+        Some("HTTP/2"),
+        "protocol must be retained: {short:?}"
+    );
+    assert_eq!(
+        short.body_bytes, None,
+        "short body must not count as complete: {short:?}"
+    );
+    assert!(
+        short.tls.as_ref().is_some_and(|tls| tls.success),
+        "short body failure must retain successful TLS evidence: {short:?}"
+    );
+    assert_eq!(
+        short.failure.as_ref().expect("failure").kind,
+        ip_x::FailureKind::Http,
+        "short body failure must be classified as HTTP: {short:?}"
+    );
+    let long_addr = raw_h2_body_server("3", b"abcdef").await;
+    let long = http2_probe(long_addr, http_insecure("localhost", "GET", "/", timeout())).await;
+    assert!(long.failure.is_some(), "overlong body must fail: {long:?}");
+    assert_eq!(long.status, Some(200), "status must be retained: {long:?}");
+    assert_eq!(
+        long.protocol.as_deref(),
+        Some("HTTP/2"),
+        "protocol must be retained: {long:?}"
+    );
+    assert_eq!(
+        long.body_bytes, None,
+        "overlong body must not count as complete: {long:?}"
+    );
+    assert!(
+        long.tls.as_ref().is_some_and(|tls| tls.success),
+        "overlong body failure must retain successful TLS evidence: {long:?}"
+    );
+    assert_eq!(
+        long.failure.as_ref().expect("failure").kind,
+        ip_x::FailureKind::Http,
+        "overlong body failure must be classified as HTTP: {long:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -298,7 +460,7 @@ async fn http3_rejects_response_content_length_mismatches() {
         short.body_bytes, None,
         "an underflowed body is not a completed body: {short:?}"
     );
-    assert_eq!(short.body_snippet.as_deref(), Some("abc"));
+    assert_eq!(short.body_snippet.as_deref(), Some("abc"), "short: {short:?}");
 
     let long = http3_probe(
         fixture.udp_addr(),

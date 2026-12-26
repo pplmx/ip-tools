@@ -203,7 +203,11 @@ impl std::fmt::Display for DnsRecord {
 
 impl serde::Serialize for DnsRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        if let Self::Txt(text) = self {
+            serializer.serialize_str(&esc_present(text))
+        } else {
+            serializer.collect_str(self)
+        }
     }
 }
 

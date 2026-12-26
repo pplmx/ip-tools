@@ -16,10 +16,6 @@ use std::time::Duration;
 pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    if let Err(e) = super::ensure_json_csv_not_both(sub_m) {
-        let _ = e.print();
-        return ExitCode::from(2);
-    }
     let strict = sub_m.get_flag("strict");
     let timeout_ms = *sub_m.get_one::<u64>("timeout").expect("timeout has default");
     let timeout = Duration::from_millis(timeout_ms);
@@ -263,6 +259,7 @@ async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
                 let mut results = client.resolve_repeat(&query_name, DnsRecordType::Ptr, count).await;
                 results.extend(
                     encrypted_repeat_lookup(
+                        client,
                         doh_endpoints,
                         dot_eps,
                         &query_name,
@@ -317,7 +314,17 @@ async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
         for &rt in record_types {
             results.extend(client.resolve_repeat(&target.host, rt, count).await);
             results.extend(
-                encrypted_repeat_lookup(doh_endpoints, dot_eps, &target.host, rt, count, timeout, insecure).await,
+                encrypted_repeat_lookup(
+                    client,
+                    doh_endpoints,
+                    dot_eps,
+                    &target.host,
+                    rt,
+                    count,
+                    timeout,
+                    insecure,
+                )
+                .await,
             );
         }
         DnsTarget::Repeat {
@@ -342,7 +349,9 @@ async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn encrypted_repeat_lookup(
+    client: &DnsClient,
     https_endpoints: &[String],
     tls_endpoints: &[String],
     host: &str,
@@ -355,14 +364,14 @@ async fn encrypted_repeat_lookup(
     for endpoint in https_endpoints {
         let mut bucket: Vec<DnsObservation> = Vec::with_capacity(count);
         for _ in 0..count {
-            bucket.push(ip_x::dns::doh_query(endpoint, host, rt, timeout, insecure).await);
+            bucket.push(ip_x::dns::doh_query_with_client(endpoint, host, rt, timeout, insecure, client).await);
         }
         out.push(aggregate_repeat(&bucket, rt, count));
     }
     for endpoint in tls_endpoints {
         let mut bucket: Vec<DnsObservation> = Vec::with_capacity(count);
         for _ in 0..count {
-            bucket.push(ip_x::dns::dot_query(endpoint, host, rt, timeout, insecure).await);
+            bucket.push(ip_x::dns::dot_query_with_client(endpoint, host, rt, timeout, insecure, client).await);
         }
         out.push(aggregate_repeat(&bucket, rt, count));
     }

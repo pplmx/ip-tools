@@ -16,6 +16,18 @@ struct ResolverOutcome {
     failures: Vec<(DnsRecordType, String)>,
 }
 
+/// Whether a failed system-resolver observation is a tolerated split-horizon
+/// miss because an explicitly configured resolver answered the same record type.
+pub(super) fn is_suppressed_system_failure(obs: &DnsObservation, observations: &[DnsObservation]) -> bool {
+    matches!(obs.resolver, ResolverKind::System)
+        && obs.error.is_some()
+        && observations.iter().any(|other| {
+            !matches!(other.resolver, ResolverKind::System)
+                && other.record_type == obs.record_type
+                && other.error.is_none()
+        })
+}
+
 /// DNS rules. Returns whether resolver disagreement was observed (also feeds
 /// the filtering analysis).
 #[allow(clippy::too_many_lines)] // one verdict block per DNS failure mode

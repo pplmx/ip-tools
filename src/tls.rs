@@ -426,7 +426,8 @@ pub(crate) async fn connect_to(
         .map(|cs| cipher_name(cs.suite()))
         .map(str::to_string);
     let alpn = conn.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned());
-    let certificate = conn.peer_certificates().and_then(|c| c.first()).and_then(cert_summary);
+    let certificate = take_captured(captured.as_ref())
+        .or_else(|| conn.peer_certificates().and_then(|c| c.first()).and_then(cert_summary));
 
     Ok(TlsConnection {
         stream: tls_stream,
@@ -579,7 +580,9 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
 fn general_name_string(name: &x509_parser::extensions::GeneralName) -> Option<String> {
     use x509_parser::extensions::GeneralName;
     Some(match name {
-        GeneralName::DNSName(n) | GeneralName::RFC822Name(n) | GeneralName::URI(n) => n.to_string(),
+        // Only DNS names and IP addresses are usable for hostname coverage;
+        // email, URI, and directoryName SANs must not be treated as host names.
+        GeneralName::DNSName(n) => n.to_string(),
         GeneralName::IPAddress(bytes) => {
             let ip = match bytes.len() {
                 4 => std::net::IpAddr::V4(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(*bytes).ok()?)),
@@ -588,7 +591,6 @@ fn general_name_string(name: &x509_parser::extensions::GeneralName) -> Option<St
             };
             ip.to_string()
         }
-        GeneralName::DirectoryName(dn) => dn.to_string(),
         _ => return None,
     })
 }

@@ -44,7 +44,10 @@ impl std::io::Write for PipeTolerant {
 
 pub(super) fn print_json<T: serde::Serialize>(value: &T) -> bool {
     match ip_x::report::to_json(value) {
-        Ok(json) => print_stdout(&format!("{json}\n")),
+        Ok(mut json) => {
+            json.push('\n');
+            print_stdout(&json)
+        }
         Err(e) => {
             eprintln!("Error: failed to serialize JSON report: {e}");
             false

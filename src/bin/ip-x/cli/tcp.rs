@@ -22,6 +22,7 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
             render: render_tcp,
             sort_key: |obs: &TcpObservation| obs.destination,
             failed: |obs: &TcpObservation| !obs.success,
+            fatal_failure: None,
             csv_render: Some(render_tcp_csv),
             expect: None, /* `--expect-*` is an HTTP response-shape assertion (`tcp` has no status/body) */
             probe: |_host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| async move {

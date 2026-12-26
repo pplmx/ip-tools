@@ -9,7 +9,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// Configured DNS resolvers (system plus custom servers).
@@ -26,13 +26,42 @@ pub(super) struct CustomResolvers {
     tcp: TokioResolver,
 }
 
+#[derive(Clone)]
+enum ResolverHandle {
+    System(Box<TokioResolver>),
+    Custom(SocketAddr, Box<CustomResolvers>),
+}
+
+impl ResolverHandle {
+    async fn query(&self, timeout: Duration, host: String, record_type: DnsRecordType) -> DnsObservation {
+        match self {
+            Self::System(resolver) => {
+                query((**resolver).clone(), timeout, ResolverKind::System, host, record_type).await
+            }
+            Self::Custom(server, resolvers) => {
+                query_custom(*server, (**resolvers).clone(), timeout, host, record_type).await
+            }
+        }
+    }
+}
+
 impl DnsClient {
     /// Build a DNS client for the system resolver plus `custom_servers`.
+    ///
+    /// `timeout` is the budget for the whole lookup. When `attempts` is greater
+    /// than one, that budget is divided across the configured attempts so a
+    /// timeout on the first attempt can still leave time for a retry.
     #[must_use]
     pub fn new(custom_servers: &[SocketAddr], timeout: Duration, attempts: usize) -> Self {
+        let attempts = attempts.max(1);
+        let attempts_u32 = u32::try_from(attempts).unwrap_or(u32::MAX);
+        let per_attempt_timeout = timeout
+            .checked_div(attempts_u32)
+            .unwrap_or(timeout)
+            .max(Duration::from_millis(1));
         let apply_options = |out: &mut ResolverOpts| {
-            out.timeout = timeout;
-            out.attempts = attempts.max(1);
+            out.timeout = per_attempt_timeout;
+            out.attempts = attempts;
             out.cache_size = 0;
         };
 
@@ -63,6 +92,126 @@ impl DnsClient {
             custom,
             timeout,
         }
+    }
+
+    /// Resolve a DoH/DoT endpoint hostname through the configured resolvers.
+    ///
+    /// Resolver tasks run concurrently and the first resolver that returns
+    /// addresses wins, so a silent system or custom resolver cannot consume
+    /// the whole query budget when another configured resolver answers.
+    #[allow(clippy::too_many_lines)] // one raced task per resolver with both address families
+    pub(super) async fn resolve_endpoint_addresses(
+        &self,
+        host: &str,
+        timeout: Duration,
+    ) -> Result<Vec<IpAddr>, ProbeError> {
+        let mut handles = Vec::new();
+        if let Some(system) = &self.system {
+            handles.push(ResolverHandle::System(Box::new(system.clone())));
+        }
+        let mut custom: Vec<(SocketAddr, CustomResolvers)> = self
+            .custom
+            .iter()
+            .map(|(&server, resolvers)| (server, resolvers.clone()))
+            .collect();
+        custom.sort_by_key(|(server, _)| *server);
+        handles.extend(
+            custom
+                .into_iter()
+                .map(|(server, resolvers)| ResolverHandle::Custom(server, Box::new(resolvers))),
+        );
+        if handles.is_empty() {
+            return Err(ProbeError {
+                kind: FailureKind::Dns,
+                message: format!(
+                    "could not resolve DNS endpoint host {host:?} via configured resolvers (no DNS resolver available)"
+                ),
+                stage: None,
+            });
+        }
+
+        let budget = timeout.max(Duration::from_millis(1));
+        let per_family = (budget / 2).max(Duration::from_millis(1));
+        let host_owned = host.to_string();
+        let mut tasks = tokio::task::JoinSet::new();
+        for handle in handles {
+            let host = host_owned.clone();
+            tasks.spawn(async move {
+                let a_fut = handle.query(per_family, host.clone(), DnsRecordType::A);
+                let aaaa_fut = handle.query(per_family, host, DnsRecordType::Aaaa);
+                tokio::join!(a_fut, aaaa_fut)
+            });
+        }
+
+        let lookup = async {
+            let mut errors = Vec::new();
+            let mut saw_timeout = false;
+            let mut saw_other_error = false;
+            while let Some(joined) = tasks.join_next().await {
+                let Ok((a, aaaa)) = joined else {
+                    continue;
+                };
+                let mut v4 = Vec::new();
+                let mut v6 = Vec::new();
+                for obs in <[DnsObservation; 2]>::from((a, aaaa)) {
+                    if let Some(err) = &obs.error {
+                        if err.kind == FailureKind::Timeout {
+                            saw_timeout = true;
+                        } else {
+                            saw_other_error = true;
+                        }
+                        errors.push(format!(
+                            "{} ({}): {}",
+                            obs.resolver.label(),
+                            obs.record_type,
+                            err.message
+                        ));
+                    } else {
+                        for ip in obs.records.iter().filter_map(DnsRecord::address) {
+                            let bucket = if ip.is_ipv4() { &mut v4 } else { &mut v6 };
+                            if !bucket.contains(&ip) {
+                                bucket.push(ip);
+                            }
+                        }
+                    }
+                }
+                if !v4.is_empty() || !v6.is_empty() {
+                    return Ok(interleave_addresses(v4, v6));
+                }
+            }
+            if saw_timeout && !saw_other_error {
+                return Err(ProbeError {
+                    kind: FailureKind::Timeout,
+                    message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
+                    stage: None,
+                });
+            }
+            let detail = if errors.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", errors.join("; "))
+            };
+            Err(ProbeError {
+                kind: FailureKind::Dns,
+                message: format!("could not resolve DNS endpoint host {host:?} via configured resolvers{detail}"),
+                stage: None,
+            })
+        };
+
+        tokio::time::timeout(budget, lookup).await.unwrap_or_else(|_| {
+            Err(ProbeError {
+                kind: FailureKind::Timeout,
+                message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
+                stage: None,
+            })
+        })
+    }
+
+    /// Stable cache identity for endpoint host resolution with this client.
+    pub(super) fn endpoint_cache_key(&self) -> String {
+        let mut custom: Vec<String> = self.custom.keys().map(ToString::to_string).collect();
+        custom.sort();
+        format!("system={};custom={}", self.system.is_some(), custom.join(","))
     }
 
     /// Resolve `host`/`record_type` against every configured resolver concurrently.
@@ -201,6 +350,19 @@ pub fn aggregate_repeat(bucket: &[DnsObservation], record_type: DnsRecordType, a
         failure_counts,
         ttl: min_ttl,
     }
+}
+
+pub(super) fn interleave_addresses(v4: Vec<IpAddr>, v6: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let mut v6 = v6.into_iter();
+    for ip4 in v4 {
+        out.push(ip4);
+        if let Some(ip6) = v6.next() {
+            out.push(ip6);
+        }
+    }
+    out.extend(v6);
+    out
 }
 
 pub(super) fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -> NameServerConfig {
@@ -394,19 +556,15 @@ pub(super) const fn proto_record_type(record_type: DnsRecordType) -> RecordType 
 }
 
 pub(super) fn name_text(name: &Name) -> String {
+    if name.is_root() {
+        return ".".to_string();
+    }
     let text = name.to_string();
     text.strip_suffix('.').unwrap_or(&text).to_string()
 }
 
 pub(super) fn wire_name_text(name: &Name) -> String {
-    let mut out = String::new();
-    for (idx, label) in name.iter().enumerate() {
-        if idx > 0 {
-            out.push('.');
-        }
-        out.push_str(&String::from_utf8_lossy(label));
-    }
-    if out.is_empty() { ".".to_string() } else { out }
+    name_text(name)
 }
 
 async fn resolver_lookup(

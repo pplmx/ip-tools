@@ -1,7 +1,8 @@
 use crate::http::HttpProbeOptions;
 use crate::http::shared::{
-    BodyCollector, build_failed_tls_observation, build_tls_observation, collect_response_headers, http_error,
-    response_has_no_body, validate_probe_inputs, validate_request_authority, write_body_file_async,
+    BodyCollector, body_write_failure, build_tls_observation, collect_response_headers, http_error,
+    parse_content_length, response_has_no_body, retain_failed_tls_observation, validate_probe_inputs,
+    validate_request_authority, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage};
@@ -89,14 +90,8 @@ async fn probe_impl(
             Ok(c) => c,
             Err(err) => {
                 let crate::tls::TlsConnectError { failure, certificate } = err;
-                let tls_failure = failure.clone();
-                let mut obs = base.with_failure(failure);
-                obs.tls = Some(build_failed_tls_observation(
-                    destination,
-                    host,
-                    tls_failure,
-                    certificate.map(|cert| *cert),
-                ));
+                let mut obs = base.with_failure(failure.clone());
+                obs.tls = retain_failed_tls_observation(destination, host, &failure, certificate.map(|cert| *cert));
                 return obs;
             }
         };
@@ -192,10 +187,38 @@ async fn probe_impl(
         .map(str::to_string);
     let headers = collect_response_headers(response.headers());
 
-    let mut body = response.into_body();
+    let failure_observation = |kind: FailureKind, message: String, snippet: Option<String>, body_capped: bool| {
+        let mut obs = base.clone();
+        obs.status = Some(status);
+        obs.location.clone_from(&location);
+        obs.headers.clone_from(&headers);
+        obs.body_capped = body_capped;
+        obs.body_snippet = snippet;
+        obs.ttfb_ms = ttfb_ms;
+        obs.failure = Some(ProbeError {
+            kind,
+            message,
+            stage: Some(ProbeStage::Http),
+        });
+        obs
+    };
+    let declared_length = match parse_content_length(response.headers()) {
+        Ok(length) => length,
+        Err(msg) => {
+            return failure_observation(
+                FailureKind::Http,
+                format!("invalid content-length in HTTP/2 response: {msg}"),
+                None,
+                false,
+            );
+        }
+    };
     let no_body = response_has_no_body(method, status);
+    let expected_actual_length = if no_body { Some(0) } else { declared_length };
     let header_only = max_body_bytes == 0;
+    let mut body = response.into_body();
     let mut collector = BodyCollector::new(max_body_bytes, body_output.is_some(), no_body || header_only);
+    let mut stream_ended = false;
     if !collector.ended() {
         loop {
             let remaining = crate::time::remaining_timeout(deadline, timeout);
@@ -208,31 +231,55 @@ async fn probe_impl(
                     if e.is_reset() && e.reason() == Some(h2::Reason::NO_ERROR) && body.is_end_stream() =>
                 {
                     collector.mark_stream_ended();
+                    stream_ended = true;
                     break;
                 }
                 Ok(Some(Err(e))) => {
-                    return HttpObservation {
-                        status: Some(status),
-                        location: location.clone(),
-                        headers: headers.clone(),
-                        body_snippet: collector.snippet_string(),
-                        body_capped: collector.body_capped(),
-                        ttfb_ms,
-                        failure: Some(http_error("http/2 body", &e)),
-                        ..base
-                    };
+                    return failure_observation(
+                        FailureKind::Http,
+                        format!("http/2 body failed: {e}"),
+                        collector.snippet_string(),
+                        collector.body_capped(),
+                    );
                 }
                 Ok(None) => {
                     collector.mark_stream_ended();
+                    stream_ended = true;
                     break;
                 }
                 Err(_) => break,
             };
             let _ = body.flow_control().release_capacity(chunk.len());
-            if collector.accept(&chunk[..]) {
+            let data = &chunk[..];
+            if let Some(expected) = expected_actual_length {
+                let incoming = data.len() as u64;
+                if incoming > 0 && collector.bytes_read().saturating_add(incoming) > expected {
+                    return failure_observation(
+                        FailureKind::Http,
+                        format!("HTTP/2 response body exceeds content-length ({expected} bytes)"),
+                        collector.snippet_string(),
+                        collector.body_capped(),
+                    );
+                }
+            }
+            if collector.accept(data) {
                 break;
             }
         }
+    }
+    if stream_ended
+        && let Some(expected) = expected_actual_length
+        && collector.bytes_read() != expected
+    {
+        return failure_observation(
+            FailureKind::Http,
+            format!(
+                "HTTP/2 response body length mismatch: content-length declared {expected} bytes, received {}",
+                collector.bytes_read()
+            ),
+            collector.snippet_string(),
+            collector.body_capped(),
+        );
     }
 
     let ended = collector.ended();
@@ -240,13 +287,15 @@ async fn probe_impl(
     let body_snippet = collector.snippet_string();
     let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
-    if ended
+    let write_failure = if ended
         && !header_only
         && let Some(path) = body_output
         && let Err(e) = write_body_file_async(path, collector.into_full_body()).await
     {
-        eprintln!("Warning: could not write response body to {}: {e}", path.display());
-    }
+        Some(body_write_failure(&e))
+    } else {
+        None
+    };
     HttpObservation {
         status: Some(status),
         protocol: Some("HTTP/2".to_string()),
@@ -257,6 +306,7 @@ async fn probe_impl(
         body_snippet,
         latency_ms,
         ttfb_ms,
+        failure: write_failure,
         ..base
     }
 }

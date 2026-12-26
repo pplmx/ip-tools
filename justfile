@@ -20,7 +20,7 @@ build:
 
 # Run all tests
 test:
-    cargo test --all-features --workspace
+    cargo test --locked --all-features --workspace
 
 # Format check (CI style)
 fmt-check:
@@ -28,7 +28,7 @@ fmt-check:
 
 # Run clippy (CI style; pedantic/nursery policy lives in Cargo.toml [lints])
 clippy:
-    cargo clippy --all-targets --all-features --workspace -- -D warnings
+    cargo clippy --locked --all-targets --all-features --workspace -- -D warnings
 
 # Check Markdown docs (rumdl; installed by `just init`)
 md-check:
@@ -36,15 +36,15 @@ md-check:
 
 # Check documentation (CI style)
 doc-check:
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --all-features --workspace --examples
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items --all-features --workspace --examples
 
 # Run doctests (/// examples in src/lib.rs)
 doctest:
-    cargo test --doc --workspace --all-features
+    cargo test --locked --doc --workspace --all-features
 
 # Run coverage check
 coverage:
-    cargo llvm-cov --all-features --workspace --fail-under-lines 80
+    cargo llvm-cov --locked --all-features --workspace --fail-under-lines 80
 
 # Run benchmarks
 bench:
@@ -58,7 +58,7 @@ ci: quick coverage msrv audit deny public-api-check
 
 # MSRV check
 msrv:
-    cargo +1.100 check --all-targets --all-features --workspace
+    cargo +1.100 check --locked --all-targets --all-features --workspace
 
 # Check public API against `api-baseline.txt`.
 public-api-check:

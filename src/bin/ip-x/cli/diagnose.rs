@@ -57,10 +57,6 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    if let Err(e) = super::ensure_json_csv_not_both(sub_m) {
-        let _ = e.print();
-        return ExitCode::from(2);
-    }
     let insecure = sub_m.get_flag("insecure");
     let plain = sub_m.get_flag("plain");
     if let Some(code) = super::check_plain_insecure(sub_m) {
@@ -98,13 +94,14 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     });
-    if !plain && let Err(e) = ip_x::http::validate_h2_h3_request_headers(&headers) {
+    if !plain && let Err(e) = ip_x::http::validate_h2_h3_request_headers(headers.as_slice()) {
         return super::usage_error(e);
     }
-    let body = Arc::new(match super::parse_body(sub_m) {
-        Ok(b) => b,
+    let body: Option<Arc<[u8]>> = match super::parse_body(sub_m) {
+        Ok(Some(bytes)) => Some(Arc::from(bytes)),
+        Ok(None) => None,
         Err(e) => return super::usage_error(e),
-    });
+    };
     let custom_servers = match super::parse_custom_servers(sub_m) {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
@@ -139,7 +136,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
             let method = method.clone();
             let path = path.clone();
             let headers = Arc::clone(&headers);
-            let body = Arc::clone(&body);
+            let body = body.clone();
             let dns_client = Arc::clone(&dns_client);
             let doh_endpoints = Arc::clone(&doh_endpoints);
             let dot_eps = Arc::clone(&dot_eps);
@@ -153,8 +150,8 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
                     presented: &presented,
                     method: &method,
                     path: &path,
-                    headers: headers.as_slice(),
-                    body: body.as_deref(),
+                    headers,
+                    body,
                     dns_client: &dns_client,
                     doh_endpoints: &doh_endpoints,
                     dot_eps: &dot_eps,
@@ -262,8 +259,8 @@ struct DiagnoseRequest<'a> {
     presented: &'a str,
     method: &'a str,
     path: &'a str,
-    headers: &'a [(String, String)],
-    body: Option<&'a [u8]>,
+    headers: Arc<Vec<(String, String)>>,
+    body: Option<Arc<[u8]>>,
     dns_client: &'a std::sync::Arc<DnsClient>,
     doh_endpoints: &'a [String],
     dot_eps: &'a [String],
@@ -464,8 +461,8 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
         host: presented.to_string(),
         method: method.to_string(),
         path: path.to_string(),
-        headers: headers.to_vec(),
-        body: body.map(<[u8]>::to_vec),
+        headers,
+        body,
     });
     let http_fut = collect_http_probes(HttpProbeRequest {
         destinations: destinations.clone(),
@@ -624,8 +621,8 @@ struct SharedHttpRequest {
     host: String,
     method: String,
     path: String,
-    headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
+    headers: Arc<Vec<(String, String)>>,
+    body: Option<Arc<[u8]>>,
 }
 
 impl SharedHttpRequest {
@@ -710,7 +707,7 @@ async fn collect_http_probes(request: HttpProbeRequest) -> Vec<HttpObservation> 
     };
 
     let http3_fut = async move {
-        if plain {
+        if plain || tls_protocol == ip_tls::TlsProtocol::Tls12 {
             return Vec::new();
         }
         parallel_map_with_limit(dest_3, limit_3, move |d| {
@@ -720,6 +717,7 @@ async fn collect_http_probes(request: HttpProbeRequest) -> Vec<HttpObservation> 
                 let options = HttpProbeOptions::new(&request.host, &request.method, &request.path, timeout)
                     .headers(&headers)
                     .body(request.body.as_deref())
+                    .protocol(tls_protocol)
                     .max_body_bytes(max_body_bytes)
                     .trust(trust);
                 ip_http3::probe_with_options(d, options).await
@@ -746,6 +744,35 @@ async fn collect_http_probes(request: HttpProbeRequest) -> Vec<HttpObservation> 
 mod tests {
     use super::reported_target;
     use ip_x::target::Target;
+
+    #[test]
+    fn diagnose_non_default_port_uses_bare_hostname_for_dns_labels() {
+        use super::*;
+        let report = DiagnoseReport {
+            target: "example.com:8443".into(),
+            error: None,
+            diagnoses: Vec::new(),
+            dns: vec![DnsObservation {
+                hostname: "example.com".into(),
+                resolver: ip_x::model::ResolverKind::System,
+                record_type: DnsRecordType::A,
+                records: vec![DnsRecord::A("192.0.2.1".parse().unwrap())],
+                ttl: Some(60),
+                latency_ms: Some(5),
+                error: None,
+            }],
+            tcp: Vec::new(),
+            tls: Vec::new(),
+            http: Vec::new(),
+            probes: Vec::new(),
+        };
+        let human = report.render_human(Style::plain(), false);
+        assert!(human.contains("DNS example.com:8443"), "{human}");
+        assert!(
+            !human.contains("example.com :: "),
+            "DNS row must not relabel the same host: {human}"
+        );
+    }
 
     #[test]
     fn reported_target_keeps_non_default_port_and_default_spelling() {

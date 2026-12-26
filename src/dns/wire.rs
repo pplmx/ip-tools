@@ -1,4 +1,4 @@
-use super::client::{proto_record_type, wire_record_from_rdata};
+use super::client::{DnsClient, interleave_addresses, proto_record_type, wire_record_from_rdata};
 use crate::model::{DnsObservation, DnsRecord, DnsRecordType, FailureKind, ProbeError, ProbeStage, ResolverKind};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::LookupIpStrategy;
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 pub(super) const DOH_MAX_BODY: usize = 64 * 1024;
 
 /// Query a DNS-over-HTTPS endpoint and build a [`DnsObservation`].
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub async fn doh_query(
     endpoint: &str,
@@ -22,6 +21,32 @@ pub async fn doh_query(
     record_type: DnsRecordType,
     timeout: Duration,
     insecure: bool,
+) -> DnsObservation {
+    doh_query_impl(endpoint, host, record_type, timeout, insecure, None).await
+}
+
+/// Query a DNS-over-HTTPS endpoint, resolving a hostname endpoint through the
+/// supplied [`DnsClient`] (system plus configured resolvers).
+#[must_use]
+pub async fn doh_query_with_client(
+    endpoint: &str,
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    insecure: bool,
+    client: &DnsClient,
+) -> DnsObservation {
+    doh_query_impl(endpoint, host, record_type, timeout, insecure, Some(client)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn doh_query_impl(
+    endpoint: &str,
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    insecure: bool,
+    client: Option<&DnsClient>,
 ) -> DnsObservation {
     let start = Instant::now();
     let deadline = start.checked_add(timeout);
@@ -52,7 +77,7 @@ pub async fn doh_query(
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
-    let ips = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout)).await {
+    let ips = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout), client).await {
         Ok(ips) => ips,
         Err(err) => {
             return DnsObservation {
@@ -64,37 +89,27 @@ pub async fn doh_query(
 
     let roots = (!insecure).then(crate::tls::roots_ref);
     let mode = roots.map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
-    let mut last_failure = None;
-    let mut connected = None;
-    for ip in ips {
-        let remaining = crate::time::remaining_timeout(deadline, timeout);
-        match crate::tls::connect_to(
-            SocketAddr::new(ip, eport),
-            &ehost,
-            crate::tls::ALPN_HTTP1,
-            remaining,
-            mode,
-            crate::tls::TlsProtocol::Auto,
-        )
-        .await
-        {
-            Ok(conn) => {
-                connected = Some(conn);
-                break;
-            }
-            Err(err) => last_failure = Some(err.failure),
+    let conn = match connect_endpoint(
+        "DoH",
+        endpoint,
+        &ehost,
+        eport,
+        ips,
+        crate::tls::ALPN_HTTP1,
+        mode,
+        deadline,
+        timeout,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(err) => {
+            clear_endpoint_cache(&ehost);
+            return DnsObservation {
+                error: Some(err),
+                ..base
+            };
         }
-    }
-    let Some(conn) = connected else {
-        clear_endpoint_cache(&ehost);
-        return DnsObservation {
-            error: Some(last_failure.unwrap_or_else(|| ProbeError {
-                kind: FailureKind::Timeout,
-                message: format!("DoH endpoint {endpoint} could not be connected within {timeout:?}"),
-                stage: None,
-            })),
-            ..base
-        };
     };
 
     let handshake = hyper::client::conn::http1::handshake(TokioIo::new(conn.stream));
@@ -176,57 +191,10 @@ pub async fn doh_query(
             );
         }
     };
-    let parsed = match parse_dns_response(&bytes, record_type) {
-        Ok(p) => p,
-        Err(msg) => {
-            return fail(
-                FailureKind::Dns,
-                format!("DoH endpoint {endpoint} returned an invalid response: {msg}"),
-            );
-        }
-    };
-    if let Err(msg) = response_matches_query(&parsed, host, record_type) {
-        return fail(
-            FailureKind::Dns,
-            format!("DoH endpoint {endpoint} returned an invalid response: {msg}"),
-        );
-    }
-    if parsed.rcode == 0 && parsed.records.is_empty() {
-        if parsed.saw_cname {
-            return fail(
-                FailureKind::Dns,
-                format!(
-                    "{host} resolved only to a CNAME (the DoH endpoint did not follow the alias); no {record_type} record in its answer"
-                ),
-            );
-        }
-        return DnsObservation {
-            latency_ms: Some(start.elapsed().as_millis() as u64),
-            ..base
-        };
-    }
-    if parsed.rcode != 0 {
-        return DnsObservation {
-            records: Vec::new(),
-            latency_ms: None,
-            error: Some(step(
-                FailureKind::Dns,
-                format!("DoH endpoint {endpoint} answered {}", rcode_name(parsed.rcode)),
-            )),
-            ..base
-        };
-    }
-
-    DnsObservation {
-        records: parsed.records,
-        latency_ms: Some(start.elapsed().as_millis() as u64),
-        ttl: parsed.ttl,
-        ..base
-    }
+    finish_wire_response("DoH", endpoint, host, record_type, &bytes, start, base)
 }
 
 /// Query a DNS-over-TLS endpoint and build a [`DnsObservation`].
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub async fn dot_query(
     endpoint: &str,
@@ -234,6 +202,32 @@ pub async fn dot_query(
     record_type: DnsRecordType,
     timeout: Duration,
     insecure: bool,
+) -> DnsObservation {
+    dot_query_impl(endpoint, host, record_type, timeout, insecure, None).await
+}
+
+/// Query a DNS-over-TLS endpoint, resolving a hostname endpoint through the
+/// supplied [`DnsClient`] (system plus configured resolvers).
+#[must_use]
+pub async fn dot_query_with_client(
+    endpoint: &str,
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    insecure: bool,
+    client: &DnsClient,
+) -> DnsObservation {
+    dot_query_impl(endpoint, host, record_type, timeout, insecure, Some(client)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn dot_query_impl(
+    endpoint: &str,
+    host: &str,
+    record_type: DnsRecordType,
+    timeout: Duration,
+    insecure: bool,
+    client: Option<&DnsClient>,
 ) -> DnsObservation {
     let start = Instant::now();
     let deadline = start.checked_add(timeout);
@@ -264,7 +258,7 @@ pub async fn dot_query(
         Ok(q) => q,
         Err(msg) => return fail(FailureKind::Protocol, msg),
     };
-    let ips = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout)).await {
+    let ips = match resolve_endpoint_host(&ehost, crate::time::remaining_timeout(deadline, timeout), client).await {
         Ok(ips) => ips,
         Err(err) => {
             return DnsObservation {
@@ -276,37 +270,27 @@ pub async fn dot_query(
 
     let roots = (!insecure).then(crate::tls::roots_ref);
     let mode = roots.map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
-    let mut last_failure = None;
-    let mut connected = None;
-    for ip in ips {
-        let remaining = crate::time::remaining_timeout(deadline, timeout);
-        match crate::tls::connect_to(
-            SocketAddr::new(ip, eport),
-            &ehost,
-            crate::tls::ALPN_DOT,
-            remaining,
-            mode,
-            crate::tls::TlsProtocol::Auto,
-        )
-        .await
-        {
-            Ok(conn) => {
-                connected = Some(conn);
-                break;
-            }
-            Err(err) => last_failure = Some(err.failure),
+    let conn = match connect_endpoint(
+        "DoT",
+        endpoint,
+        &ehost,
+        eport,
+        ips,
+        crate::tls::ALPN_DOT,
+        mode,
+        deadline,
+        timeout,
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(err) => {
+            clear_endpoint_cache(&ehost);
+            return DnsObservation {
+                error: Some(err),
+                ..base
+            };
         }
-    }
-    let Some(conn) = connected else {
-        clear_endpoint_cache(&ehost);
-        return DnsObservation {
-            error: Some(last_failure.unwrap_or_else(|| ProbeError {
-                kind: FailureKind::Timeout,
-                message: format!("DoT endpoint {endpoint} could not be connected within {timeout:?}"),
-                stage: None,
-            })),
-            ..base
-        };
     };
     let mut stream = conn.stream;
 
@@ -377,29 +361,91 @@ pub async fn dot_query(
         }
     }
 
-    let parsed = match parse_dns_response(&body, record_type) {
-        Ok(p) => p,
+    finish_wire_response("DoT", endpoint, host, record_type, &body, start, base)
+}
+
+pub(super) fn attempt_budget(remaining: Duration, remaining_ips: usize) -> Duration {
+    if remaining_ips <= 1 {
+        return remaining;
+    }
+    let divisor = u32::try_from(remaining_ips).unwrap_or(u32::MAX);
+    remaining.checked_div(divisor).unwrap_or(remaining)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_endpoint(
+    protocol: &str,
+    endpoint: &str,
+    ehost: &str,
+    eport: u16,
+    ips: Vec<IpAddr>,
+    alpn: &[&[u8]],
+    mode: crate::tls::TlsMode<'_>,
+    deadline: Option<Instant>,
+    timeout: Duration,
+) -> Result<crate::tls::TlsConnection, ProbeError> {
+    let total = ips.len();
+    let mut last_failure = None;
+    for (idx, ip) in ips.into_iter().enumerate() {
+        let remaining_ips = total.saturating_sub(idx);
+        let remaining = crate::time::remaining_timeout(deadline, timeout);
+        let attempt_timeout = attempt_budget(remaining, remaining_ips);
+        match crate::tls::connect_to(
+            SocketAddr::new(ip, eport),
+            ehost,
+            alpn,
+            attempt_timeout,
+            mode,
+            crate::tls::TlsProtocol::Auto,
+        )
+        .await
+        {
+            Ok(conn) => return Ok(conn),
+            Err(err) => last_failure = Some(err.failure),
+        }
+    }
+    Err(last_failure.unwrap_or_else(|| ProbeError {
+        kind: FailureKind::Timeout,
+        message: format!("{protocol} endpoint {endpoint} could not be connected within {timeout:?}"),
+        stage: None,
+    }))
+}
+
+fn finish_wire_response(
+    protocol: &str,
+    endpoint: &str,
+    host: &str,
+    record_type: DnsRecordType,
+    bytes: &[u8],
+    start: Instant,
+    base: DnsObservation,
+) -> DnsObservation {
+    let fail = |message: String| DnsObservation {
+        error: Some(ProbeError {
+            kind: FailureKind::Dns,
+            message,
+            stage: Some(ProbeStage::Dns),
+        }),
+        ..base.clone()
+    };
+    let parsed = match parse_dns_response(bytes, record_type) {
+        Ok(parsed) => parsed,
         Err(msg) => {
-            return fail(
-                FailureKind::Dns,
-                format!("DoT endpoint {endpoint} returned an invalid response: {msg}"),
-            );
+            return fail(format!(
+                "{protocol} endpoint {endpoint} returned an invalid response: {msg}"
+            ));
         }
     };
     if let Err(msg) = response_matches_query(&parsed, host, record_type) {
-        return fail(
-            FailureKind::Dns,
-            format!("DoT endpoint {endpoint} returned an invalid response: {msg}"),
-        );
+        return fail(format!(
+            "{protocol} endpoint {endpoint} returned an invalid response: {msg}"
+        ));
     }
     if parsed.rcode == 0 && parsed.records.is_empty() {
         if parsed.saw_cname {
-            return fail(
-                FailureKind::Dns,
-                format!(
-                    "{host} resolved only to a CNAME (the DoT endpoint did not follow the alias); no {record_type} record in its answer"
-                ),
-            );
+            return fail(format!(
+                "{host} resolved only to a CNAME (the {protocol} endpoint did not follow the alias); no {record_type} record in its answer"
+            ));
         }
         return DnsObservation {
             latency_ms: Some(start.elapsed().as_millis() as u64),
@@ -410,14 +456,14 @@ pub async fn dot_query(
         return DnsObservation {
             records: Vec::new(),
             latency_ms: None,
-            error: Some(step(
-                FailureKind::Dns,
-                format!("DoT endpoint {endpoint} answered {}", rcode_name(parsed.rcode)),
-            )),
+            error: Some(ProbeError {
+                kind: FailureKind::Dns,
+                message: format!("{protocol} endpoint {endpoint} answered {}", rcode_name(parsed.rcode)),
+                stage: Some(ProbeStage::Dns),
+            }),
             ..base
         };
     }
-
     DnsObservation {
         records: parsed.records,
         latency_ms: Some(start.elapsed().as_millis() as u64),
@@ -469,9 +515,12 @@ pub(super) fn validate_endpoint_text(value: &str, label: &str) -> Result<(), Str
     if value.is_empty() {
         return Err(format!("{label} endpoint must not be empty"));
     }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::text::is_unsafe_format_char(c))
+    {
         return Err(format!(
-            "{label} endpoint {value:?} must not contain whitespace or control characters"
+            "{label} endpoint {value:?} must not contain whitespace, control characters, or invisible format characters"
         ));
     }
     Ok(())
@@ -587,21 +636,49 @@ pub(super) type EndpointCache = HashMap<String, (Instant, Vec<IpAddr>)>;
 
 pub(super) static ENDPOINT_DNS_CACHE: LazyLock<Mutex<EndpointCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<Vec<IpAddr>, ProbeError> {
+fn endpoint_cache_key(host: &str, client: Option<&DnsClient>) -> String {
+    let host = host.to_ascii_lowercase();
+    match client {
+        Some(client) => format!("{}|{host}", client.endpoint_cache_key()),
+        None => host,
+    }
+}
+
+fn cached_endpoint_addresses(key: &str) -> Option<Vec<IpAddr>> {
+    let cache = ENDPOINT_DNS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .get(key)
+        .filter(|(at, _)| at.elapsed() < ENDPOINT_DNS_TTL)
+        .map(|(_, ips)| ips.clone())
+}
+
+fn store_endpoint_addresses(key: String, ips: &[IpAddr]) {
+    let mut cache = ENDPOINT_DNS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(key, (Instant::now(), ips.to_vec()));
+}
+
+pub(super) async fn resolve_endpoint_host(
+    host: &str,
+    timeout: Duration,
+    client: Option<&DnsClient>,
+) -> Result<Vec<IpAddr>, ProbeError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let cache_key = host.to_ascii_lowercase();
-    let cached = {
-        let cache = ENDPOINT_DNS_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache
-            .get(&cache_key)
-            .filter(|(at, _)| at.elapsed() < ENDPOINT_DNS_TTL)
-            .map(|(_, ips)| ips.clone())
-    };
-    if let Some(ips) = cached {
+    let cache_key = endpoint_cache_key(host, client);
+    if let Some(ips) = cached_endpoint_addresses(&cache_key) {
+        return Ok(ips);
+    }
+    if let Some(client) = client {
+        let ips = client.resolve_endpoint_addresses(host, timeout).await?;
+        store_endpoint_addresses(cache_key, &ips);
         return Ok(ips);
     }
     let mut builder = TokioResolver::builder_tokio().map_err(|e| ProbeError {
@@ -630,15 +707,15 @@ async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<Vec<IpAd
                         bucket.push(ip);
                     }
                 }
-                v4.extend(v6);
-                if v4.is_empty() {
+                let ips = interleave_addresses(v4, v6);
+                if ips.is_empty() {
                     Err(ProbeError {
                         kind: FailureKind::Dns,
                         message: format!("DNS endpoint host {host:?} resolved to no addresses"),
                         stage: None,
                     })
                 } else {
-                    Ok(v4)
+                    Ok(ips)
                 }
             }
             Err(err) if err.is_nx_domain() => Err(ProbeError {
@@ -665,23 +742,17 @@ async fn resolve_endpoint_host(host: &str, timeout: Duration) -> Result<Vec<IpAd
             stage: None,
         })
     })?;
-    {
-        let mut cache = ENDPOINT_DNS_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(cache_key, (Instant::now(), ips.clone()));
-    }
+    store_endpoint_addresses(cache_key, &ips);
     Ok(ips)
 }
 
 pub(super) fn clear_endpoint_cache(host: &str) {
-    ENDPOINT_DNS_CACHE
+    let lower = host.to_ascii_lowercase();
+    let suffix = format!("|{lower}");
+    let mut cache = ENDPOINT_DNS_CACHE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&host.to_ascii_lowercase());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|key, _| key != &lower && !key.ends_with(&suffix));
 }
 
 pub(super) fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String> {

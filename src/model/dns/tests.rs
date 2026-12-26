@@ -48,4 +48,9 @@ fn dns_record_display_escapes_control_bytes_like_hickory() {
     assert_eq!(DnsRecord::Txt("x\u{1b}y".to_string()).to_string(), "\"x\\u{1b}y\"");
     let json = serde_json::to_string(&DnsRecord::Cname("\u{1b}red".to_string())).unwrap();
     assert!(!json.contains('\u{1b}'), "JSON must not carry a raw 0x1b: {json}");
+    assert_eq!(
+        serde_json::to_string(&DnsRecord::Txt("v=spf1".to_string())).unwrap(),
+        "\"v=spf1\"",
+        "TXT JSON values must not inherit Display's surrounding quotes"
+    );
 }

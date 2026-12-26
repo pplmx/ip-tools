@@ -127,7 +127,9 @@ fn unclassified_failures(input: &DiagnosticInput) -> Vec<String> {
         if obs.record_type == DnsRecordType::Ptr {
             continue;
         }
-        if let Some(err) = &obs.error {
+        if let Some(err) = &obs.error
+            && !dns::is_suppressed_system_failure(obs, input.dns)
+        {
             details.push(format!(
                 "DNS {} ({}): {}",
                 obs.resolver.label(),

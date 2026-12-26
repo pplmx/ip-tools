@@ -17,6 +17,7 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
             render: render_tls,
             sort_key: |obs: &TlsObservation| obs.destination,
             failed: |obs: &TlsObservation| !obs.success,
+            fatal_failure: None,
             csv_render: Some(render_tls_csv),
             expect: None, /* `--expect-*` is an HTTP response-shape assertion (`tls` has no status/body) */
             probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| async move {

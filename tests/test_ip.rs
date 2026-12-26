@@ -32,4 +32,10 @@ fn test_list_net_ifs() {
         assert!(!name.is_empty(), "interface name should not be empty");
         assert!(!ip.is_unspecified(), "interface {name:?} IP should not be unspecified");
     }
+    let mut sorted = interfaces.clone();
+    sorted.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    assert_eq!(
+        interfaces, sorted,
+        "list_net_ifs must return deterministic sorted results"
+    );
 }

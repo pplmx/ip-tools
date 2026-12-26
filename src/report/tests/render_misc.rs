@@ -309,6 +309,18 @@ fn render_cert_annotates_expiry_lifetime() {
     assert!(today.contains("expires today"), "today expiry phrased clearly: {today}");
     let past = render_cert(Style::plain(), &cert(-3));
     assert!(past.contains("expired"), "expired annotated: {past}");
+    let not_yet_valid = CertificateSummary {
+        subject: "CN=x".into(),
+        issuer: "CN=y".into(),
+        not_before_utc: Some(rfc3339_relative(3600)),
+        not_after_utc: None,
+        sans: Vec::new(),
+    };
+    let future = render_cert(Style::plain(), &not_yet_valid);
+    assert!(
+        future.contains("(not yet valid)"),
+        "future notBefore must be annotated: {future}"
+    );
 }
 
 #[test]
@@ -386,6 +398,10 @@ fn cert_covers_hostname_matches_rfc6125_semantics() {
     assert!(cert_covers_hostname("example.com.", &sans(&["example.com"])));
     assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com."])));
     assert!(cert_covers_hostname("127.0.0.1.", &sans(&["127.0.0.1"])));
+    assert!(!cert_covers_hostname("foo.com", &sans(&["*.com"])));
+    assert!(!cert_covers_hostname("foo.example", &sans(&["*.example"])));
+    assert!(!cert_covers_hostname("foo.example.com", &sans(&["*.example..com"])));
+    assert!(cert_covers_hostname("example.co.uk", &sans(&["*.co.uk"])));
 }
 
 #[test]

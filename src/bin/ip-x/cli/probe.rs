@@ -8,6 +8,7 @@ use ip_x::report::render_probe;
 use ip_x::style::Style;
 use ip_x::tls::{TlsProbeOptions, TlsTrust};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 struct ProbeExpectation {
@@ -58,6 +59,14 @@ impl ProbeExpectation {
             Some(format!("{}: {}", r.destination, reasons.join(", ")))
         }
     }
+}
+
+struct SharedProbeRequest {
+    method: String,
+    path: String,
+    protocol: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
 }
 
 pub(super) fn parse_expect_rate(spec: &str) -> Result<f64, String> {
@@ -182,6 +191,13 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(b) => b,
         Err(e) => return super::usage_error(e),
     };
+    let request = Arc::new(SharedProbeRequest {
+        method,
+        path,
+        protocol,
+        headers,
+        body,
+    });
     run_probe_flow(
         sub_m,
         ProbeFlowConfig {
@@ -189,48 +205,45 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
             render: render_probe,
             sort_key: |result: &ProbeResult| result.destination,
             failed: |result: &ProbeResult| result.failures > 0,
+            fatal_failure: None,
             csv_render: Some(render_probe_csv),
             expect: expect_check,
             probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| {
-                let method = method.clone();
-                let path = path.clone();
-                let protocol = protocol.clone();
-                let headers = headers.clone();
-                let body = body.clone();
+                let request = Arc::clone(&request);
                 async move {
                     let header_refs: Vec<(&str, &str)> =
-                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                        request.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
                     let trust = if insecure {
                         TlsTrust::Insecure
                     } else {
                         TlsTrust::SystemRoots
                     };
-                    match protocol.as_str() {
+                    match request.protocol.as_str() {
                         "tls" => {
                             let options = TlsProbeOptions::new(&host, timeout).protocol(tls_protocol).trust(trust);
                             ip_probe::tls_repeat(dest, options, count).await
                         }
                         "http" => {
-                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                            let options = HttpProbeOptions::new(&host, &request.method, &request.path, timeout)
                                 .headers(&header_refs)
-                                .body(body.as_deref())
+                                .body(request.body.as_deref())
                                 .protocol(tls_protocol)
                                 .trust(trust)
                                 .plain(plain);
                             ip_probe::http_repeat(dest, options, count).await
                         }
                         "http2" => {
-                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                            let options = HttpProbeOptions::new(&host, &request.method, &request.path, timeout)
                                 .headers(&header_refs)
-                                .body(body.as_deref())
+                                .body(request.body.as_deref())
                                 .protocol(tls_protocol)
                                 .trust(trust);
                             ip_probe::http2_repeat(dest, options, count).await
                         }
                         "http3" => {
-                            let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                            let options = HttpProbeOptions::new(&host, &request.method, &request.path, timeout)
                                 .headers(&header_refs)
-                                .body(body.as_deref())
+                                .body(request.body.as_deref())
                                 .trust(trust);
                             ip_probe::http3_repeat(dest, options, count).await
                         }

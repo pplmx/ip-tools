@@ -13,7 +13,8 @@ pub struct CertificateSummary {
     pub not_before_utc: Option<String>,
     /// `notAfter` as an RFC 3339 UTC timestamp, when available.
     pub not_after_utc: Option<String>,
-    /// Subject Alternative Names in certificate order.
+    /// Subject Alternative Names relevant to hostname coverage (DNS names and
+    /// IP addresses) in certificate order.
     pub sans: Vec<String>,
 }
 

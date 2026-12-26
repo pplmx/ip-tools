@@ -170,6 +170,39 @@ fn caller_usage_errors_share_the_exit_two_channel() {
 }
 
 #[test]
+fn oversized_header_and_target_inputs_are_rejected() {
+    let target_path = std::env::temp_dir().join(format!("ip-x-large-targets-{}.txt", std::process::id()));
+    std::fs::write(&target_path, vec![b'a'; 1024 * 1024 + 1]).expect("write large target file");
+    cmd()
+        .args(["tcp", &format!("@{}", target_path.display())])
+        .assert()
+        .code(2)
+        .stderr(contains("maximum of 1048576 bytes"));
+    let _ = std::fs::remove_file(&target_path);
+
+    let header_path = std::env::temp_dir().join(format!("ip-x-large-headers-{}.txt", std::process::id()));
+    std::fs::write(&header_path, vec![b'x'; 256 * 1024 + 1]).expect("write large header file");
+    cmd()
+        .args(["http", "127.0.0.1", "--header", &format!("@{}", header_path.display())])
+        .assert()
+        .code(2)
+        .stderr(contains("maximum of 262144 bytes"));
+    let _ = std::fs::remove_file(&header_path);
+}
+
+#[test]
+fn http_cli_rejects_output_body_directory_target() {
+    let dir = std::env::temp_dir().join(format!("ip-x-output-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create output directory");
+    cmd()
+        .args(["http", "127.0.0.1", "--output-body", dir.to_str().expect("utf8 path")])
+        .assert()
+        .failure()
+        .stderr(contains("directory"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn route_strict_exits_nonzero_only_on_lost_hops() {
     let assert = cmd()
         .args([

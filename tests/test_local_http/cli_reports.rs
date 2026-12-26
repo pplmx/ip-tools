@@ -126,6 +126,52 @@ fn diagnose_cli_tls_version_forces_protocol() {
 }
 
 #[test]
+fn diagnose_cli_tls_version_1_2_skips_http3() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+    let addr = fixture.tcp_addr().to_string();
+
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
+        .args([
+            "diagnose",
+            &addr,
+            "--insecure",
+            "--tls-version",
+            "1.2",
+            "--json",
+            "--timeout",
+            "2000",
+        ])
+        .output()
+        .expect("run diagnose --tls-version 1.2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "diagnose --tls-version 1.2 should exit 0: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("diagnose JSON must parse");
+    let http = value["targets"][0]["http"].as_array().expect("http observations");
+    assert!(
+        http.iter().any(|obs| obs["protocol"] == "HTTP/1.1") && http.iter().any(|obs| obs["protocol"] == "HTTP/2"),
+        "TLS 1.2 diagnosis must still probe HTTP/1.1 and HTTP/2: {http:?}"
+    );
+    assert!(
+        http.iter().all(|obs| obs["protocol"] != "HTTP/3"),
+        "TLS 1.2 diagnosis must skip HTTP/3 because QUIC is TLS 1.3-only: {http:?}"
+    );
+    let tls = value["targets"][0]["tls"].as_array().expect("tls observations");
+    assert!(
+        tls.iter().all(|obs| obs["version"] == "TLSv1.2"),
+        "TLS-version forcing must cover every TLS observation: {tls:?}"
+    );
+}
+
+#[test]
 fn diagnose_cli_includes_dot_resolver_evidence() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -24,12 +24,18 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
         let san = san.strip_suffix('.').unwrap_or(san);
         let san_lower = san.to_ascii_lowercase();
         // A `*.` SAN covers exactly one left-most label below the suffix.
+        // Match webpki's stricter rules: only a leading `*` label is a
+        // wildcard, and the suffix must contain at least two labels.
         san_lower.strip_prefix("*.").map_or_else(
             || san_lower == sni_lower,
             |wildcard| {
-                sni_lower
-                    .split_once('.')
-                    .is_some_and(|(label, rest)| !label.is_empty() && rest == wildcard)
+                let valid_suffix = wildcard.contains('.')
+                    && !wildcard.contains('*')
+                    && wildcard.split('.').all(|label| !label.is_empty());
+                valid_suffix
+                    && sni_lower
+                        .split_once('.')
+                        .is_some_and(|(label, rest)| !label.is_empty() && rest == wildcard)
             },
         )
     })

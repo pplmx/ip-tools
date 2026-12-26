@@ -6,12 +6,13 @@ pub(crate) mod shared;
 
 pub use crate::http::shared::{
     BODY_SNIPPET_BYTES, HTTP_DEFAULT_PORT, HTTPS_DEFAULT_PORT, MAX_BODY_BYTES, MAX_BODY_BYTES_LIMIT,
-    MAX_REQUEST_BODY_BYTES, validate_h2_h3_request_headers, validate_max_body_bytes, validate_request_authority,
-    validate_request_target,
+    MAX_REQUEST_BODY_BYTES, preflight_body_output, validate_h2_h3_request_headers, validate_max_body_bytes,
+    validate_request_authority, validate_request_target,
 };
 use crate::http::shared::{
-    BodyCollector, build_failed_tls_observation, build_tls_observation, collect_response_headers, http_error,
-    parse_content_length, response_has_no_body, validate_probe_inputs, write_body_file_async,
+    BodyCollector, body_write_failure, build_tls_observation, collect_response_headers, http_error,
+    parse_content_length, response_has_no_body, retain_failed_tls_observation, validate_probe_inputs,
+    write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage, TlsObservation};
@@ -207,14 +208,8 @@ async fn probe_impl(
         }
         Err(err) => {
             let crate::tls::TlsConnectError { failure, certificate } = err;
-            let tls_failure = failure.clone();
-            let mut obs = base.with_failure(failure);
-            obs.tls = Some(build_failed_tls_observation(
-                destination,
-                host,
-                tls_failure,
-                certificate.map(|cert| *cert),
-            ));
+            let mut obs = base.with_failure(failure.clone());
+            obs.tls = retain_failed_tls_observation(destination, host, &failure, certificate.map(|cert| *cert));
             return obs;
         }
     };
@@ -498,13 +493,15 @@ where
     let body_snippet = collector.snippet_string();
     let body_capped = collector.body_capped() || (header_only && !no_body);
     let latency_ms = ended.then(|| start.elapsed().as_millis() as u64);
-    if ended
+    let write_failure = if ended
         && !header_only
         && let Some(path) = body_output
         && let Err(e) = write_body_file_async(path, collector.into_full_body()).await
     {
-        eprintln!("Warning: could not write response body to {}: {e}", path.display());
-    }
+        Some(body_write_failure(&e))
+    } else {
+        None
+    };
 
     HttpObservation {
         status: Some(status),
@@ -516,6 +513,7 @@ where
         body_snippet,
         latency_ms,
         ttfb_ms,
+        failure: write_failure,
         ..base
     }
 }

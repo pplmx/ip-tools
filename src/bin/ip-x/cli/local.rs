@@ -20,11 +20,20 @@ pub(super) fn handle_get(sub_m: &ArgMatches) -> ExitCode {
             };
             if out_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => report_runtime_error(json, &e.to_string()),
     }
+}
+
+fn report_runtime_error(json: bool, error: &str) -> ExitCode {
+    if json {
+        let _ = print_json(&ErrorOutput {
+            schema_version: JSON_SCHEMA_VERSION,
+            error,
+        });
+    } else {
+        eprintln!("Error: {error}");
+    }
+    ExitCode::FAILURE
 }
 
 pub(super) fn handle_list(sub_m: &ArgMatches) -> ExitCode {
@@ -53,10 +62,7 @@ pub(super) fn handle_list(sub_m: &ArgMatches) -> ExitCode {
             };
             if out_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            ExitCode::FAILURE
-        }
+        Err(e) => report_runtime_error(json, &e.to_string()),
     }
 }
 
@@ -76,4 +82,10 @@ struct InterfaceOutput {
 struct InterfacesOutput {
     schema_version: u32,
     interfaces: Vec<InterfaceOutput>,
+}
+
+#[derive(Serialize)]
+struct ErrorOutput<'a> {
+    schema_version: u32,
+    error: &'a str,
 }

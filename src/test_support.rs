@@ -453,11 +453,21 @@ async fn run_tcp_server(
                                     .expect("static echo response"),
                             )
                         }
-                        FixtureRoute::Normal
-                        | FixtureRoute::EarlyHints
-                        | FixtureRoute::TruncatedLength
-                        | FixtureRoute::OverlongLength
-                        | FixtureRoute::EarlyResponse => {
+                        FixtureRoute::TruncatedLength => Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-length", "10")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"abc")).boxed())
+                                .expect("short response"),
+                        ),
+                        FixtureRoute::OverlongLength => Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .header("content-length", "3")
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"abcdef")).boxed())
+                                .expect("long response"),
+                        ),
+                        FixtureRoute::Normal | FixtureRoute::EarlyHints | FixtureRoute::EarlyResponse => {
                             let response = hyper::Response::builder()
                                 .status(200)
                                 .header("server", "ip-x-fixture")

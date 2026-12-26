@@ -16,7 +16,8 @@ pub struct HttpObservation {
     pub method: String,
     /// Request path (e.g. `/`, `/healthz`).
     pub path: String,
-    /// Underlying TLS handshake when it succeeded.
+    /// Underlying TLS observation: present when the handshake succeeded, or a
+    /// failed observation retained for certificate validation evidence.
     pub tls: Option<TlsObservation>,
     /// Wire protocol, e.g. `HTTP/1.1`.
     pub protocol: Option<String>,

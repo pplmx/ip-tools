@@ -1,4 +1,5 @@
 use super::output::{JsonEnvelope, csv_field, opt_u64, print_json, print_stdout};
+use super::parallel::{parallel_map_with_limit, shared_semaphore};
 use super::{DEFAULT_PORT, resolve_target_addresses};
 use clap::ArgMatches;
 use ip_x::RouteHop;
@@ -17,10 +18,6 @@ use std::time::Duration;
 pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    if let Err(e) = super::ensure_json_csv_not_both(sub_m) {
-        let _ = e.print();
-        return ExitCode::from(2);
-    }
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     let target_str = sub_m.get_one::<String>("target").expect("required target");
     let max_hops = *sub_m.get_one::<u8>("max-hops").expect("max-hops has default");
@@ -48,14 +45,11 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let addresses =
         match resolve_target_addresses(&target.host, &[], &[], &[], false, Duration::from_millis(timeout_ms)).await {
             Ok(addrs) => addrs,
-            Err(err) => {
-                eprintln!("Error: {err}");
-                return ExitCode::FAILURE;
-            }
+            Err(err) => return report_route_error(json, &reported_target, count, &err),
         };
     let Some(&dest_ip) = addresses.iter().find(|a| a.is_ipv4()) else {
-        eprintln!("Error: route diagnostics need an IPv4 address for {}", target.host);
-        return ExitCode::FAILURE;
+        let error = format!("route diagnostics need an IPv4 address for {}", target.host);
+        return report_route_error(json, &reported_target, count, &error);
     };
 
     let timeout = Duration::from_millis(timeout_ms);
@@ -79,19 +73,17 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
 
     let mut hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Ok(Err(e)) => return report_route_error(json, &reported_target, 1, &e),
         Err(e) => {
-            eprintln!("Error: traceroute task failed: {e}");
-            return ExitCode::FAILURE;
+            return report_route_error(json, &reported_target, 1, &format!("traceroute task failed: {e}"));
         }
     };
 
     resolve_hop_hostnames(&mut hops, timeout).await;
 
-    let lost = if sub_m.get_flag("strict") {
+    let strict = sub_m.get_flag("strict");
+    let reached = single_reached(&hops, dest_ip);
+    let lost = if strict {
         hops.iter().filter(|h| h.lost).count()
     } else {
         0
@@ -103,6 +95,8 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         let entries = [RouteJsonTarget::Single {
             target: &reported_target,
             hops: &hops,
+            reached,
+            error: None,
         }];
         print_json(&JsonEnvelope::new(&entries))
     } else {
@@ -113,10 +107,16 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     }
     if lost > 0 {
         eprintln!("Error: {lost} route hop(s) lost (--strict)");
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+        return ExitCode::FAILURE;
     }
+    if strict && !reached {
+        eprintln!(
+            "Error: destination {dest_ip} was not reached within {} hop(s) (--strict)",
+            hops.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 struct RouteOutput {
@@ -136,19 +136,17 @@ async fn run_route_repeat(
     let hostname_timeout = cfg.timeout;
     let mut repeat = match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat(dest_ip, cfg, count)).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            eprintln!("Error: {e}");
-            return ExitCode::FAILURE;
-        }
+        Ok(Err(e)) => return report_route_error(output.json, target, count, &e),
         Err(e) => {
-            eprintln!("Error: traceroute task failed: {e}");
-            return ExitCode::FAILURE;
+            return report_route_error(output.json, target, count, &format!("traceroute task failed: {e}"));
         }
     };
 
     resolve_repeat_hostnames(&mut repeat, hostname_timeout).await;
 
-    let lost = if sub_m.get_flag("strict") {
+    let strict = sub_m.get_flag("strict");
+    let reached = repeat_reached(&repeat, dest_ip);
+    let lost = if strict {
         repeat.hops.iter().filter(|h| h.answered == 0).count()
     } else {
         0
@@ -160,6 +158,8 @@ async fn run_route_repeat(
         let entries = [RouteJsonTarget::Repeat {
             target,
             repeat: &repeat,
+            reached,
+            error: None,
         }];
         print_json(&JsonEnvelope::new(&entries))
     } else {
@@ -170,10 +170,32 @@ async fn run_route_repeat(
     }
     if lost > 0 {
         eprintln!("Error: {lost} route hop(s) entirely lost across {count} runs (--strict)");
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+        return ExitCode::FAILURE;
     }
+    if strict && !reached {
+        eprintln!("Error: destination {dest_ip} was not reached across {count} run(s) (--strict)");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+const MAX_REVERSE_LOOKUPS: usize = 1024;
+const REVERSE_LOOKUP_CONCURRENCY: usize = 32;
+
+fn unique_route_addresses(entries: &[(usize, IpAddr)]) -> (Vec<IpAddr>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    let mut skipped = 0usize;
+    for (_, addr) in entries {
+        if seen.insert(*addr) {
+            if unique.len() < MAX_REVERSE_LOOKUPS {
+                unique.push(*addr);
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    (unique, skipped)
 }
 
 async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) -> Vec<(usize, Option<String>)> {
@@ -181,43 +203,57 @@ async fn reverse_lookup_all(entries: Vec<(usize, IpAddr)>, timeout: Duration) ->
         return Vec::new();
     }
     let Ok(builder) = hickory_resolver::TokioResolver::builder_tokio() else {
+        eprintln!("Warning: reverse DNS unavailable: could not build the system resolver");
         return Vec::new();
     };
     let Ok(resolver) = builder.build() else {
+        eprintln!("Warning: reverse DNS unavailable: could not build the system resolver");
         return Vec::new();
     };
-    let mut unique: Vec<IpAddr> = Vec::new();
-    for (_, addr) in &entries {
-        if !unique.contains(addr) {
-            unique.push(*addr);
-        }
+    let (unique, skipped) = unique_route_addresses(&entries);
+    if skipped > 0 {
+        eprintln!(
+            "Warning: reverse DNS lookup skipped for {skipped} additional address(es) (limit {MAX_REVERSE_LOOKUPS})"
+        );
     }
-    let mut tasks = tokio::task::JoinSet::new();
-    for addr in unique {
-        let resolver = resolver.clone();
-        tasks.spawn(async move {
-            let hostname = match tokio::time::timeout(timeout, resolver.reverse_lookup(addr)).await {
-                Ok(Ok(lookup)) => lookup.answers().iter().find_map(|rec| match &rec.data {
-                    hickory_resolver::proto::rr::RData::PTR(name) => {
-                        let name = name.to_string();
-                        Some(name.strip_suffix('.').unwrap_or(&name).to_string())
-                    }
-                    _ => None,
-                }),
-                _ => None,
-            };
-            (addr, hostname)
-        });
-    }
-    let mut resolved_hosts: std::collections::HashMap<IpAddr, Option<String>> = std::collections::HashMap::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok((addr, hostname)) = res {
-            resolved_hosts.insert(addr, hostname);
+    let results = parallel_map_with_limit(
+        unique.clone(),
+        shared_semaphore(REVERSE_LOOKUP_CONCURRENCY),
+        move |addr| {
+            let resolver = resolver.clone();
+            async move {
+                let outcome = match tokio::time::timeout(timeout, resolver.reverse_lookup(addr)).await {
+                    Ok(Ok(lookup)) => Ok(lookup.answers().iter().find_map(|rec| match &rec.data {
+                        hickory_resolver::proto::rr::RData::PTR(name) => {
+                            let name = name.to_string();
+                            Some(name.strip_suffix('.').unwrap_or(&name).to_string())
+                        }
+                        _ => None,
+                    })),
+                    Ok(Err(err)) if err.is_no_records_found() => Ok(None),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err(format!("timed out after {timeout:?}")),
+                };
+                (addr, outcome)
+            }
+        },
+    )
+    .await;
+    let resolved_hosts: std::collections::HashMap<IpAddr, Result<Option<String>, String>> =
+        results.into_iter().collect();
+    for addr in &unique {
+        if let Some(Err(error)) = resolved_hosts.get(addr) {
+            eprintln!("Warning: reverse DNS lookup for {addr} failed: {error}");
         }
     }
     entries
         .into_iter()
-        .map(|(idx, addr)| (idx, resolved_hosts.get(&addr).cloned().flatten()))
+        .map(|(idx, addr)| {
+            let hostname = resolved_hosts
+                .get(&addr)
+                .and_then(|outcome| outcome.as_ref().ok().cloned().flatten());
+            (idx, hostname)
+        })
         .collect()
 }
 
@@ -239,11 +275,22 @@ async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat, timeout: Duration) {
         .hops
         .iter()
         .enumerate()
-        .filter_map(|(idx, hop)| (hop.addrs.len() == 1).then_some((idx, hop.addrs[0])))
+        .flat_map(|(idx, hop)| hop.addrs.iter().copied().map(move |addr| (idx, addr)))
         .collect();
+    let mut names_by_hop: std::collections::HashMap<usize, Vec<String>> = std::collections::HashMap::new();
+    let mut seen_names: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
     for (idx, hostname) in reverse_lookup_all(entries, timeout).await {
-        if let (Some(hostname), Some(hop)) = (hostname, repeat.hops.get_mut(idx)) {
-            hop.hostname = Some(hostname);
+        if let Some(hostname) = hostname
+            && seen_names.insert((idx, hostname.clone()))
+        {
+            names_by_hop.entry(idx).or_default().push(hostname);
+        }
+    }
+    for (idx, hop) in repeat.hops.iter_mut().enumerate() {
+        if let Some(names) = names_by_hop.remove(&idx)
+            && !names.is_empty()
+        {
+            hop.hostname = Some(names.join(", "));
         }
     }
 }
@@ -251,8 +298,63 @@ async fn resolve_repeat_hostnames(repeat: &mut RouteRepeat, timeout: Duration) {
 #[derive(Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 enum RouteJsonTarget<'a> {
-    Single { target: &'a str, hops: &'a [RouteHop] },
-    Repeat { target: &'a str, repeat: &'a RouteRepeat },
+    Single {
+        target: &'a str,
+        hops: &'a [RouteHop],
+        reached: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
+    Repeat {
+        target: &'a str,
+        repeat: &'a RouteRepeat,
+        reached: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
+}
+
+fn print_route_error(target: &str, error: &str) -> bool {
+    let entries = [RouteJsonTarget::Single {
+        target,
+        hops: &[],
+        reached: false,
+        error: Some(error),
+    }];
+    print_json(&JsonEnvelope::new(&entries))
+}
+
+fn report_route_error(json: bool, target: &str, count: usize, error: &str) -> ExitCode {
+    eprintln!("Error: {error}");
+    if json {
+        let printed = if count > 1 {
+            let repeat = RouteRepeat {
+                runs: count,
+                hops: Vec::new(),
+            };
+            let entries = [RouteJsonTarget::Repeat {
+                target,
+                repeat: &repeat,
+                reached: false,
+                error: Some(error),
+            }];
+            print_json(&JsonEnvelope::new(&entries))
+        } else {
+            print_route_error(target, error)
+        };
+        if !printed {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::FAILURE
+}
+
+fn single_reached(hops: &[RouteHop], dest_ip: IpAddr) -> bool {
+    hops.iter().any(|hop| hop.addr == Some(dest_ip))
+}
+
+fn repeat_reached(repeat: &RouteRepeat, dest_ip: IpAddr) -> bool {
+    repeat.hops.iter().any(|hop| hop.addrs.contains(&dest_ip))
 }
 
 fn route_port_note(target: &Target) -> Option<String> {
@@ -420,6 +522,8 @@ mod tests {
         let payload = [RouteJsonTarget::Single {
             target: "example.com",
             hops: &hops,
+            reached: true,
+            error: None,
         }];
         let single: serde_json::Value =
             serde_json::from_str(&to_json(&JsonEnvelope::new(&payload)).expect("serialize")).expect("single JSON");
@@ -427,6 +531,7 @@ mod tests {
         assert_eq!(single["targets"][0]["mode"], "single");
         assert_eq!(single["targets"][0]["target"], "example.com");
         assert_eq!(single["targets"][0]["hops"].as_array().map(Vec::len), Some(1));
+        assert_eq!(single["targets"][0]["reached"], true);
 
         let repeat = RouteRepeat {
             runs: 2,
@@ -435,12 +540,87 @@ mod tests {
         let payload = [RouteJsonTarget::Repeat {
             target: "example.com",
             repeat: &repeat,
+            reached: false,
+            error: None,
         }];
         let repeated: serde_json::Value =
             serde_json::from_str(&to_json(&JsonEnvelope::new(&payload)).expect("serialize")).expect("repeat JSON");
         assert_eq!(repeated["schema_version"], 1);
         assert_eq!(repeated["targets"][0]["mode"], "repeat");
         assert_eq!(repeated["targets"][0]["repeat"]["runs"], 2);
+        assert_eq!(repeated["targets"][0]["reached"], false);
+
+        let error_payload = [RouteJsonTarget::Single {
+            target: "unresolved.invalid",
+            hops: &[],
+            reached: false,
+            error: Some("hostname did not resolve"),
+        }];
+        let error_json: serde_json::Value =
+            serde_json::from_str(&to_json(&JsonEnvelope::new(&error_payload)).expect("serialize")).expect("error JSON");
+        assert_eq!(error_json["targets"][0]["error"], "hostname did not resolve");
+    }
+
+    #[test]
+    fn reverse_lookup_addresses_are_deduplicated_and_capped() {
+        let duplicate = [
+            (0, "192.0.2.1".parse().unwrap()),
+            (1, "192.0.2.1".parse().unwrap()),
+            (2, "192.0.2.2".parse().unwrap()),
+        ];
+        assert_eq!(
+            unique_route_addresses(&duplicate),
+            (vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()], 0)
+        );
+        let many: Vec<(usize, IpAddr)> = (0..=MAX_REVERSE_LOOKUPS)
+            .map(|idx| (idx, IpAddr::from(std::net::Ipv4Addr::from(idx as u32 + 1))))
+            .collect();
+        let (unique, skipped) = unique_route_addresses(&many);
+        assert_eq!(unique.len(), MAX_REVERSE_LOOKUPS);
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn reached_helpers_require_a_destination_reply() {
+        let destination = "192.0.2.1".parse().unwrap();
+        let intermediate = RouteHop {
+            ttl: 1,
+            addr: Some("192.0.2.254".parse().unwrap()),
+            hostname: None,
+            rtt_ms: Some(1),
+            lost: false,
+        };
+        let reached_hop = RouteHop {
+            ttl: 2,
+            addr: Some(destination),
+            hostname: None,
+            rtt_ms: Some(2),
+            lost: false,
+        };
+        assert!(!single_reached(std::slice::from_ref(&intermediate), destination));
+        assert!(single_reached(&[intermediate, reached_hop], destination));
+        let repeat = RouteRepeat {
+            runs: 1,
+            hops: vec![
+                ip_x::RouteHopStats {
+                    ttl: 1,
+                    answered: 1,
+                    addrs: vec!["192.0.2.254".parse().unwrap()],
+                    hostname: None,
+                    rtt: LatencyStats::default().summarize(),
+                    path_changed: false,
+                },
+                ip_x::RouteHopStats {
+                    ttl: 2,
+                    answered: 1,
+                    addrs: vec![destination],
+                    hostname: None,
+                    rtt: LatencyStats::default().summarize(),
+                    path_changed: false,
+                },
+            ],
+        };
+        assert!(repeat_reached(&repeat, destination));
     }
 
     #[test]

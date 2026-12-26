@@ -5,12 +5,13 @@ use ip_x::http as ip_http;
 use ip_x::http::HttpProbeOptions;
 use ip_x::http2 as ip_http2;
 use ip_x::http3 as ip_http3;
-use ip_x::model::HttpObservation;
+use ip_x::model::{FailureKind, HttpObservation};
 use ip_x::report::{cert_covers_hostname, render_http, render_http_plain};
 use ip_x::style::Style;
 use ip_x::target::strip_host_brackets;
 use ip_x::tls::{TlsProtocol, TlsTrust};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 struct HttpProbeArgs {
     method: String,
@@ -22,6 +23,14 @@ struct HttpProbeArgs {
     expect_check: Option<super::ExpectCheck<HttpObservation>>,
     insecure: bool,
     tls_protocol: TlsProtocol,
+}
+
+struct SharedHttpArgs {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    output_body: Option<String>,
 }
 
 fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<HttpProbeArgs, String> {
@@ -87,6 +96,13 @@ async fn run_flavor(sub_m: &ArgMatches, style: Style, flavor: HttpFlavor) -> Exi
         Ok(args) => args,
         Err(e) => return super::usage_error(e),
     };
+    let request = Arc::new(SharedHttpArgs {
+        method,
+        path,
+        headers,
+        body,
+        output_body,
+    });
     let render_human: fn(&Style, &[HttpObservation]) -> String = if matches!(flavor, HttpFlavor::Http1 { plain: true })
     {
         render_http_plain
@@ -100,26 +116,23 @@ async fn run_flavor(sub_m: &ArgMatches, style: Style, flavor: HttpFlavor) -> Exi
             render: render_human,
             sort_key: |obs: &HttpObservation| obs.destination,
             failed: probe_failed,
+            fatal_failure: Some(probe_fatal),
             csv_render: Some(render_http_csv),
             expect: expect_check,
             probe: move |host: String, dest: std::net::SocketAddr, timeout: std::time::Duration| {
-                let method = method.clone();
-                let path = path.clone();
-                let headers = headers.clone();
-                let body = body.clone();
-                let output_body = output_body.clone();
+                let request = Arc::clone(&request);
                 async move {
                     let header_refs: Vec<(&str, &str)> =
-                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-                    let output = output_body.as_deref().map(std::path::Path::new);
+                        request.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+                    let output = request.output_body.as_deref().map(std::path::Path::new);
                     let trust = if insecure {
                         TlsTrust::Insecure
                     } else {
                         TlsTrust::SystemRoots
                     };
-                    let options = HttpProbeOptions::new(&host, &method, &path, timeout)
+                    let options = HttpProbeOptions::new(&host, &request.method, &request.path, timeout)
                         .headers(&header_refs)
-                        .body(body.as_deref())
+                        .body(request.body.as_deref())
                         .protocol(tls_protocol)
                         .max_body_bytes(max_body_bytes)
                         .output(output)
@@ -157,6 +170,10 @@ pub(super) async fn run_http3(sub_m: &ArgMatches, style: Style) -> ExitCode {
 
 pub(super) const fn probe_failed(obs: &HttpObservation) -> bool {
     obs.failure.is_some() || (obs.status.is_some() && obs.body_bytes.is_none())
+}
+
+fn probe_fatal(obs: &HttpObservation) -> bool {
+    obs.failure.as_ref().is_some_and(|error| error.kind == FailureKind::Io)
 }
 
 pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<super::ExpectCheck<HttpObservation>> {

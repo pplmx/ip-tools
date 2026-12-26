@@ -54,6 +54,7 @@ pub fn render_dns(style: &Style, host: &str, observations: &[DnsObservation]) ->
 /// parsed value so zero-padded/case variants and brackets are equivalent.
 fn same_address_name(left: &str, right: &str) -> bool {
     let left = strip_host_brackets(left);
+    let right = strip_port(right);
     let right = strip_host_brackets(right);
     if left.eq_ignore_ascii_case(right) {
         return true;
@@ -62,6 +63,26 @@ fn same_address_name(left: &str, right: &str) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+fn strip_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((addr, suffix)) = rest.split_once("]:")
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return &host[1..=addr.len()];
+        }
+        return host;
+    }
+    if let Some((name, port)) = host.rsplit_once(':')
+        && !name.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name;
+    }
+    host
 }
 
 fn render_dns_one(style: Style, obs: &DnsObservation) -> String {

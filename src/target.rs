@@ -55,7 +55,7 @@ impl Target {
                 '/' | '?' => "looks like a URL with a path or query (pass the path via --path, not the target)",
                 '#' => "contains '#' (a URL fragment is not part of a target)",
                 '\\' => "contains a backslash (not a valid target host)",
-                '%' => "contains '%' (percent-encoding is not accepted in a target host)",
+                '%' => "contains '%' (percent-encoding and IPv6 zone identifiers are not accepted in a target host)",
                 _ => unreachable!("delimiter matched above"),
             };
             return Err(invalid(input, reason));
@@ -82,11 +82,15 @@ impl Target {
             };
         }
 
-        if let Some((userinfo, _)) = input.rsplit_once('@')
-            && !userinfo.is_empty()
-        {
-            let reason =
-                format!("looks like a user@host string (this tool takes 'host[:port]', drop the '{userinfo}@' prefix)");
+        if input.chars().any(|c| matches!(c, '[' | ']')) {
+            return Err(invalid(input, "contains a bracket outside a bracketed IPv6 literal"));
+        }
+        if let Some((userinfo, _)) = input.rsplit_once('@') {
+            let reason = if userinfo.is_empty() {
+                "contains '@' (userinfo is not part of a target host)".to_string()
+            } else {
+                format!("looks like a user@host string (this tool takes 'host[:port]', drop the '{userinfo}@' prefix)")
+            };
             return Err(invalid(input, &reason));
         }
 
@@ -306,6 +310,18 @@ mod tests {
             err.contains("user@host") && err.contains("user@"),
             "userinfo hint missing: {err}"
         );
+        assert!(Target::parse("@example.com", 443).is_err());
+        assert!(Target::parse("@", 443).is_err());
+    }
+
+    #[test]
+    fn rejects_stray_brackets_outside_ipv6_literals() {
+        for bad in ["foo[bar]", "foo[bar]:443", "foo]bar", "[::1]extra"] {
+            assert!(
+                Target::parse(bad, 443).is_err(),
+                "stray bracket input must be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]

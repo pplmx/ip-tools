@@ -29,5 +29,7 @@ pub fn get_local_ip() -> Result<IpAddr, IpXError> {
 ///
 /// Returns an [`IpXError`] when the interface list cannot be read.
 pub fn list_net_ifs() -> Result<Vec<(String, IpAddr)>, IpXError> {
-    list_afinet_netifas().map_err(IpXError::ListInterfaces)
+    let mut interfaces = list_afinet_netifas().map_err(IpXError::ListInterfaces)?;
+    interfaces.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(interfaces)
 }

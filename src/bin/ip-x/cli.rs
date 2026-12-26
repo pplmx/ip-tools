@@ -109,6 +109,9 @@ pub struct ProbeFlowConfig<O, P> {
     pub render: fn(&Style, &[O]) -> String,
     pub sort_key: fn(&O) -> SocketAddr,
     pub failed: fn(&O) -> bool,
+    /// Local failures (for example an output-body write error) that make the
+    /// command fail even when no explicit gate is requested.
+    pub fatal_failure: Option<fn(&O) -> bool>,
     pub csv_render: Option<CsvRenderer<O>>,
     pub expect: Option<ExpectCheck<O>>,
     pub probe: P,
@@ -134,16 +137,13 @@ where
         render,
         sort_key,
         failed,
+        fatal_failure,
         csv_render,
         expect,
         probe,
     } = config;
     let json = sub_m.get_flag("json");
     let csv = sub_m.get_flag("csv");
-    if let Err(e) = ensure_json_csv_not_both(sub_m) {
-        let _ = e.print();
-        return ExitCode::from(2);
-    }
     let strict = sub_m.get_flag("strict");
     let timeout_ms = *sub_m.get_one::<u64>("timeout").expect("timeout has default");
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
@@ -156,12 +156,14 @@ where
         Ok(v) => v,
         Err(e) => return usage_error(e),
     };
-    let doh_endpoints: Vec<String> = sub_m
+    let doh_endpoints: std::sync::Arc<[String]> = sub_m
         .get_many::<String>("doh")
-        .map_or_default(|vals| vals.cloned().collect());
-    let dot_eps: Vec<String> = sub_m
+        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
+        .into();
+    let dot_eps: std::sync::Arc<[String]> = sub_m
         .get_many::<String>("dot")
-        .map_or_default(|vals| vals.cloned().collect());
+        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
+        .into();
     let insecure = sub_m
         .try_get_one::<bool>("insecure")
         .ok()
@@ -174,12 +176,6 @@ where
         .flatten()
         .copied()
         .unwrap_or_default();
-    if plain && insecure && doh_endpoints.is_empty() && dot_eps.is_empty() {
-        eprintln!(
-            "Error: --plain cannot be combined with --insecure unless --doh or --dot is configured (--insecure then only skips the encrypted resolver's certificate check)"
-        );
-        return ExitCode::from(2);
-    }
     let sni = sub_m.try_get_one::<String>("sni").ok().flatten().cloned();
 
     let default_port = if plain { DEFAULT_PLAIN_HTTP_PORT } else { DEFAULT_PORT };
@@ -225,8 +221,8 @@ where
                 let result = resolve_target_with_client(
                     &target.host,
                     &dns_client,
-                    &doh_endpoints,
-                    &dot_eps,
+                    doh_endpoints.as_ref(),
+                    dot_eps.as_ref(),
                     insecure,
                     timeout,
                 )
@@ -410,6 +406,16 @@ where
             "Error: {unresolved} target(s) produced no address to probe (unresolvable, or emptied by the --ipv4/--ipv6 scope)"
         );
         return ExitCode::FAILURE;
+    }
+    if let Some(fatal) = fatal_failure {
+        let fatal_count: usize = per_target
+            .iter()
+            .flat_map(|(_, results)| results.iter().filter(|o| fatal(o)))
+            .count();
+        if fatal_count > 0 {
+            eprintln!("Error: {fatal_count} probe(s) failed due to a local I/O error");
+            return ExitCode::FAILURE;
+        }
     }
     if let Some(check) = &expect {
         let mut violated = false;
