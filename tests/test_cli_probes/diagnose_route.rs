@@ -22,16 +22,13 @@ fn diagnose_cli_uses_custom_resolver_dns_observations() {
 
 #[test]
 fn diagnose_unresolved_json_keeps_target_error_and_resolver_detail() {
-    let closed = {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind closed udp port");
-        socket.local_addr().expect("closed udp addr")
-    };
+    let dns_server = nxdomain_dns_server();
     let assert = cmd()
         .args([
             "diagnose",
             "host.example",
             "--server",
-            &closed.to_string(),
+            &dns_server.to_string(),
             "--timeout",
             "300",
             "--json",
@@ -45,7 +42,7 @@ fn diagnose_unresolved_json_keeps_target_error_and_resolver_detail() {
     assert_eq!(reports[0]["target"], "host.example");
     let error = reports[0]["error"].as_str().expect("structured error");
     assert!(
-        error.contains("did not resolve") && error.contains(&closed.to_string()),
+        error.contains("did not resolve") && error.contains(&dns_server.to_string()),
         "error must preserve resolver detail: {error}"
     );
     assert!(
@@ -357,15 +354,12 @@ fn strict_exits_nonzero_only_when_probe_fails() {
 
 #[test]
 fn dns_strict_exits_nonzero_only_when_a_lookup_fails() {
-    let closed = {
-        let s = UdpSocket::bind("127.0.0.1:0").expect("bind closed udp port");
-        s.local_addr().expect("closed udp addr")
-    };
+    let dns_server = nxdomain_dns_server();
     let base = [
         "dns",
         "host.example",
         "--server",
-        &closed.to_string(),
+        &dns_server.to_string(),
         "--timeout",
         "400",
     ];

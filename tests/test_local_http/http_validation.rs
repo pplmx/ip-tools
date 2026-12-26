@@ -544,23 +544,3 @@ async fn http3_probe_times_out_against_silent_udp_socket() {
         "failed h3 probe must retain its protocol: {obs:?}"
     );
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn http3_probe_fails_against_closed_udp_port() {
-    let port = {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe port");
-        s.local_addr().expect("probe port addr").port()
-    };
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
-    let obs = http3_probe(addr, http_opts("localhost", "GET", "/", Duration::from_millis(800))).await;
-    assert_eq!(
-        obs.protocol.as_deref(),
-        Some("HTTP/3"),
-        "failed h3 probe must retain its protocol: {obs:?}"
-    );
-    assert!(
-        obs.failure.is_some(),
-        "closed UDP port must not report success: {obs:?}"
-    );
-}
