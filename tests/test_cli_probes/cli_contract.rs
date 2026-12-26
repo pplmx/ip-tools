@@ -34,7 +34,7 @@ fn plain_http_commands_default_to_port_80() {
         "probe --protocol http --plain must default to port 80: {out}"
     );
 
-    let tmp = std::env::temp_dir().join(format!("ip-x-plain-port-{}.txt", std::process::id()));
+    let tmp = temp_path("ip-x-plain-port", ".txt");
     std::fs::write(&tmp, "127.0.0.1\n").expect("write target file");
     let out = stdout(
         &cmd()
@@ -171,7 +171,7 @@ fn caller_usage_errors_share_the_exit_two_channel() {
 
 #[test]
 fn oversized_header_and_target_inputs_are_rejected() {
-    let target_path = std::env::temp_dir().join(format!("ip-x-large-targets-{}.txt", std::process::id()));
+    let target_path = temp_path("ip-x-large-targets", ".txt");
     std::fs::write(&target_path, vec![b'a'; 1024 * 1024 + 1]).expect("write large target file");
     cmd()
         .args(["tcp", &format!("@{}", target_path.display())])
@@ -180,7 +180,7 @@ fn oversized_header_and_target_inputs_are_rejected() {
         .stderr(contains("maximum of 1048576 bytes"));
     let _ = std::fs::remove_file(&target_path);
 
-    let header_path = std::env::temp_dir().join(format!("ip-x-large-headers-{}.txt", std::process::id()));
+    let header_path = temp_path("ip-x-large-headers", ".txt");
     std::fs::write(&header_path, vec![b'x'; 256 * 1024 + 1]).expect("write large header file");
     cmd()
         .args(["http", "127.0.0.1", "--header", &format!("@{}", header_path.display())])
@@ -192,7 +192,7 @@ fn oversized_header_and_target_inputs_are_rejected() {
 
 #[test]
 fn http_cli_rejects_output_body_directory_target() {
-    let dir = std::env::temp_dir().join(format!("ip-x-output-dir-{}", std::process::id()));
+    let dir = temp_path("ip-x-output-dir", "");
     std::fs::create_dir_all(&dir).expect("create output directory");
     cmd()
         .args(["http", "127.0.0.1", "--output-body", dir.to_str().expect("utf8 path")])
@@ -257,7 +257,7 @@ fn diagnose_cli_sni_presents_chosen_hostname_against_listener() {
 
 #[test]
 fn probe_family_cli_rejects_an_empty_target_list() {
-    let tmp = std::env::temp_dir().join(format!("ip-x-empty-{}.txt", std::process::id()));
+    let tmp = temp_path("ip-x-empty", ".txt");
     std::fs::write(&tmp, "# nothing to probe\n\n").expect("write empty target file");
     for sub in ["tcp", "tls", "http", "probe"] {
         cmd()
@@ -277,7 +277,7 @@ fn probe_family_cli_rejects_an_empty_target_list() {
 
 #[test]
 fn dns_and_diagnose_cli_reject_an_empty_target_list() {
-    let tmp = std::env::temp_dir().join(format!("ip-x-empty2-{}.txt", std::process::id()));
+    let tmp = temp_path("ip-x-empty2", ".txt");
     std::fs::write(&tmp, "").expect("write empty target file");
     for sub in ["dns", "diagnose"] {
         cmd()
@@ -518,7 +518,7 @@ fn target_with_url_path_is_rejected_as_usage_error() {
 
 #[test]
 fn cli_rejects_output_body_with_zero_body_cap() {
-    let tmp = std::env::temp_dir().join(format!("ip-x-zero-cap-conflict-{}.bin", std::process::id()));
+    let tmp = temp_path("ip-x-zero-cap-conflict", ".bin");
     cmd()
         .args([
             "http",

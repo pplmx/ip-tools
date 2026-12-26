@@ -264,6 +264,22 @@ fn to_json_emits_valid_serializable_json() {
 }
 
 #[test]
+fn to_json_escapes_c1_and_bidi_controls_without_changing_values() {
+    let value = serde_json::json!({
+        "text": "a\u{202e}b\u{85}c",
+        "nested": ["\u{2028}", "\u{1b}[31m", "emoji \u{1f600}"],
+    });
+    let json = to_json(&value).expect("serializable JSON");
+    assert!(!json.contains('\u{202e}'), "raw bidi override leaked: {json:?}");
+    assert!(!json.contains('\u{85}'), "raw C1 control leaked: {json:?}");
+    assert!(!json.contains('\u{2028}'), "raw line separator leaked: {json:?}");
+    assert!(json.contains("\\u202e"), "bidi escape expected: {json}");
+    assert!(json.contains("\\u0085"), "C1 escape expected: {json}");
+    let decoded: serde_json::Value = serde_json::from_str(&json).expect("escaped JSON stays valid");
+    assert_eq!(decoded, value, "escaping must preserve the decoded JSON value");
+}
+
+#[test]
 fn days_from_civil_inverts_known_dates() {
     assert_eq!(days_from_civil(1970, 1, 1), 0);
     assert_eq!(days_from_civil(2000, 1, 1), 10_957);

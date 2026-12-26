@@ -1,8 +1,10 @@
 use crate::model::{CertificateSummary, FailureKind, HttpObservation, ProbeError, ProbeStage, TlsObservation};
 use crate::tls;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Default response-body read cap.
 pub const MAX_BODY_BYTES: u64 = 1024 * 1024;
@@ -595,6 +597,28 @@ fn write_body_to_file(path: &std::path::Path, body: &[u8]) -> std::io::Result<()
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// Abort-on-drop guard for a spawned hyper/h3 connection driver task.
+pub struct DriverGuard(tokio::task::JoinHandle<()>);
+
+impl DriverGuard {
+    /// Keep a hyper/h3 connection driver alive for the probe and abort it on
+    /// return so no detached driver outlives the probe deadline.
+    pub fn spawn<F>(future: F, timeout: Duration) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self(tokio::spawn(async move {
+            let _ = tokio::time::timeout(timeout, future).await;
+        }))
+    }
+}
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub async fn write_body_file_async(path: &std::path::Path, body: Vec<u8>) -> std::io::Result<()> {

@@ -15,12 +15,20 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             -   name: Checkout repository
-                uses: actions/checkout@v7
-            -   name: Install Rust toolchain
-                uses: dtolnay/rust-toolchain@stable
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
                 with:
-                    toolchain: "1.100"
-            -   uses: Swatinem/rust-cache@v2
+                    persist-credentials: false
+            -   name: Validate release tag
+                shell: bash
+                env:
+                    RELEASE_TAG: ${{ github.ref_name }}
+                run: bash .github/scripts/validate-release.sh "$RELEASE_TAG"
+            -   name: Install Rust toolchain
+                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                with:
+                    cache: false
+                    rustflags: ""
+            -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Run tests
                 run: cargo test --all-features --workspace --locked
 
@@ -32,14 +40,16 @@ jobs:
             contents: write
         steps:
             -   name: Checkout repository
-                uses: actions/checkout@v7
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+                with:
+                    persist-credentials: false
             -   name: Extract release notes from CHANGELOG
                 id: extract_release_notes
-                uses: ffurrer2/extract-release-notes@v3
+                uses: ffurrer2/extract-release-notes@273da39a24fb7db106a35526c8162815faffd31d # v3
                 with:
                     changelog_file: CHANGELOG.md
             -   name: Create GitHub Release
-                uses: softprops/action-gh-release@v3
+                uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:
                     body: ${{ steps.extract_release_notes.outputs.release_notes }}
 
@@ -86,55 +96,72 @@ jobs:
 
         steps:
             -   name: Checkout repository
-                uses: actions/checkout@v7
-            -   name: Install Rust toolchain
-                uses: dtolnay/rust-toolchain@stable
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
                 with:
-                    toolchain: "1.100"
-                    targets: ${{ matrix.job.target }}
-            -   uses: Swatinem/rust-cache@v2
+                    persist-credentials: false
+            -   name: Install Rust toolchain
+                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                with:
+                    target: ${{ matrix.job.target }}
+                    cache: false
+                    rustflags: ""
+            -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Install cross-compilation dependencies
                 shell: bash
-                run: |
-                    if [[ ${{ matrix.job.target }} == aarch64-unknown-linux-gnu ]]; then
-                        sudo apt update
-                        sudo apt-get install -y binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
-                    elif [[ ${{ matrix.job.target }} == i686-unknown-linux-gnu ]]; then
-                        sudo apt update
-                        sudo apt-get install -y gcc-multilib
-                    fi
-            -   name: Cargo build
                 env:
+                    TARGET: ${{ matrix.job.target }}
+                run: |
+                    set -euo pipefail
+                    case "$TARGET" in
+                      aarch64-unknown-linux-gnu)
+                        sudo apt-get update
+                        sudo apt-get install -y binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+                        ;;
+                      i686-unknown-linux-gnu)
+                        sudo apt-get update
+                        sudo apt-get install -y gcc-multilib libc6-dev-i386
+                        ;;
+                    esac
+            -   name: Cargo build
+                shell: bash
+                env:
+                    TARGET: ${{ matrix.job.target }}
                     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
                     CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
                     AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-                run: cargo build --release --locked --target ${{ matrix.job.target }}
+                    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: gcc
+                    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-m32
+                    CC_i686_unknown_linux_gnu: gcc
+                    CFLAGS_i686_unknown_linux_gnu: -m32
+                run: cargo build --release --locked --target "$TARGET"
 
             -   name: Packaging final binary
                 shell: bash
+                env:
+                    TARGET: ${{ matrix.job.target }}
+                    OS_NAME: ${{ matrix.job.os-name }}
+                    ARCHITECTURE: ${{ matrix.job.architecture }}
+                    BINARY_POSTFIX: ${{ matrix.job.binary-postfix }}
+                    RELEASE_TAG: ${{ github.ref_name }}
                 run: |
-                    cd target/${{ matrix.job.target }}/release
+                    set -euo pipefail
+                    cd "target/$TARGET/release"
+                    binary="ip-x$BINARY_POSTFIX"
+                    case "$TARGET" in
+                      aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "$binary" ;;
+                      x86_64-unknown-linux-gnu|i686-unknown-linux-gnu) strip "$binary" ;;
+                      *-apple-darwin) strip "$binary" ;;
+                    esac
 
-                    BINARY_NAME=ip-x${{ matrix.job.binary-postfix }}
-                    if [[ ${{ matrix.job.target }} == aarch64-unknown-linux-gnu ]]; then
-                      GCC_PREFIX="aarch64-linux-gnu-"
+                    release_name="ip-x-${RELEASE_TAG}-${OS_NAME}-${ARCHITECTURE}"
+                    tar czvf "$release_name.tar.gz" "$binary"
+                    if command -v sha256sum >/dev/null 2>&1; then
+                      sha256sum "$release_name.tar.gz" > "$release_name.sha256"
                     else
-                      GCC_PREFIX=""
-                    fi
-                    if [[ ${{ runner.os }} != "Windows" ]]; then
-                      "$GCC_PREFIX"strip $BINARY_NAME
-                    fi
-
-                    RELEASE_NAME=ip-x-${GITHUB_REF/refs\/tags\//}-${{ matrix.job.os-name }}-${{ matrix.job.architecture }}
-                    tar czvf $RELEASE_NAME.tar.gz $BINARY_NAME
-
-                    if [[ ${{ runner.os }} == 'Windows' ]]; then
-                      certutil -hashfile $RELEASE_NAME.tar.gz sha256 | grep -E [A-Fa-f0-9]{64} > $RELEASE_NAME.sha256
-                    else
-                      shasum -a 256 $RELEASE_NAME.tar.gz > $RELEASE_NAME.sha256
+                      shasum -a 256 "$release_name.tar.gz" > "$release_name.sha256"
                     fi
             -   name: Upload release assets
-                uses: softprops/action-gh-release@v3
+                uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:
                     files: |
                         target/${{ matrix.job.target }}/release/ip-x-*.tar.gz
@@ -148,12 +175,15 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             -   name: Checkout repository
-                uses: actions/checkout@v7
-            -   name: Install Rust toolchain
-                uses: dtolnay/rust-toolchain@stable
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
                 with:
-                    toolchain: "1.100"
-            -   uses: Swatinem/rust-cache@v2
+                    persist-credentials: false
+            -   name: Install Rust toolchain
+                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                with:
+                    cache: false
+                    rustflags: ""
+            -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Publish crate
                 run: cargo publish --locked
                 env:

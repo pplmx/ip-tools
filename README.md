@@ -20,7 +20,9 @@ ip-x probe example.com --protocol tls --count 20 --expect-rate 0.99
 ip-x route example.com        # Linux, root or CAP_NET_RAW
 ```
 
-Requires Rust 1.100 (edition 2024). Run `ip-x <command> --help` for flags.
+Requires the Rust toolchain pinned in `rust-toolchain.toml` (edition 2024;
+`rust-version` in `Cargo.toml` is the MSRV). Run `ip-x <command> --help` for
+flags.
 
 | Command                  | Purpose                                         |
 | ------------------------ | ----------------------------------------------- |
@@ -61,9 +63,10 @@ Requires Rust 1.100 (edition 2024). Run `ip-x <command> --help` for flags.
   (`single`/`repeat`), `reached`, and optional `error`, and `get`/`list` emit
   `ip`/`interfaces`. Runtime failures for `route`/`get`/`list` with `--json`
   emit a schema-v1 object with an `error` field. CSV uses RFC 4180 escaping and
-  snake_case failure fields; probe-family CSVs include a trailing `error` column
-  with one row for each unresolved target, and `diagnose` CSV carries `rule`,
-  `possible_causes`, and `error`.
+  snake_case failure fields; probe-family and `route` CSVs include a trailing
+  `error` column (probe-family rows exist for each unresolved target; `route`
+  emits an empty-hop error row on runtime/resolution failure), and `diagnose`
+  CSV carries `rule`, `possible_causes`, and `error`.
 - Exit codes: `0` completed and gates passed; `1` runtime or gate failure; `2`
   invalid invocation. A completed probe with connection failures exits `0`
   unless a gate is requested.
@@ -114,9 +117,9 @@ ip-x route example.com --count 5
   `--reverse` adds PTR evidence; `--count` sizes repeated probes. `--json`
   includes raw observations and structured unresolved-target errors; `--csv`
   emits one row per diagnosis with `rule`, evidence, causes, and an `error`
-  column (or an error-only row for unresolved targets). System-resolver
-  split-horizon misses answered by an explicit resolver do not become
-  unclassified anomalies.
+  column (or a host plus error row with empty diagnosis columns for unresolved
+  targets). System-resolver split-horizon misses answered by an explicit
+  resolver do not become unclassified anomalies.
 - `probe` supports `tcp|tls|http|http2|http3`, sequential attempts per address,
   percentile/jitter/TTFB/status distributions, and `--expect-rate` /
   `--expect-status` gates. `--expect-status` requires every attempted exchange
@@ -154,9 +157,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Development
 
 `just quick` runs fmt, clippy, Markdown, docs, doctests, and tests; `just ci`
- runs the full gate. Tests use local in-process fixtures (`test-server` feature)
- and need no external network. See [CONTRIBUTING.md](CONTRIBUTING.md) and
- [AGENTS.md](AGENTS.md) for repository-specific agent rules.
+runs the full gate. Tests use local in-process fixtures (`test-server` feature)
+and need no external service; a few resolver/route tests also exercise the host
+resolver and TEST-NET addresses, so they assume normal local resolver behavior
+for `.example`/`.invalid` names. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[AGENTS.md](AGENTS.md) for repository-specific agent rules.
 
 ## License
 

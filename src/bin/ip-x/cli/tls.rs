@@ -1,5 +1,5 @@
 use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
-use super::{ProbeFlowConfig, run_probe_flow};
+use super::{CsvRow, ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::model::TlsObservation;
 use ip_x::report::{cert_covers_hostname, render_tls};
@@ -36,54 +36,56 @@ pub(super) async fn run_tls(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_tls_csv(per_target: &[(String, Vec<TlsObservation>)], unresolved: &[(String, String)]) -> String {
+fn render_tls_csv(rows: &[CsvRow<'_, TlsObservation>]) -> String {
     let mut out = String::from(
         "host,destination,sni,success,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,latency_ms,failure_kind,failure_message,error\n",
     );
-    for (host, results) in per_target {
-        for o in results {
-            out.push_str(&csv_field(host));
-            out.push(',');
-            out.push_str(&csv_field(&o.destination.to_string()));
-            out.push(',');
-            out.push_str(&csv_field(&o.sni));
-            out.push(',');
-            out.push(if o.success { '1' } else { '0' });
-            out.push(',');
-            out.push_str(&csv_field(o.version.as_deref().unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(o.cipher.as_deref().unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(o.alpn.as_deref().unwrap_or("")));
-            out.push(',');
-            let cert = o.certificate.as_ref();
-            out.push_str(&csv_field(cert.map_or("", |c| c.subject.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(cert.map_or("", |c| c.issuer.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(cert.and_then(|c| c.not_before_utc.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(cert.and_then(|c| c.not_after_utc.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
-            out.push(',');
-            out.push_str(match cert {
-                Some(c) if cert_covers_hostname(&o.sni, &c.sans) => "yes",
-                Some(_) => "no",
-                None => "",
-            });
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.latency_ms)));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
-            push_csv_error(&mut out, None);
-            out.push('\n');
+    for row in rows {
+        match row {
+            CsvRow::Target { target: host, results } => {
+                for o in *results {
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.destination.to_string()));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.sni));
+                    out.push(',');
+                    out.push(if o.success { '1' } else { '0' });
+                    out.push(',');
+                    out.push_str(&csv_field(o.version.as_deref().unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(o.cipher.as_deref().unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(o.alpn.as_deref().unwrap_or("")));
+                    out.push(',');
+                    let cert = o.certificate.as_ref();
+                    out.push_str(&csv_field(cert.map_or("", |c| c.subject.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.map_or("", |c| c.issuer.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.and_then(|c| c.not_before_utc.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.and_then(|c| c.not_after_utc.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
+                    out.push(',');
+                    out.push_str(match cert {
+                        Some(c) if cert_covers_hostname(&o.sni, &c.sans) => "yes",
+                        Some(_) => "no",
+                        None => "",
+                    });
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.latency_ms)));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
+                    push_csv_error(&mut out, None);
+                    out.push('\n');
+                }
+            }
+            CsvRow::Unresolved { target: host, error } => push_csv_unresolved_row(&mut out, host, 15, error),
         }
-    }
-    for (host, error) in unresolved {
-        push_csv_unresolved_row(&mut out, host, 15, error);
     }
     out
 }
@@ -119,14 +121,14 @@ mod tests {
 
     #[test]
     fn render_tls_csv_emits_handshake_details() {
-        let per_target = vec![(
-            "example.com".to_string(),
-            vec![
-                obs("192.0.2.1:443", true, Some("TLSv1.3")),
-                obs("192.0.2.2:443", false, None),
-            ],
-        )];
-        let out = render_tls_csv(&per_target, &[]);
+        let results = [
+            obs("192.0.2.1:443", true, Some("TLSv1.3")),
+            obs("192.0.2.2:443", false, None),
+        ];
+        let out = render_tls_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &results,
+        }]);
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),

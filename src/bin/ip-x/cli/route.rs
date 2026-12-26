@@ -45,11 +45,11 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let addresses =
         match resolve_target_addresses(&target.host, &[], &[], &[], false, Duration::from_millis(timeout_ms)).await {
             Ok(addrs) => addrs,
-            Err(err) => return report_route_error(json, &reported_target, count, &err),
+            Err(err) => return report_route_error(json, csv, &reported_target, count, &err),
         };
     let Some(&dest_ip) = addresses.iter().find(|a| a.is_ipv4()) else {
         let error = format!("route diagnostics need an IPv4 address for {}", target.host);
-        return report_route_error(json, &reported_target, count, &error);
+        return report_route_error(json, csv, &reported_target, count, &error);
     };
 
     let timeout = Duration::from_millis(timeout_ms);
@@ -73,9 +73,9 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
 
     let mut hops = match tokio::task::spawn_blocking(move || ip_route::traceroute(dest_ip, &cfg)).await {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => return report_route_error(json, &reported_target, 1, &e),
+        Ok(Err(e)) => return report_route_error(json, csv, &reported_target, 1, &e),
         Err(e) => {
-            return report_route_error(json, &reported_target, 1, &format!("traceroute task failed: {e}"));
+            return report_route_error(json, csv, &reported_target, 1, &format!("traceroute task failed: {e}"));
         }
     };
 
@@ -136,9 +136,15 @@ async fn run_route_repeat(
     let hostname_timeout = cfg.timeout;
     let mut repeat = match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat(dest_ip, cfg, count)).await {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return report_route_error(output.json, target, count, &e),
+        Ok(Err(e)) => return report_route_error(output.json, output.csv, target, count, &e),
         Err(e) => {
-            return report_route_error(output.json, target, count, &format!("traceroute task failed: {e}"));
+            return report_route_error(
+                output.json,
+                output.csv,
+                target,
+                count,
+                &format!("traceroute task failed: {e}"),
+            );
         }
     };
 
@@ -324,7 +330,26 @@ fn print_route_error(target: &str, error: &str) -> bool {
     print_json(&JsonEnvelope::new(&entries))
 }
 
-fn report_route_error(json: bool, target: &str, count: usize, error: &str) -> ExitCode {
+const fn route_csv_header(count: usize) -> &'static str {
+    if count > 1 {
+        "ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed,error\n"
+    } else {
+        "ttl,hostname,addr,rtt_ms,lost,error\n"
+    }
+}
+
+fn render_route_error_csv(count: usize, error: &str) -> String {
+    let mut out = String::from(route_csv_header(count));
+    let empty_fields = if count > 1 { 9 } else { 5 };
+    for _ in 0..empty_fields {
+        out.push(',');
+    }
+    out.push_str(&csv_field(error));
+    out.push('\n');
+    out
+}
+
+fn report_route_error(json: bool, csv: bool, target: &str, count: usize, error: &str) -> ExitCode {
     eprintln!("Error: {error}");
     if json {
         let printed = if count > 1 {
@@ -345,6 +370,8 @@ fn report_route_error(json: bool, target: &str, count: usize, error: &str) -> Ex
         if !printed {
             return ExitCode::FAILURE;
         }
+    } else if csv && !print_stdout(&render_route_error_csv(count, error)) {
+        return ExitCode::FAILURE;
     }
     ExitCode::FAILURE
 }
@@ -367,7 +394,7 @@ fn route_port_note(target: &Target) -> Option<String> {
 }
 
 fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
-    let mut out = String::from("ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed\n");
+    let mut out = String::from(route_csv_header(2));
     for h in &repeat.hops {
         out.push_str(&h.ttl.to_string());
         out.push(',');
@@ -384,6 +411,7 @@ fn render_route_repeat_csv(repeat: &RouteRepeat) -> String {
         out.push_str(&repeat.runs.to_string());
         out.push(',');
         out.push_str(if h.path_changed { "1" } else { "0" });
+        out.push(',');
         out.push('\n');
     }
     out
@@ -394,7 +422,7 @@ fn hop_addrs(h: &ip_x::RouteHopStats) -> String {
 }
 
 fn render_route_csv(hops: &[RouteHop]) -> String {
-    let mut out = String::from("ttl,hostname,addr,rtt_ms,lost\n");
+    let mut out = String::from(route_csv_header(1));
     for h in hops {
         out.push_str(&h.ttl.to_string());
         out.push(',');
@@ -405,6 +433,7 @@ fn render_route_csv(hops: &[RouteHop]) -> String {
         out.push_str(&csv_field(&opt_u64(h.rtt_ms)));
         out.push(',');
         out.push_str(if h.lost { "1" } else { "0" });
+        out.push(',');
         out.push('\n');
     }
     out
@@ -461,11 +490,11 @@ mod tests {
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
-            Some("ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed")
+            Some("ttl,hostname,addr,rtt_min_ms,rtt_p50_ms,rtt_max_ms,answered,runs,path_changed,error")
         );
-        assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,2,2,4,2,2,0"));
-        assert_eq!(lines.next(), Some("2,,192.0.2.2;192.0.2.9,,,,2,2,1"));
-        assert_eq!(lines.next(), Some("3,,,,,,0,2,0"));
+        assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,2,2,4,2,2,0,"));
+        assert_eq!(lines.next(), Some("2,,192.0.2.2;192.0.2.9,,,,2,2,1,"));
+        assert_eq!(lines.next(), Some("3,,,,,,0,2,0,"));
         assert!(lines.next().is_none());
     }
 
@@ -496,10 +525,16 @@ mod tests {
         ];
         let out = render_route_csv(&hops);
         let mut lines = out.lines();
-        assert_eq!(lines.next(), Some("ttl,hostname,addr,rtt_ms,lost"));
-        assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,3,0"));
-        assert_eq!(lines.next(), Some("2,,,,1"));
-        assert_eq!(lines.next(), Some("3,,192.0.2.3,12,0"));
+        assert_eq!(lines.next(), Some("ttl,hostname,addr,rtt_ms,lost,error"));
+        assert_eq!(lines.next(), Some("1,r1.example.com,192.0.2.1,3,0,"));
+        assert_eq!(lines.next(), Some("2,,,,1,"));
+        assert_eq!(lines.next(), Some("3,,192.0.2.3,12,0,"));
+        assert!(lines.next().is_none());
+
+        let error = render_route_error_csv(1, "resolver failed");
+        let mut lines = error.lines();
+        assert_eq!(lines.next(), Some("ttl,hostname,addr,rtt_ms,lost,error"));
+        assert_eq!(lines.next(), Some(",,,,,resolver failed"));
         assert!(lines.next().is_none());
     }
 

@@ -26,7 +26,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         );
     }
 
-    let targets = match super::parse_targets(sub_m) {
+    let targets = match super::parse_targets(sub_m).await {
         Ok(t) => t,
         Err(e) => return super::usage_error(e),
     };

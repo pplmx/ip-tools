@@ -119,6 +119,24 @@ fn diagnose_cli_runs_full_pipeline_against_listener() {
 }
 
 #[test]
+fn route_csv_runtime_failure_emits_an_error_row() {
+    let assert = cmd()
+        .args(["route", "missing.invalid", "--csv", "--timeout", "300"])
+        .assert()
+        .failure();
+    let out = stdout(&assert);
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("ttl,hostname,addr,rtt_ms,lost,error"));
+    let row = lines.next().expect("route CSV error row");
+    assert!(row.starts_with(",,,,,"), "error row must leave hop fields empty: {row}");
+    assert!(
+        row.to_ascii_lowercase().contains("resolve") || row.contains("missing.invalid"),
+        "error row must explain the resolution failure: {row}"
+    );
+    assert!(lines.next().is_none(), "only one route CSV error row expected: {out}");
+}
+
+#[test]
 fn route_cli_rejects_ipv6_target() {
     let err = stderr(
         &cmd()

@@ -1,5 +1,5 @@
 use super::output::{csv_field, failure_counts_csv, push_csv_error, push_csv_unresolved_row, push_latency_csv};
-use super::{ProbeFlowConfig, run_probe_flow};
+use super::{CsvRow, ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::http::HttpProbeOptions;
 use ip_x::model::ProbeResult;
@@ -178,7 +178,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     };
     let expect_check =
         expectations.map(|e| -> super::ExpectCheck<ProbeResult> { Box::new(move |r: &ProbeResult| e.violation(r)) });
-    let headers = match super::parse_custom_headers(sub_m) {
+    let headers = match super::parse_custom_headers(sub_m).await {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     };
@@ -187,7 +187,7 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     {
         return super::usage_error(e);
     }
-    let body = match super::parse_body(sub_m) {
+    let body = match super::parse_body(sub_m).await {
         Ok(b) => b,
         Err(e) => return super::usage_error(e),
     };
@@ -256,47 +256,49 @@ pub(super) async fn run_probe(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_probe_csv(per_target: &[(String, Vec<ProbeResult>)], unresolved: &[(String, String)]) -> String {
+fn render_probe_csv(rows: &[CsvRow<'_, ProbeResult>]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
         "host,destination,attempts,success_rate,latency_mean_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_max_ms,latency_jitter_ms,ttfb_mean_ms,ttfb_min_ms,ttfb_p50_ms,ttfb_p90_ms,ttfb_p95_ms,ttfb_p99_ms,ttfb_max_ms,ttfb_jitter_ms,failures,failure_counts,statuses,error\n",
     );
-    for (host, results) in per_target {
-        for r in results {
-            out.push_str(&csv_field(host));
-            out.push(',');
-            out.push_str(&csv_field(&r.destination.to_string()));
-            out.push(',');
-            out.push_str(&r.attempts.to_string());
-            out.push(',');
-            let _ = write!(out, "{:.4}", r.success_rate);
-            out.push(',');
-            push_latency_csv(&mut out, &r.latency);
-            push_latency_csv(&mut out, &r.ttfb);
-            out.push_str(&r.failures.to_string());
-            out.push(',');
-            out.push_str(&csv_field(&failure_counts_csv(&r.failure_counts)));
-            out.push(',');
-            let statuses = r
-                .status_counts
-                .iter()
-                .map(|s| format!("{}x{}", s.status, s.count))
-                .collect::<Vec<_>>()
-                .join(";");
-            out.push_str(&csv_field(&statuses));
-            push_csv_error(&mut out, None);
-            out.push('\n');
+    for row in rows {
+        match row {
+            CsvRow::Target { target: host, results } => {
+                for r in *results {
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&r.destination.to_string()));
+                    out.push(',');
+                    out.push_str(&r.attempts.to_string());
+                    out.push(',');
+                    let _ = write!(out, "{:.4}", r.success_rate);
+                    out.push(',');
+                    push_latency_csv(&mut out, &r.latency);
+                    push_latency_csv(&mut out, &r.ttfb);
+                    out.push_str(&r.failures.to_string());
+                    out.push(',');
+                    out.push_str(&csv_field(&failure_counts_csv(&r.failure_counts)));
+                    out.push(',');
+                    let statuses = r
+                        .status_counts
+                        .iter()
+                        .map(|s| format!("{}x{}", s.status, s.count))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    out.push_str(&csv_field(&statuses));
+                    push_csv_error(&mut out, None);
+                    out.push('\n');
+                }
+            }
+            CsvRow::Unresolved { target: host, error } => push_csv_unresolved_row(&mut out, host, 22, error),
         }
-    }
-    for (host, error) in unresolved {
-        push_csv_unresolved_row(&mut out, host, 22, error);
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ProbeExpectation, parse_expect_rate, render_probe_csv};
+    use super::{CsvRow, ProbeExpectation, parse_expect_rate, render_probe_csv};
     use ip_x::model::probe::StatusCount;
     use ip_x::model::{FailureCount, FailureKind, LatencyStats, ProbeResult};
     use std::net::SocketAddr;
@@ -444,7 +446,10 @@ mod tests {
             count: 1,
         }];
 
-        let csv = render_probe_csv(&[("example.com".into(), vec![r])], &[]);
+        let csv = render_probe_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[r],
+        }]);
         let mut lines = csv.lines();
         let header = lines.next().expect("header");
         assert_eq!(header.split(',').count(), 24, "header: {header}");
@@ -458,7 +463,10 @@ mod tests {
         assert_eq!(row[22], "200x1;503x1");
         assert_eq!(row[23], "");
 
-        let csv = render_probe_csv(&[], &[("bad.example".into(), "resolver failed".into())]);
+        let csv = render_probe_csv(&[CsvRow::Unresolved {
+            target: "bad.example",
+            error: "resolver failed",
+        }]);
         let mut lines = csv.lines();
         let _ = lines.next().expect("header");
         let row: Vec<&str> = lines.next().expect("unresolved row").split(',').collect();

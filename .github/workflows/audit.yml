@@ -3,9 +3,6 @@ name: Security audit
 permissions:
     contents: read
 
-env:
-    RUSTUP_TOOLCHAIN: stable
-
 on:
     schedule:
         # Runs at 00:00 UTC everyday
@@ -21,11 +18,18 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             -   name: Checkout repository
-                uses: actions/checkout@v7
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+                with:
+                    persist-credentials: false
             -   name: Install Rust toolchain
-                uses: dtolnay/rust-toolchain@stable
-            -   uses: Swatinem/rust-cache@v2
+                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                with:
+                    cache: false
+                    rustflags: ""
+            -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Install cargo-audit
-                uses: taiki-e/install-action@cargo-audit
+                uses: taiki-e/install-action@9a29ce630c67077a359246f3e4f84941e05f28b5 # v1
+                with:
+                    tool: cargo-audit@0.22.2
             -   name: Run security audit
                 run: cargo audit

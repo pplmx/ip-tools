@@ -121,6 +121,17 @@ fn fake_nxdomain_response(query: &[u8]) -> Option<Vec<u8>> {
     Some(resp)
 }
 
+fn fake_dns_reply(query: &[u8], answers: Vec<hickory_resolver::proto::rr::Record>) -> Option<Vec<u8>> {
+    let request = Message::from_vec(query).ok()?;
+    let question = request.queries.first()?.clone();
+    let mut message = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.metadata.recursion_available = true;
+    message.add_query(question);
+    message.add_answers(answers);
+    message.to_vec().ok()
+}
+
 fn custom(servers: &[SocketAddr], timeout: Duration) -> DnsClient {
     DnsClient::new(servers, timeout, 1)
 }
@@ -139,6 +150,172 @@ async fn resolves_a_records_from_custom_server() {
     assert_eq!(o.records, expected);
     assert!(o.latency_ms.is_some());
     assert_eq!(o.record_type, DnsRecordType::A);
+}
+
+#[tokio::test]
+async fn custom_server_rejects_answers_for_unrelated_owner_names() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::A;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let qtype = request.queries.first()?.query_type();
+        let answers = if qtype == RecordType::A {
+            vec![
+                Record::from_rdata(
+                    Name::from_utf8("host.example").unwrap(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+                ),
+                Record::from_rdata(
+                    Name::from_utf8("evil.example").unwrap(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        fake_dns_reply(query, answers)
+    });
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    let obs = client.resolve("host.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    let err = o.error.as_ref().expect("unrelated owner answer must fail");
+    assert!(err.message.contains("unrelated name"), "unexpected error: {err:?}");
+    assert!(
+        o.latency_ms.is_none(),
+        "unrelated owner answer must not count as success: {o:?}"
+    );
+}
+
+#[tokio::test]
+async fn custom_server_preserves_ttls_above_86400_seconds() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::A;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let question = request.queries.first()?;
+        let answers = if question.query_type() == RecordType::A {
+            vec![Record::from_rdata(
+                question.name().clone(),
+                172_800,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+            )]
+        } else {
+            Vec::new()
+        };
+        fake_dns_reply(query, answers)
+    });
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    let obs = client.resolve("long-ttl.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    assert!(o.error.is_none(), "unexpected error: {:?}", o.error);
+    assert_eq!(o.ttl, Some(172_800));
+}
+
+#[tokio::test]
+async fn custom_server_cname_to_nodata_is_still_a_successful_empty_answer() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::CNAME;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let question = request.queries.first()?;
+        let name = question.name().to_utf8();
+        let answers = if name == "alias.example." {
+            vec![Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::CNAME(CNAME(Name::from_utf8("target.example").unwrap())),
+            )]
+        } else {
+            Vec::new()
+        };
+        fake_dns_reply(query, answers)
+    });
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    let obs = client.resolve("alias.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    assert!(
+        o.error.is_none() && o.latency_ms.is_some() && o.records.is_empty(),
+        "a CNAME pointing at a NODATA name is still NODATA: {o:?}"
+    );
+}
+
+#[tokio::test]
+async fn custom_server_looping_cname_chain_is_not_reported_as_nodata() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::CNAME;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let question = request.queries.first()?;
+        let name = question.name().to_utf8();
+        let next = if name == "loop-a.example." {
+            "loop-b.example"
+        } else {
+            "loop-a.example"
+        };
+        let answers = if question.query_type() == RecordType::A || question.query_type() == RecordType::CNAME {
+            vec![Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::CNAME(CNAME(Name::from_utf8(next).unwrap())),
+            )]
+        } else {
+            Vec::new()
+        };
+        fake_dns_reply(query, answers)
+    });
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    let obs = client.resolve("loop-a.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    assert!(
+        o.error.is_some() && o.latency_ms.is_none(),
+        "a looping CNAME chain must fail instead of reporting NODATA: {o:?}"
+    );
+}
+
+#[tokio::test]
+async fn custom_server_deep_cname_chain_is_not_reported_as_nodata() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::CNAME;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let question = request.queries.first()?;
+        if question.query_type() != RecordType::A {
+            return fake_dns_reply(query, Vec::new());
+        }
+        let name = question.name().to_utf8();
+        let depth = name
+            .strip_prefix("depth")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        let next = Name::from_utf8(format!("depth{}.example", depth + 1)).unwrap();
+        let cname = Record::from_rdata(question.name().clone(), 60, RData::CNAME(CNAME(next)));
+        fake_dns_reply(query, vec![cname])
+    });
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    let obs = client.resolve("depth0.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    assert!(
+        o.error.is_some() && o.latency_ms.is_none(),
+        "a chain exhausted at the resolver depth limit must not be reported as NODATA: {o:?}"
+    );
 }
 
 #[tokio::test]
@@ -563,6 +740,14 @@ fn parses_answers_with_compression_pointers() {
 }
 
 #[test]
+fn parse_dns_response_rejects_non_query_opcodes() {
+    let mut bytes = response_with(&[(1, vec![192, 0, 2, 1])]);
+    bytes[2] = (bytes[2] & !0x78) | (2 << 3); // STATUS opcode
+    let err = parse_dns_response(&bytes, DnsRecordType::A).unwrap_err();
+    assert!(err.contains("opcode"), "unexpected error: {err}");
+}
+
+#[test]
 fn parse_dns_response_rejects_query_echo_and_truncated_answers() {
     let mut echo = response_with(&[(1, vec![192, 0, 2, 1])]);
     echo[2] &= !0x80;
@@ -606,6 +791,32 @@ async fn endpoint_host_resolution_uses_the_configured_dns_client() {
 }
 
 #[tokio::test]
+async fn endpoint_host_resolution_does_not_wait_for_a_silent_address_family() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::A;
+    let fake = FakeDns::spawn(|query| {
+        let request = Message::from_vec(query).ok()?;
+        let question = request.queries.first()?;
+        if question.query_type() == RecordType::AAAA {
+            return None;
+        }
+        let answer = Record::from_rdata(question.name().clone(), 60, RData::A(A(Ipv4Addr::new(192, 0, 2, 79))));
+        fake_dns_reply(query, vec![answer])
+    });
+    let client = DnsClient::new(&[fake.addr()], Duration::from_secs(2), 1);
+    let start = std::time::Instant::now();
+    let ips = resolve_endpoint_host("fast-v4.example", Duration::from_secs(1), Some(&client))
+        .await
+        .expect("responsive A family must win over a silent AAAA family");
+    assert_eq!(ips, vec!["192.0.2.79".parse::<IpAddr>().unwrap()]);
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "endpoint resolution waited for the silent address family: {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn endpoint_host_resolution_does_not_wait_for_a_silent_resolver() {
     let good = FakeDns::start(&["192.0.2.77"], &[]);
     let silent = UdpSocket::bind("127.0.0.1:0").expect("bind silent dns server");
@@ -623,20 +834,25 @@ async fn endpoint_host_resolution_caches_configured_resolver_answers() {
     let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = Arc::clone(&answered);
     let server = FakeDns::spawn(move |query| {
-        (counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2)
-            .then(|| fake_dns_response(query, &["192.0.2.78".parse().unwrap()], &[]))
-            .flatten()
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fake_dns_response(query, &["192.0.2.78".parse().unwrap()], &[])
     });
     let client = DnsClient::new(&[server.addr()], Duration::from_secs(1), 1);
     let first = resolve_endpoint_host("cached-endpoint.example", Duration::from_millis(500), Some(&client))
         .await
         .expect("first lookup");
+    let first_queries = answered.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(first_queries > 0, "first lookup must query the resolver");
     let second = resolve_endpoint_host("cached-endpoint.example", Duration::from_millis(50), Some(&client))
         .await
         .expect("cached lookup must not need the resolver again");
     assert_eq!(first, vec!["192.0.2.78".parse::<IpAddr>().unwrap()]);
     assert_eq!(first, second);
-    assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        answered.load(std::sync::atomic::Ordering::SeqCst),
+        first_queries,
+        "cached lookup must not query the resolver again"
+    );
 }
 
 #[test]
@@ -711,6 +927,11 @@ fn doh_url_rejects_invalid_request_paths() {
     assert!(parse_doh_url("https://dns.example/a<b").is_err());
     assert!(validate_doh_endpoint("https://dns.example/a<b").is_err());
     assert!(parse_doh_url("https://dns.example/healthz").is_ok());
+    assert_eq!(
+        parse_doh_url("HTTPS://DNS.EXAMPLE/dns-query").unwrap(),
+        parse_doh_url("https://DNS.EXAMPLE/dns-query").unwrap()
+    );
+    assert!(parse_doh_url("http://dns.example/dns-query").is_err());
 }
 
 fn message_response(question_name: &str, answers: Vec<hickory_resolver::proto::rr::Record>) -> Vec<u8> {

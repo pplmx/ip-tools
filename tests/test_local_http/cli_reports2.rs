@@ -91,8 +91,8 @@ fn http_cli_csv_export_renders_status_rows() {
         "CSV header: {stdout}"
     );
     assert!(
-        lines.any(|l| l.starts_with("127.0.0.1,") && l.contains(",200,")),
-        "expected a row with status 200: {stdout}"
+        lines.any(|l| l.starts_with(&format!("{addr},")) && l.contains(",200,")),
+        "expected a row with status 200 and the non-default target port: {stdout}"
     );
     assert!(
         stdout.contains("server: ip-x-fixture"),
@@ -264,8 +264,7 @@ fn http_output_body_writes_full_body_to_file() {
         ("http2", fixture.tcp_addr().to_string()),
         ("http3", fixture.udp_addr().to_string()),
     ] {
-        let dir = std::env::temp_dir();
-        let out_path = dir.join(format!("ip-x-output-body-{cmd}-{}.txt", std::process::id()));
+        let out_path = temp_path(&format!("ip-x-output-body-{cmd}"), ".txt");
         let _ = std::fs::remove_file(&out_path);
         let out = Command::cargo_bin("ip-x")
             .expect("ip-x binary")
@@ -306,8 +305,7 @@ fn http_output_body_does_not_replace_a_capture_with_an_incomplete_body() {
         ("http2", fixture.tcp_addr().to_string()),
         ("http3", fixture.udp_addr().to_string()),
     ] {
-        let dir = std::env::temp_dir();
-        let out_path = dir.join(format!("ip-x-output-body-stalled-{cmd}-{}.txt", std::process::id()));
+        let out_path = temp_path(&format!("ip-x-output-body-stalled-{cmd}"), ".txt");
         std::fs::write(&out_path, b"previous capture").expect("seed capture");
         let out = Command::cargo_bin("ip-x")
             .expect("ip-x binary")
@@ -414,7 +412,7 @@ fn http_cli_body_reads_from_file_and_stdin() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let path = std::env::temp_dir().join(format!("ip-x-body-test-{}.txt", std::process::id()));
+    let path = temp_path("ip-x-body-test", ".txt");
     std::fs::write(&path, b"file-body-9d2c").expect("write body file");
     let file_arg = format!("@{}", path.display());
     let out = Command::cargo_bin("ip-x")

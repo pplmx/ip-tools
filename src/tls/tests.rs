@@ -42,6 +42,40 @@ async fn invalid_sni_is_rejected_without_opening_a_tcp_connection() {
 }
 
 #[test]
+fn tls_server_certificate_alerts_are_classified_as_certificate_failures() {
+    for alert in [
+        rustls::AlertDescription::BadCertificate,
+        rustls::AlertDescription::UnsupportedCertificate,
+        rustls::AlertDescription::CertificateRevoked,
+        rustls::AlertDescription::CertificateExpired,
+        rustls::AlertDescription::CertificateUnknown,
+        rustls::AlertDescription::UnknownCA,
+        rustls::AlertDescription::BadCertificateStatusResponse,
+        rustls::AlertDescription::BadCertificateHashValue,
+        rustls::AlertDescription::CertificateRequired,
+    ] {
+        let err = std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::AlertReceived(alert));
+        assert_eq!(
+            classify_tls_error(&err),
+            FailureKind::Certificate,
+            "certificate alert {alert:?} must classify as Certificate"
+        );
+    }
+    for alert in [
+        rustls::AlertDescription::HandshakeFailure,
+        rustls::AlertDescription::NoCertificate,
+        rustls::AlertDescription::ProtocolVersion,
+    ] {
+        let err = std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::AlertReceived(alert));
+        assert_eq!(
+            classify_tls_error(&err),
+            FailureKind::TlsHandshake,
+            "non-certificate alert {alert:?} must classify as TlsHandshake"
+        );
+    }
+}
+
+#[test]
 fn plaintext_hint_fires_only_on_a_non_tls_record_parse_failure() {
     assert!(plaintext_hint("received corrupt message of type InvalidContentType", "localhost").is_some());
     assert!(plaintext_hint("received corrupt message of type Unknown", "localhost").is_some());

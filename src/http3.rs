@@ -11,50 +11,45 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+type CapturedCertificate = Arc<Mutex<Option<crate::model::CertificateSummary>>>;
 
 static QUIC_CONFIGS: std::sync::LazyLock<std::sync::RwLock<HashMap<bool, QuinnClientConfig>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
-fn quic_client_config(mode: crate::tls::TlsMode<'_>) -> Result<QuinnClientConfig, String> {
-    let build = || -> Result<QuinnClientConfig, String> {
-        let rustls_cfg = match mode {
-            crate::tls::TlsMode::Roots(roots) => {
-                let mut cfg = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-                    .with_safe_default_protocol_versions()
-                    .expect("ring supports the default TLS protocols")
-                    .with_root_certificates(roots.clone())
-                    .with_no_client_auth();
-                cfg.alpn_protocols = vec![b"h3".to_vec()];
-                cfg
-            }
-            crate::tls::TlsMode::Insecure => {
-                let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Auto);
-                (*cfg).clone()
-            }
-        };
-        let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
-        Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
-    };
-    let cache_key = match mode {
-        crate::tls::TlsMode::Roots(roots) if std::ptr::eq(roots, crate::tls::roots_ref()) => Some(false),
-        crate::tls::TlsMode::Insecure => Some(true),
-        crate::tls::TlsMode::Roots(_) => None,
-    };
-    if let Some(insecure) = cache_key {
-        if let Some(config) = QUIC_CONFIGS
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&insecure)
-        {
-            return Ok(config.clone());
+fn build_quic_config(rustls_cfg: rustls::ClientConfig) -> Result<QuinnClientConfig, String> {
+    let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
+    Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
+}
+
+fn quic_client_config(
+    mode: crate::tls::TlsMode<'_>,
+) -> Result<(QuinnClientConfig, Option<CapturedCertificate>), String> {
+    match mode {
+        crate::tls::TlsMode::Roots(roots) => {
+            let (cfg, captured) = crate::tls::recording_client_config(&[b"h3"], roots, crate::tls::TlsProtocol::Tls13);
+            Ok((build_quic_config((*cfg).clone())?, Some(captured)))
         }
-        let config = build()?;
-        let mut cache = QUIC_CONFIGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        return Ok(cache.entry(insecure).or_insert(config).clone());
+        crate::tls::TlsMode::Insecure => {
+            if let Some(config) = QUIC_CONFIGS
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&true)
+            {
+                return Ok((config.clone(), None));
+            }
+            let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Tls13);
+            let config = build_quic_config((*cfg).clone())?;
+            let mut cache = QUIC_CONFIGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok((cache.entry(true).or_insert(config).clone(), None))
+        }
     }
-    build()
+}
+
+fn take_recorded_certificate(slot: Option<&CapturedCertificate>) -> Option<crate::model::CertificateSummary> {
+    slot.and_then(|slot| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())
 }
 
 fn client_endpoint(destination: SocketAddr) -> Result<Endpoint, String> {
@@ -156,7 +151,7 @@ async fn probe_impl(
         Ok(e) => e,
         Err(msg) => return base.with_failure(failure(FailureKind::Other, msg)),
     };
-    let config = match quic_client_config(mode) {
+    let (config, captured_certificate) = match quic_client_config(mode) {
         Ok(c) => c,
         Err(msg) => return base.with_failure(failure(FailureKind::Other, msg)),
     };
@@ -171,15 +166,19 @@ async fn probe_impl(
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             let kind = classify_quic_error(&e);
-            let stage = if kind == FailureKind::Certificate {
+            let stage = if matches!(kind, FailureKind::Certificate | FailureKind::TlsHandshake) {
                 ProbeStage::Tls
             } else {
                 ProbeStage::Quic
             };
-            return base.with_failure(failure_at(kind, stage, format!("quic handshake failed: {e}")));
+            let failure = failure_at(kind, stage, format!("quic handshake failed: {e}"));
+            let certificate = take_recorded_certificate(captured_certificate.as_ref());
+            let mut obs = base.with_failure(failure.clone());
+            obs.tls = crate::http::shared::retain_failed_tls_observation(destination, host, &failure, certificate);
+            return obs;
         }
         Err(_) => {
-            return base.with_failure(failure_at(
+            let failure = failure_at(
                 FailureKind::Timeout,
                 ProbeStage::Quic,
                 format!(
@@ -187,7 +186,11 @@ async fn probe_impl(
                      (the endpoint may not support HTTP/3, or UDP/{} may be filtered)",
                     destination.port()
                 ),
-            ));
+            );
+            let certificate = take_recorded_certificate(captured_certificate.as_ref());
+            let mut obs = base.with_failure(failure.clone());
+            obs.tls = crate::http::shared::retain_failed_tls_observation(destination, host, &failure, certificate);
+            return obs;
         }
     };
     let tls_handshake_ms = handshake_start.elapsed().as_millis() as u64;
@@ -209,10 +212,13 @@ async fn probe_impl(
             ));
         }
     };
-    tokio::spawn(async move {
-        let mut driver = driver;
-        let _ = driver.wait_idle().await;
-    });
+    let _driver = crate::http::shared::DriverGuard::spawn(
+        async move {
+            let mut driver = driver;
+            let _ = driver.wait_idle().await;
+        },
+        crate::time::remaining_timeout(deadline, timeout).saturating_add(Duration::from_secs(1)),
+    );
 
     let uri = format!(
         "https://{}{path}",
@@ -296,10 +302,12 @@ async fn probe_impl(
     let response = {
         let response_future = async {
             loop {
-                let response = recv_stream
-                    .recv_response()
-                    .await
-                    .map_err(|e| failure(FailureKind::Http, format!("http/3 response failed: {e}")))?;
+                let response = recv_stream.recv_response().await.map_err(|e| {
+                    failure(
+                        classify_h3_error(&e).unwrap_or(FailureKind::Http),
+                        format!("http/3 response failed: {e}"),
+                    )
+                })?;
                 if response.status().is_informational() {
                     continue;
                 }
@@ -420,10 +428,13 @@ async fn probe_impl(
                     break;
                 }
                 Ok(Some(Err(e))) => {
-                    let (kind, message) = upload_error.take().map_or_else(
-                        || (FailureKind::Http, format!("http/3 body failed: {e}")),
-                        |err| (err.kind, err.message),
-                    );
+                    let (kind, message) = match upload_error.take() {
+                        Some(err) => (err.kind, err.message),
+                        None => (
+                            classify_h3_error(&e).unwrap_or(FailureKind::Http),
+                            format!("http/3 body failed: {e}"),
+                        ),
+                    };
                     return failure_observation(kind, message, collector.snippet_string(), collector.body_capped());
                 }
             };
@@ -488,13 +499,26 @@ async fn probe_impl(
     }
 }
 
+fn classify_h3_error_text(text: &str) -> Option<FailureKind> {
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("connection error: timeout") || lower.contains("timed out")).then_some(FailureKind::Timeout)
+}
+
+fn classify_h3_error(error: &h3::error::StreamError) -> Option<FailureKind> {
+    classify_h3_error_text(&error.to_string())
+}
+
 fn classify_quic_error(error: &quinn::ConnectionError) -> FailureKind {
     let classify_crypto_alert = |code: u64| {
         if !(0x100..=0x1ff).contains(&code) {
             return None;
         }
         let alert = (code & 0xff) as u8;
-        matches!(alert, 0x2a..=0x2e | 0x30 | 0x71..=0x72 | 0x74).then_some(FailureKind::Certificate)
+        Some(if crate::tls::is_certificate_alert_code(alert) {
+            FailureKind::Certificate
+        } else {
+            FailureKind::TlsHandshake
+        })
     };
     match error {
         quinn::ConnectionError::TimedOut => FailureKind::Timeout,
@@ -575,6 +599,22 @@ mod tests {
     }
 
     #[test]
+    fn h3_connection_timeouts_are_not_http_errors() {
+        assert_eq!(
+            classify_h3_error_text("Connection error: Timeout"),
+            Some(FailureKind::Timeout)
+        );
+        assert_eq!(
+            classify_h3_error_text("Undefined error: timed out"),
+            Some(FailureKind::Timeout)
+        );
+        assert_eq!(
+            classify_h3_error_text("Stream error: H3_FRAME_UNEXPECTED - bad frame"),
+            None
+        );
+    }
+
+    #[test]
     fn crypto_alerts_classify_only_certificate_failures() {
         let closed = |alert: u8| {
             quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
@@ -593,8 +633,8 @@ mod tests {
         for alert in [41, 112, 115] {
             assert_eq!(
                 classify_quic_error(&closed(alert)),
-                FailureKind::Quic,
-                "alert {alert} is not a certificate-validation failure"
+                FailureKind::TlsHandshake,
+                "a non-certificate TLS alert is a TLS handshake failure"
             );
         }
         assert_eq!(QUIC_TLS_VERSION, "TLSv1.3");

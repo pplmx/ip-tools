@@ -241,7 +241,7 @@ pub(crate) fn insecure_client_config(alpn: &[&[u8]], protocol: TlsProtocol) -> A
     Arc::clone(cache.entry(key).or_insert(config))
 }
 
-fn recording_client_config(
+pub(crate) fn recording_client_config(
     alpn: &[&[u8]],
     roots: &rustls::RootCertStore,
     protocol: TlsProtocol,
@@ -493,12 +493,18 @@ pub(crate) fn server_name(host: &str) -> Option<ServerName<'static>> {
     ServerName::try_from(trimmed.to_string()).ok()
 }
 
+pub(crate) const fn is_certificate_alert_code(code: u8) -> bool {
+    matches!(code, 0x2a..=0x2e | 0x30 | 0x71..=0x72 | 0x74)
+}
+
 fn classify_tls_error(e: &std::io::Error) -> FailureKind {
     let underlying = e.get_ref().and_then(|s| s.downcast_ref::<rustls::Error>());
-    if matches!(underlying, Some(rustls::Error::InvalidCertificate(_))) {
-        FailureKind::Certificate
-    } else {
-        FailureKind::TlsHandshake
+    match underlying {
+        Some(rustls::Error::InvalidCertificate(_)) => FailureKind::Certificate,
+        Some(rustls::Error::AlertReceived(alert)) if is_certificate_alert_code(u8::from(*alert)) => {
+            FailureKind::Certificate
+        }
+        _ => FailureKind::TlsHandshake,
     }
 }
 

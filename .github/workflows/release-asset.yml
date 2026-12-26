@@ -4,71 +4,123 @@ on:
     workflow_dispatch:
         inputs:
             tag:
-                description: Existing release tag (for example v0.3.0)
+                description: Existing release tag matching Cargo.toml version (for example v0.4.0)
                 required: true
-            os:
-                description: GitHub runner label
-                required: true
-                default: macos-15-intel
             target:
-                description: Rust target triple
+                description: Rust target triple to rebuild
                 required: true
+                type: choice
+                options:
+                    - x86_64-apple-darwin
+                    - aarch64-apple-darwin
+                    - x86_64-unknown-linux-gnu
+                    - aarch64-unknown-linux-gnu
+                    - i686-unknown-linux-gnu
+                    - x86_64-pc-windows-msvc
                 default: aarch64-apple-darwin
-            os_name:
-                description: OS name used in the asset filename
-                required: true
-                default: macos
-            architecture:
-                description: Architecture used in the asset filename
-                required: true
-                default: arm64
-            binary_postfix:
-                description: Binary filename postfix (for example .exe)
-                required: false
-                default: ""
 
 permissions:
     contents: write
 
 jobs:
     asset:
-        name: Build ${{ inputs.os_name }}-${{ inputs.architecture }} asset
-        runs-on: ${{ inputs.os }}
+        name: Build ${{ inputs.target }} asset
+        runs-on: ${{ (inputs.target == 'x86_64-apple-darwin' || inputs.target == 'aarch64-apple-darwin') && 'macos-15-intel' || (inputs.target == 'x86_64-pc-windows-msvc' && 'windows-latest' || 'ubuntu-latest') }}
         steps:
             -   name: Checkout release tag
-                uses: actions/checkout@v7
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
                 with:
                     ref: ${{ inputs.tag }}
+                    persist-credentials: false
+            -   name: Validate release tag
+                shell: bash
+                env:
+                    RELEASE_TAG: ${{ inputs.tag }}
+                run: |
+                    set -euo pipefail
+                    tag="${RELEASE_TAG#refs/tags/}"
+                    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                      echo "invalid release tag '$RELEASE_TAG' (expected vX.Y.Z or X.Y.Z)" >&2
+                      exit 1
+                    fi
+                    version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+                    if [[ -z "$version" || "${tag#v}" != "$version" ]]; then
+                      echo "release tag '$RELEASE_TAG' does not match Cargo.toml version '$version'" >&2
+                      exit 1
+                    fi
+                    if ! grep -Fq "## [$version]" CHANGELOG.md; then
+                      echo "CHANGELOG.md is missing a '## [$version]' release section" >&2
+                      exit 1
+                    fi
             -   name: Install Rust toolchain
-                uses: dtolnay/rust-toolchain@stable
+                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
                 with:
-                    toolchain: "1.100"
-                    targets: ${{ inputs.target }}
-            -   uses: Swatinem/rust-cache@v2
+                    target: ${{ inputs.target }}
+                    cache: false
+                    rustflags: ""
+            -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+            -   name: Install cross-compilation dependencies
+                shell: bash
+                env:
+                    TARGET: ${{ inputs.target }}
+                run: |
+                    set -euo pipefail
+                    case "$TARGET" in
+                      aarch64-unknown-linux-gnu)
+                        sudo apt-get update
+                        sudo apt-get install -y binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+                        ;;
+                      i686-unknown-linux-gnu)
+                        sudo apt-get update
+                        sudo apt-get install -y gcc-multilib libc6-dev-i386
+                        ;;
+                    esac
             -   name: Build release binary
-                run: cargo build --release --locked --target ${{ inputs.target }}
+                shell: bash
+                env:
+                    TARGET: ${{ inputs.target }}
+                    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+                    CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+                    AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+                    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: gcc
+                    CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-m32
+                    CC_i686_unknown_linux_gnu: gcc
+                    CFLAGS_i686_unknown_linux_gnu: -m32
+                run: cargo build --release --locked --target "$TARGET"
             -   name: Package binary
                 shell: bash
+                env:
+                    TARGET: ${{ inputs.target }}
+                    RELEASE_TAG: ${{ inputs.tag }}
                 run: |
-                    cd "target/${{ inputs.target }}/release"
+                    set -euo pipefail
+                    case "$TARGET" in
+                      x86_64-apple-darwin) OS_NAME=macos; ARCH=x86_64; postfix="" ;;
+                      aarch64-apple-darwin) OS_NAME=macos; ARCH=arm64; postfix="" ;;
+                      x86_64-unknown-linux-gnu) OS_NAME=linux; ARCH=x86_64; postfix="" ;;
+                      aarch64-unknown-linux-gnu) OS_NAME=linux; ARCH=arm64; postfix="" ;;
+                      i686-unknown-linux-gnu) OS_NAME=linux; ARCH=i686; postfix="" ;;
+                      x86_64-pc-windows-msvc) OS_NAME=windows; ARCH=x86_64; postfix=".exe" ;;
+                      *) echo "unsupported target $TARGET" >&2; exit 1 ;;
+                    esac
 
-                    BINARY_NAME="ip-x${{ inputs.binary_postfix }}"
-                    if [[ "${{ runner.os }}" == "macOS" ]]; then
-                      file "$BINARY_NAME"
-                      lipo -info "$BINARY_NAME"
-                      strip "$BINARY_NAME"
-                    fi
+                    cd "target/$TARGET/release"
+                    binary="ip-x$postfix"
+                    case "$TARGET" in
+                      aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "$binary" ;;
+                      x86_64-unknown-linux-gnu|i686-unknown-linux-gnu) strip "$binary" ;;
+                      *-apple-darwin) file "$binary"; strip "$binary" ;;
+                    esac
 
-                    RELEASE_NAME="ip-x-${{ inputs.tag }}-${{ inputs.os_name }}-${{ inputs.architecture }}"
-                    tar czvf "$RELEASE_NAME.tar.gz" "$BINARY_NAME"
-
-                    if [[ "${{ runner.os }}" == "Windows" ]]; then
-                      certutil -hashfile "$RELEASE_NAME.tar.gz" sha256 | grep -E '[A-Fa-f0-9]{64}' > "$RELEASE_NAME.sha256"
+                    release_name="ip-x-${RELEASE_TAG}-${OS_NAME}-${ARCH}"
+                    tar czvf "$release_name.tar.gz" "$binary"
+                    if command -v sha256sum >/dev/null 2>&1; then
+                      sha256sum "$release_name.tar.gz" > "$release_name.sha256"
                     else
-                      shasum -a 256 "$RELEASE_NAME.tar.gz" > "$RELEASE_NAME.sha256"
+                      shasum -a 256 "$release_name.tar.gz" > "$release_name.sha256"
                     fi
             -   name: Upload release assets
-                uses: softprops/action-gh-release@v3
+                uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:
                     tag_name: ${{ inputs.tag }}
                     files: |

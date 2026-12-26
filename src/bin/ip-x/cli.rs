@@ -77,9 +77,10 @@ fn dispatch(app_m: &ArgMatches) -> ExitCode {
         Some(("probe", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(probe::run_probe(sub_m, style))),
         Some(("route", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(route::run_route(sub_m, style))),
         Some(("diagnose", sub_m)) => run_tokio(sub_m, |rt| rt.block_on(diagnose::run_diagnose(sub_m, style))),
-        _ => {
+        None => usage_error("a subcommand is required (run 'ip-x --help' for the list)"),
+        Some(_) => {
             eprintln!("Error: unknown subcommand");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }
@@ -102,7 +103,20 @@ where
     handler(&rt)
 }
 
-type CsvRenderer<O> = fn(&[(String, Vec<O>)], &[(String, String)]) -> String;
+pub enum CsvRow<'a, O> {
+    Target { target: &'a str, results: &'a [O] },
+    Unresolved { target: &'a str, error: &'a str },
+}
+
+type CsvRenderer<O> = fn(&[CsvRow<'_, O>]) -> String;
+
+fn probe_target_identity(host: &str, port: u16, default_port: u16) -> String {
+    if port == default_port {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
 
 pub struct ProbeFlowConfig<O, P> {
     pub style: Style,
@@ -127,6 +141,7 @@ where
     type ResolvedTarget = (
         usize,
         String,
+        u16,
         Option<(String, Vec<SocketAddr>)>,
         Option<String>,
         Vec<String>,
@@ -179,7 +194,7 @@ where
     let sni = sub_m.try_get_one::<String>("sni").ok().flatten().cloned();
 
     let default_port = if plain { DEFAULT_PLAIN_HTTP_PORT } else { DEFAULT_PORT };
-    let targets = match parse_targets_with_port(sub_m, default_port) {
+    let targets = match parse_targets_with_port(sub_m, default_port).await {
         Ok(t) => t,
         Err(e) => return usage_error(e),
     };
@@ -257,19 +272,19 @@ where
                     Err(err) => (None, Some(err), Vec::new()),
                 };
                 progress.step(&target.host);
-                (idx, target.host, output, error, warnings)
+                (idx, target.host, target.port, output, error, warnings)
             }
         })
         .await;
-    resolved.sort_by_key(|(idx, _, _, _, _)| *idx);
+    resolved.sort_by_key(|(idx, _, _, _, _, _)| *idx);
     let resolver_warnings: Vec<String> = resolved
         .iter()
-        .flat_map(|(_, _, _, _, warnings)| warnings.iter().cloned())
+        .flat_map(|(_, _, _, _, _, warnings)| warnings.iter().cloned())
         .collect();
     for warning in &resolver_warnings {
         eprintln!("Warning: {warning}");
     }
-    for (_, _, _, error, _) in &resolved {
+    for (_, _, _, _, error, _) in &resolved {
         if let Some(error) = error {
             eprintln!("Error: {error}");
         }
@@ -278,24 +293,32 @@ where
     if let Some(path) = sub_m.try_get_one::<String>("output-body").ok().flatten() {
         let dest_count: usize = resolved
             .iter()
-            .filter_map(|(_, _, r, _, _)| r.as_ref().map(|(_, dests)| dests.len()))
+            .filter_map(|(_, _, _, r, _, _)| r.as_ref().map(|(_, dests)| dests.len()))
             .sum();
         if dest_count > 1 {
             return usage_error(format!(
                 "--output-body with {dest_count} destination address(es) would race all bodies into one file ({path}); use a single destination or drop the flag"
             ));
         }
-        if dest_count == 1
-            && let Err(e) = preflight_output_body(path)
-        {
-            eprintln!("Error: --output-body cannot write {path}: {e}");
-            return ExitCode::FAILURE;
+        if dest_count == 1 {
+            let path_owned = path.clone();
+            match tokio::task::spawn_blocking(move || preflight_output_body(&path_owned)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("Error: --output-body cannot write {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("Error: --output-body preflight task failed for {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
     progress.finish();
     let probe_items: Vec<(usize, String, SocketAddr)> = resolved
         .iter()
-        .flat_map(|(idx, _, output, _, _)| {
+        .flat_map(|(idx, _, _, output, _, _)| {
             output
                 .as_ref()
                 .map(|(host, dests)| dests.iter().map(move |d| (*idx, host.clone(), *d)))
@@ -328,17 +351,18 @@ where
     let mut per_target: Vec<(String, Vec<O>)> = Vec::with_capacity(probe_tasks);
     let mut resolved_indices: Vec<usize> = Vec::with_capacity(probe_tasks);
     let mut unresolved_targets: Vec<(usize, String, String)> = Vec::new();
-    for (idx, target_host, output, error, _) in resolved {
+    for (idx, target_host, port, output, error, _) in resolved {
         match output {
             Some((resolved_host, _)) => {
                 let mut results = results_per_target[idx].take().unwrap_or_default();
                 results.sort_by_key(sort_key);
-                per_target.push((resolved_host, results));
+                let identity = probe_target_identity(&resolved_host, port, default_port);
+                per_target.push((identity, results));
                 resolved_indices.push(idx);
             }
             None => unresolved_targets.push((
                 idx,
-                target_host,
+                probe_target_identity(&target_host, port, default_port),
                 error.unwrap_or_else(|| "target produced no address to probe".to_string()),
             )),
         }
@@ -349,11 +373,32 @@ where
 
     let out_ok = if csv {
         if let Some(renderer) = csv_render {
-            let unresolved_errors: Vec<(String, String)> = unresolved_targets
-                .iter()
-                .map(|(_, host, error)| (host.clone(), error.clone()))
-                .collect();
-            print_stdout(&renderer(&per_target, &unresolved_errors))
+            let mut rows: Vec<CsvRow<'_, O>> = Vec::with_capacity(per_target.len() + unresolved_targets.len());
+            let (mut ri, mut ui) = (0usize, 0usize);
+            while ri < per_target.len() || ui < unresolved_targets.len() {
+                let take_resolved = match (resolved_indices.get(ri), unresolved_targets.get(ui)) {
+                    (Some(&resolved_idx), Some((unresolved_idx, _, _))) => resolved_idx < *unresolved_idx,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                if take_resolved {
+                    let (target, results) = &per_target[ri];
+                    rows.push(CsvRow::Target {
+                        target: target.as_str(),
+                        results: results.as_slice(),
+                    });
+                    ri += 1;
+                } else {
+                    let (_, target, error) = &unresolved_targets[ui];
+                    rows.push(CsvRow::Unresolved {
+                        target: target.as_str(),
+                        error: error.as_str(),
+                    });
+                    ui += 1;
+                }
+            }
+            print_stdout(&renderer(&rows))
         } else {
             return usage_error("--csv is not supported for this subcommand");
         }

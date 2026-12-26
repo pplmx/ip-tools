@@ -50,7 +50,8 @@ pub(super) fn ms_or_dash(ms: Option<u64>) -> String {
 ///
 /// Returns the serializer error.
 pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(value)
+    let json = serde_json::to_string_pretty(value)?;
+    Ok(crate::text::escape_json_invisibles(&json))
 }
 
 #[cfg(test)]

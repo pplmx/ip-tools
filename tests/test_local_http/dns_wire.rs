@@ -242,7 +242,7 @@ fn dns_cli_ptr_repeat_honors_count() {
 #[test]
 fn dns_cli_reads_targets_from_file_and_stdin() {
     use std::io::Write;
-    let path = std::env::temp_dir().join(format!("ip-x-targets-{}.txt", std::process::id()));
+    let path = temp_path("ip-x-targets", ".txt");
     let mut f = std::fs::File::create(&path).expect("create target file");
     writeln!(f, "# fleet sweep\n1.1.1.1\n\n8.8.8.8\n").expect("write target file");
 
@@ -372,9 +372,8 @@ fn output_body_respects_raised_max_body_bytes() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let dir = std::env::temp_dir();
-    let p_default = dir.join(format!("ip-x-max-default-{}.bin", std::process::id()));
-    let p_raised = dir.join(format!("ip-x-max-raised-{}.bin", std::process::id()));
+    let p_default = temp_path("ip-x-max-default", ".bin");
+    let p_raised = temp_path("ip-x-max-raised", ".bin");
     let _ = std::fs::remove_file(&p_default);
     let _ = std::fs::remove_file(&p_raised);
 
@@ -512,7 +511,7 @@ fn diagnose_max_body_bytes_bounds_http_phase() {
 #[tokio::test(flavor = "multi_thread")]
 async fn doh_oversized_response_reports_a_body_cap_error() {
     let fixture = FixtureServer::start().await;
-    let endpoint = format!("https://localhost:{}/dns-oversized", fixture.tcp_addr().port());
+    let endpoint = format!("https://127.0.0.1:{}/dns-oversized", fixture.tcp_addr().port());
     let obs = ip_x::dns::doh_query(&endpoint, "host.example", ip_x::DnsRecordType::A, timeout(), true).await;
     let failure = obs.error.expect("oversized DoH body must fail");
     assert_eq!(failure.kind, ip_x::FailureKind::Dns);

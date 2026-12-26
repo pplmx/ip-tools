@@ -45,12 +45,12 @@ fn tcp_cli_multiple_targets_produce_per_target_array() {
         .filter_map(|r| r.get("target").and_then(serde_json::Value::as_str))
         .collect();
     assert!(
-        targets.contains(&"127.0.0.1"),
-        "report for 127.0.0.1 missing: {targets:?}"
+        targets.contains(&addr1.as_str()),
+        "report for {addr1} missing: {targets:?}"
     );
     assert!(
         targets.contains(&"127.0.0.2"),
-        "report for 127.0.0.2 missing: {targets:?}"
+        "report for 127.0.0.2 (default port omitted) missing: {targets:?}"
     );
 }
 

@@ -525,7 +525,7 @@ fn http_cli_header_reads_from_file_and_stdin() {
     let fixture = rt.block_on(FixtureServer::start());
     let addr = fixture.tcp_addr().to_string();
 
-    let path = std::env::temp_dir().join(format!("ip-x-header-test-{}.txt", std::process::id()));
+    let path = temp_path("ip-x-header-test", ".txt");
     std::fs::write(&path, b"x-fixture-marker: present\n").expect("write header file");
     let file_arg = format!("@{}", path.display());
     let out = Command::cargo_bin("ip-x")

@@ -287,20 +287,39 @@ fn read_bounded_utf8(mut reader: impl std::io::Read, limit: usize, what: &str) -
     String::from_utf8(buf).map_err(|_| format!("{what} is not valid UTF-8"))
 }
 
-pub(super) fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>, String> {
+async fn read_bounded_utf8_stdin(limit: usize, what: &'static str) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || read_bounded_utf8(std::io::stdin().lock(), limit, what))
+        .await
+        .map_err(|e| format!("could not read {what}: input task failed: {e}"))?
+}
+
+async fn read_bounded_utf8_file(path: String, limit: usize, what: String) -> Result<String, String> {
+    let what_for_task = what.clone();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).map_err(|e| format!("could not read {what_for_task}: {e}"))?;
+        read_bounded_utf8(file, limit, &what_for_task)
+    })
+    .await
+    .map_err(|e| format!("could not read {what}: input task failed: {e}"))?
+}
+
+pub(super) async fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>, String> {
     let mut headers = Vec::new();
     if let Some(values) = sub_m.get_many::<String>("header") {
         for raw in values {
             if raw == "-" {
-                let text = read_bounded_utf8(std::io::stdin().lock(), MAX_HEADER_INPUT_BYTES, "headers from stdin")?;
+                let text = read_bounded_utf8_stdin(MAX_HEADER_INPUT_BYTES, "headers from stdin").await?;
                 push_header_lines(&mut headers, &text, "stdin")?;
             } else if let Some(path) = raw.strip_prefix('@') {
                 if path.is_empty() {
                     return Err("--header @<file> requires a file path after '@'".to_string());
                 }
-                let file =
-                    std::fs::File::open(path).map_err(|e| format!("could not read header file {path:?}: {e}"))?;
-                let text = read_bounded_utf8(file, MAX_HEADER_INPUT_BYTES, &format!("header file {path:?}"))?;
+                let text = read_bounded_utf8_file(
+                    path.to_string(),
+                    MAX_HEADER_INPUT_BYTES,
+                    format!("header file {path:?}"),
+                )
+                .await?;
                 push_header_lines(&mut headers, &text, &format!("file {path:?}"))?;
             } else {
                 if headers.len() >= MAX_HEADER_COUNT {
@@ -364,8 +383,8 @@ pub(super) fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
-    parse_targets_with_port(sub_m, DEFAULT_PORT)
+pub(super) async fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
+    parse_targets_with_port(sub_m, DEFAULT_PORT).await
 }
 
 fn parse_target_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
@@ -382,7 +401,7 @@ fn parse_target_line(raw: &str, default_port: u16) -> Result<Option<Target>, Str
     Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
 }
 
-pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
+pub(super) async fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
     check_stdin_conflict(sub_m)?;
     let mut targets = Vec::new();
     let mut push_target = |target: Option<Target>| -> Result<(), String> {
@@ -397,7 +416,7 @@ pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> 
     if let Some(values) = sub_m.get_many::<String>("target") {
         for raw in values {
             if raw == "-" {
-                let text = read_bounded_utf8(std::io::stdin().lock(), MAX_TARGET_INPUT_BYTES, "targets from stdin")?;
+                let text = read_bounded_utf8_stdin(MAX_TARGET_INPUT_BYTES, "targets from stdin").await?;
                 for line in text.lines() {
                     push_target(parse_target_line(line, default_port)?)?;
                 }
@@ -405,9 +424,12 @@ pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> 
                 if path.is_empty() {
                     return Err("target @<file> requires a file path after '@'".to_string());
                 }
-                let file =
-                    std::fs::File::open(path).map_err(|e| format!("could not read target file {path:?}: {e}"))?;
-                let text = read_bounded_utf8(file, MAX_TARGET_INPUT_BYTES, &format!("target file {path:?}"))?;
+                let text = read_bounded_utf8_file(
+                    path.to_string(),
+                    MAX_TARGET_INPUT_BYTES,
+                    format!("target file {path:?}"),
+                )
+                .await?;
                 for line in text.lines() {
                     push_target(parse_target_line(line, default_port)?)?;
                 }
@@ -419,7 +441,7 @@ pub(super) fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> 
     Ok(targets)
 }
 
-pub(super) fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> {
+pub(super) async fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> {
     fn read_bounded(mut reader: impl std::io::Read, what: &str) -> Result<Vec<u8>, String> {
         use std::io::Read as _;
         let limit = ip_x::http::MAX_REQUEST_BODY_BYTES;
@@ -438,14 +460,28 @@ pub(super) fn parse_body(sub_m: &ArgMatches) -> Result<Option<Vec<u8>>, String> 
         return Ok(None);
     };
     if raw == "-" {
-        return read_bounded(std::io::stdin(), "stdin").map(Some);
+        let bytes = tokio::task::spawn_blocking(|| read_bounded(std::io::stdin(), "stdin"))
+            .await
+            .map_err(|e| format!("could not read request body from stdin: input task failed: {e}"))??;
+        return Ok(Some(bytes));
     }
     if let Some(path) = raw.strip_prefix('@') {
         if path.is_empty() {
             return Err("--body @<file> requires a file path after '@'".to_string());
         }
-        let file = std::fs::File::open(path).map_err(|e| format!("could not read request body file {path:?}: {e}"))?;
-        return read_bounded(file, &format!("file {path:?}")).map(Some);
+        let path = path.to_string();
+        let what = format!("file {path:?}");
+        let bytes = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || {
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| format!("could not read request body file {path:?}: {e}"))?;
+                read_bounded(file, &format!("file {path:?}"))
+            }
+        })
+        .await
+        .map_err(|e| format!("could not read request body from {what}: input task failed: {e}"))??;
+        return Ok(Some(bytes));
     }
     if raw.len() > ip_x::http::MAX_REQUEST_BODY_BYTES {
         return Err(format!(

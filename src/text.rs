@@ -42,6 +42,47 @@ pub const fn is_unsafe_format_char(c: char) -> bool {
     )
 }
 
+fn push_json_unicode_escape(out: &mut String, c: char) {
+    let mut buf = [0u16; 2];
+    for unit in c.encode_utf16(&mut buf) {
+        let _ = write!(out, "\\u{unit:04x}");
+    }
+}
+
+/// Escape C1 controls and invisible format characters inside JSON string
+/// literals as JSON `\uXXXX` escapes. The decoded JSON value is unchanged,
+/// while raw terminal/email/table output cannot carry spoofing characters.
+pub(crate) fn escape_json_invisibles(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut chars = json.chars();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if !in_string {
+            if c == '"' {
+                in_string = true;
+            }
+            out.push(c);
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = false;
+                out.push(c);
+            }
+            '\\' => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '\u{7f}'..='\u{9f}' => push_json_unicode_escape(&mut out, c),
+            c if is_unsafe_format_char(c) => push_json_unicode_escape(&mut out, c),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Term-print-safe rendering of server- or caller-controlled text.
 ///
 /// C0 control characters — above all ANSI ESC (`\x1b`) that a hostile body or

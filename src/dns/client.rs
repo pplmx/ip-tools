@@ -63,6 +63,9 @@ impl DnsClient {
             out.timeout = per_attempt_timeout;
             out.attempts = attempts;
             out.cache_size = 0;
+            // Match the raw wire paths: do not silently clamp authoritative TTLs to hickory's default 86400s.
+            out.positive_max_ttl = Some(Duration::from_secs(u64::from(u32::MAX)));
+            out.preserve_intermediates = true;
         };
 
         let system = TokioResolver::builder_tokio().ok().and_then(|mut b| {
@@ -137,9 +140,42 @@ impl DnsClient {
         for handle in handles {
             let host = host_owned.clone();
             tasks.spawn(async move {
-                let a_fut = handle.query(per_family, host.clone(), DnsRecordType::A);
-                let aaaa_fut = handle.query(per_family, host, DnsRecordType::Aaaa);
-                tokio::join!(a_fut, aaaa_fut)
+                let a = handle.query(per_family, host.clone(), DnsRecordType::A);
+                let aaaa = handle.query(per_family, host, DnsRecordType::Aaaa);
+                tokio::pin!(a);
+                tokio::pin!(aaaa);
+                let mut a_done = None;
+                let mut aaaa_done = None;
+                loop {
+                    if a_done.is_some() && aaaa_done.is_some() {
+                        return (a_done, aaaa_done);
+                    }
+                    tokio::select! {
+                        obs = &mut a, if a_done.is_none() => {
+                            if has_address(&obs) {
+                                // Give the sibling family a brief chance so dual-stack answers stay interleaved,
+                                // without waiting out a silent AAAA query for the rest of the budget.
+                                let sibling = match aaaa_done.take() {
+                                    Some(done) => Some(done),
+                                    None => tokio::time::timeout(ENDPOINT_FAMILY_GRACE, &mut aaaa).await.ok(),
+                                };
+                                return (Some(obs), sibling);
+                            }
+                            a_done = Some(obs);
+                        }
+                        obs = &mut aaaa, if aaaa_done.is_none() => {
+                            if has_address(&obs) {
+                                let sibling = match a_done.take() {
+                                    Some(done) => Some(done),
+                                    None => tokio::time::timeout(ENDPOINT_FAMILY_GRACE, &mut a).await.ok(),
+                                };
+                                return (sibling, Some(obs));
+                            }
+                            aaaa_done = Some(obs);
+                        }
+                        else => return (a_done, aaaa_done),
+                    }
+                }
             });
         }
 
@@ -153,7 +189,7 @@ impl DnsClient {
                 };
                 let mut v4 = Vec::new();
                 let mut v6 = Vec::new();
-                for obs in <[DnsObservation; 2]>::from((a, aaaa)) {
+                for obs in a.into_iter().chain(aaaa) {
                     if let Some(err) = &obs.error {
                         if err.kind == FailureKind::Timeout {
                             saw_timeout = true;
@@ -279,6 +315,12 @@ impl DnsClient {
     }
 }
 
+const ENDPOINT_FAMILY_GRACE: Duration = Duration::from_millis(10);
+
+fn has_address(obs: &DnsObservation) -> bool {
+    obs.error.is_none() && obs.records.iter().any(|record| record.address().is_some())
+}
+
 pub(super) fn no_resolver_observation(host: &str, record_type: DnsRecordType) -> DnsObservation {
     DnsObservation {
         hostname: host.to_string(),
@@ -369,6 +411,68 @@ pub(super) fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -
     let mut connection = ConnectionConfig::new(protocol);
     connection.port = server.port();
     NameServerConfig::new(server.ip(), true, vec![connection])
+}
+
+async fn lookup_cname(resolver: &TokioResolver, name: &Name) -> Result<Option<Name>, hickory_resolver::net::NetError> {
+    let lookup = match resolver.lookup(name_text(name), RecordType::CNAME).await {
+        Ok(lookup) => lookup,
+        Err(err) if is_nodata(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    Ok(lookup.answers().iter().find_map(|rec| {
+        let RData::CNAME(cname) = &rec.data else {
+            return None;
+        };
+        super::wire::names_equal_ci(&rec.name, name).then(|| cname.0.clone())
+    }))
+}
+
+async fn verify_nodata(
+    resolver: &TokioResolver,
+    host: &str,
+    record_type: DnsRecordType,
+    no_records: &hickory_resolver::net::NoRecords,
+) -> Result<(), hickory_resolver::net::NetError> {
+    if record_type == DnsRecordType::Cname {
+        return Ok(());
+    }
+    let Ok(requested) = Name::from_utf8(host) else {
+        return Ok(());
+    };
+    let expected = no_records.query.name();
+    if super::wire::names_equal_ci(&requested, expected) {
+        if no_records.soa.is_some() {
+            return Ok(());
+        }
+        if lookup_cname(resolver, &requested).await?.is_some() {
+            return Err(hickory_resolver::net::NetError::Message("DNS CNAME loop detected"));
+        }
+        return Ok(());
+    }
+
+    let mut current = requested;
+    let mut seen = vec![current.clone()];
+    for _ in 0..8 {
+        if super::wire::names_equal_ci(&current, expected) {
+            if lookup_cname(resolver, &current).await?.is_some() {
+                return Err(hickory_resolver::net::NetError::Message("DNS CNAME loop detected"));
+            }
+            return Ok(());
+        }
+        let Some(target) = lookup_cname(resolver, &current).await? else {
+            return Err(hickory_resolver::net::NetError::Message(
+                "DNS response reported NODATA after an unverified CNAME chain",
+            ));
+        };
+        if seen.iter().any(|name| super::wire::names_equal_ci(name, &target)) {
+            return Err(hickory_resolver::net::NetError::Message("DNS CNAME loop detected"));
+        }
+        seen.push(target.clone());
+        current = target;
+    }
+    Err(hickory_resolver::net::NetError::Message(
+        "DNS CNAME chain exceeds maximum depth",
+    ))
 }
 
 pub(super) const fn is_nodata(err: &hickory_resolver::net::NetError) -> bool {
@@ -572,11 +676,41 @@ async fn resolver_lookup(
     host: &str,
     record_type: DnsRecordType,
 ) -> Result<(Vec<DnsRecord>, Option<u32>), hickory_resolver::net::NetError> {
-    let lookup = resolver.lookup(host, proto_record_type(record_type)).await?;
+    let lookup = match resolver.lookup(host, proto_record_type(record_type)).await {
+        Ok(lookup) => lookup,
+        Err(err) => {
+            if let hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(no_records)) =
+                &err
+            {
+                verify_nodata(resolver, host, record_type, no_records).await?;
+            }
+            return Err(err);
+        }
+    };
+    let mut allowed = vec![lookup.query().name().clone()];
+    loop {
+        let before = allowed.len();
+        for rec in lookup.answers() {
+            if let RData::CNAME(target) = &rec.data
+                && allowed.iter().any(|name| super::wire::names_equal_ci(name, &rec.name))
+                && !allowed.iter().any(|name| super::wire::names_equal_ci(name, &target.0))
+            {
+                allowed.push(target.0.clone());
+            }
+        }
+        if allowed.len() == before {
+            break;
+        }
+    }
     let mut records = Vec::new();
     let mut ttl = None;
     for rec in lookup.answers() {
         if let Some(record) = record_from_rdata(record_type, &rec.data) {
+            if !allowed.iter().any(|name| super::wire::names_equal_ci(name, &rec.name)) {
+                return Err(hickory_resolver::net::NetError::Message(
+                    "DNS response contains an answer for an unrelated name",
+                ));
+            }
             if ttl.is_none() {
                 ttl = Some(rec.ttl);
             }

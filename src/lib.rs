@@ -37,7 +37,7 @@ pub use local_ip::{IpXError, get_local_ip, list_net_ifs};
 pub use model::{
     CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType,
     DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, IpVersion, LatencyStats, LatencySummary,
-    ProbeError, ProbeResult, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
+    ProbeError, ProbeResult, ProbeStage, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
 };
 pub use route::{
     RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig, aggregate_runs, traceroute, traceroute_repeat,

@@ -15,6 +15,16 @@ pub const fn timeout() -> Duration {
     Duration::from_secs(5)
 }
 
+pub fn temp_path(prefix: &str, suffix: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.subsec_nanos());
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{nanos:x}-{id}{suffix}", std::process::id()))
+}
+
 pub fn http_opts<'a>(host: &'a str, method: &'a str, path: &'a str, timeout: Duration) -> HttpProbeOptions<'a> {
     HttpProbeOptions::new(host, method, path, timeout)
 }

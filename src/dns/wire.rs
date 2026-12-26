@@ -129,9 +129,12 @@ async fn doh_query_impl(
                 );
             }
         };
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let _driver = crate::http::shared::DriverGuard::spawn(
+        async move {
+            let _ = connection.await;
+        },
+        crate::time::remaining_timeout(deadline, timeout).saturating_add(Duration::from_secs(1)),
+    );
 
     let uri = format!("{path}?dns={}", base64url(&query));
     let request = match hyper::Request::builder()
@@ -570,7 +573,9 @@ pub fn parse_server_addr(raw: &str) -> Result<SocketAddr, String> {
 pub(super) fn parse_doh_url(url: &str) -> Result<(String, u16, String), String> {
     validate_endpoint_text(url, "DoH")?;
     let rest = url
-        .strip_prefix("https://")
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest)
         .ok_or_else(|| format!("DoH endpoint {url:?} must be an https:// URL"))?;
     let rest = match rest.split_once(['?', '#']) {
         Some((before, _)) => before,
@@ -823,6 +828,12 @@ pub(super) fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<Pa
     }
     if message.metadata.truncation {
         return Err("DNS response has TC=1 (truncated message)".to_string());
+    }
+    if message.metadata.op_code != OpCode::Query {
+        return Err(format!(
+            "DNS response has unexpected opcode {:?} (expected Query)",
+            message.metadata.op_code
+        ));
     }
     let id = message.metadata.id;
     let rcode = u16::from(message.metadata.response_code);

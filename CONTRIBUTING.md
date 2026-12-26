@@ -4,15 +4,16 @@ Discuss non-trivial changes in an issue first.
 
 ## Pull requests
 
-- Keep one change per pull request and update `CHANGELOG.md` under
-  **Unreleased** with user-visible changes only.
+- Keep one change per pull request and update `CHANGELOG.md` with
+  user-visible changes only (add a release section when preparing a release).
 - Run `just quick` before pushing; run `just ci` for coverage, MSRV, audit,
   deny, and public-API checks.
 
 ## Development
 
-Requires Rust 1.100 (edition 2024). `just init` installs local tools and
-dependencies; Git hooks in `.husky/` are installed automatically by
+Requires the Rust toolchain pinned in `rust-toolchain.toml` (edition 2024;
+`rust-version` in `Cargo.toml` records the MSRV). `just init` installs local
+tools and dependencies; Git hooks in `.husky/` are installed automatically by
 `husky-rs` when `cargo test` or `just init` runs. Disable them with
 `NO_HUSKY_HOOKS=1 cargo test` or `HUSKY=0 git commit`.
 

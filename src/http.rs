@@ -353,9 +353,12 @@ where
                 });
             }
         };
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let _driver = crate::http::shared::DriverGuard::spawn(
+        async move {
+            let _ = connection.await;
+        },
+        crate::time::remaining_timeout(deadline, timeout).saturating_add(Duration::from_secs(1)),
+    );
 
     // An explicit Host header replaces the default authority.
     let mut custom_host: Option<String> = None;

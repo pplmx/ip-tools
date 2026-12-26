@@ -80,7 +80,7 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     } else {
         super::DEFAULT_PORT
     };
-    let targets = match super::parse_targets_with_port(sub_m, default_port) {
+    let targets = match super::parse_targets_with_port(sub_m, default_port).await {
         Ok(t) => t,
         Err(e) => return super::usage_error(e),
     };
@@ -90,14 +90,14 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let sni = sub_m.try_get_one::<String>("sni").ok().flatten().cloned();
     let method = sub_m.get_one::<String>("method").expect("method has default").clone();
     let path = sub_m.get_one::<String>("path").expect("path has default").clone();
-    let headers = Arc::new(match super::parse_custom_headers(sub_m) {
+    let headers = Arc::new(match super::parse_custom_headers(sub_m).await {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     });
     if !plain && let Err(e) = ip_x::http::validate_h2_h3_request_headers(headers.as_slice()) {
         return super::usage_error(e);
     }
-    let body: Option<Arc<[u8]>> = match super::parse_body(sub_m) {
+    let body: Option<Arc<[u8]>> = match super::parse_body(sub_m).await {
         Ok(Some(bytes)) => Some(Arc::from(bytes)),
         Ok(None) => None,
         Err(e) => return super::usage_error(e),

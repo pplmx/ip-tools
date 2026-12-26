@@ -114,9 +114,12 @@ async fn probe_impl(
             });
         }
     };
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let _driver = crate::http::shared::DriverGuard::spawn(
+        async move {
+            let _ = connection.await;
+        },
+        crate::time::remaining_timeout(deadline, timeout).saturating_add(Duration::from_secs(1)),
+    );
 
     let uri = format!(
         "https://{}{path}",

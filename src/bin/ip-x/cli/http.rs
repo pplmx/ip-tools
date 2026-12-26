@@ -1,5 +1,5 @@
 use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
-use super::{ProbeFlowConfig, run_probe_flow};
+use super::{CsvRow, ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::http as ip_http;
 use ip_x::http::HttpProbeOptions;
@@ -33,7 +33,7 @@ struct SharedHttpArgs {
     output_body: Option<String>,
 }
 
-fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<HttpProbeArgs, String> {
+async fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<HttpProbeArgs, String> {
     let method = sub_m.get_one::<String>("method").expect("method has default").clone();
     let path = sub_m.get_one::<String>("path").expect("path has default").clone();
     let insecure = sub_m.get_flag("insecure");
@@ -47,11 +47,11 @@ fn parse_http_probe_args(sub_m: &ArgMatches, validate_h2_h3: bool) -> Result<Htt
     if output_body.is_some() && max_body_bytes == 0 {
         return Err("--output-body cannot be combined with --max-body-bytes 0 (no response body is read)".to_string());
     }
-    let headers = super::parse_custom_headers(sub_m)?;
+    let headers = super::parse_custom_headers(sub_m).await?;
     if validate_h2_h3 {
         ip_x::http::validate_h2_h3_request_headers(&headers)?;
     }
-    let body = super::parse_body(sub_m)?;
+    let body = super::parse_body(sub_m).await?;
     Ok(HttpProbeArgs {
         method,
         path,
@@ -92,7 +92,7 @@ async fn run_flavor(sub_m: &ArgMatches, style: Style, flavor: HttpFlavor) -> Exi
         expect_check,
         insecure,
         tls_protocol,
-    } = match parse_http_probe_args(sub_m, validate_h2_h3) {
+    } = match parse_http_probe_args(sub_m, validate_h2_h3).await {
         Ok(args) => args,
         Err(e) => return super::usage_error(e),
     };
@@ -179,87 +179,88 @@ fn probe_fatal(obs: &HttpObservation) -> bool {
 pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<super::ExpectCheck<HttpObservation>> {
     let e = expectation?;
     Some(Box::new(move |obs: &HttpObservation| {
+        let local_io_failed = obs.failure.as_ref().is_some_and(|error| error.kind == FailureKind::Io);
         e.violation(
             &obs.destination,
             obs.status,
             obs.body_snippet.as_deref(),
             obs.body_bytes,
             probe_failed(obs),
+            local_io_failed,
         )
     }) as super::ExpectCheck<HttpObservation>)
 }
 
-pub(super) fn render_http_csv(
-    per_target: &[(String, Vec<HttpObservation>)],
-    unresolved: &[(String, String)],
-) -> String {
+pub(super) fn render_http_csv(rows: &[CsvRow<'_, HttpObservation>]) -> String {
     let mut out = String::from(
         "host,destination,protocol,method,path,status,location,body_bytes,ttfb_ms,latency_ms,sni,version,cipher,alpn,subject,issuer,not_before_utc,not_after_utc,sans,covers,headers,body_snippet,failure_kind,failure_message,body_capped,error\n",
     );
-    for (host, results) in per_target {
-        for o in results {
-            let tls = o.tls.as_ref();
-            let presented_sni = tls.map_or_else(|| strip_host_brackets(&o.host), |t| t.sni.as_str());
-            out.push_str(&csv_field(host));
-            out.push(',');
-            out.push_str(&csv_field(&o.destination.to_string()));
-            out.push(',');
-            out.push_str(&csv_field(o.protocol.as_deref().unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(&o.method));
-            out.push(',');
-            out.push_str(&csv_field(&o.path));
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.status.map(u64::from))));
-            out.push(',');
-            out.push_str(&csv_field(o.location.as_deref().unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.body_bytes)));
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.ttfb_ms)));
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.latency_ms)));
-            out.push(',');
-            out.push_str(&csv_field(presented_sni));
-            out.push(',');
-            out.push_str(&csv_field(tls.and_then(|t| t.version.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(tls.and_then(|t| t.cipher.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(tls.and_then(|t| t.alpn.as_deref()).unwrap_or("")));
-            let cert = tls.and_then(|t| t.certificate.as_ref());
-            out.push(',');
-            out.push_str(&csv_field(cert.map_or("", |c| c.subject.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(cert.map_or("", |c| c.issuer.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(cert.and_then(|c| c.not_before_utc.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(cert.and_then(|c| c.not_after_utc.as_deref()).unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
-            out.push(',');
-            out.push_str(match cert {
-                Some(c) if cert_covers_hostname(presented_sni, &c.sans) => "yes",
-                Some(_) => "no",
-                None => "",
-            });
-            out.push(',');
-            out.push_str(&csv_field(&curated_headers_csv(&o.headers)));
-            out.push(',');
-            out.push_str(&csv_field(o.body_snippet.as_deref().unwrap_or("")));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
-            out.push(',');
-            out.push_str(if o.body_capped { "1" } else { "0" });
-            push_csv_error(&mut out, None);
-            out.push('\n');
+    for row in rows {
+        match row {
+            CsvRow::Target { target: host, results } => {
+                for o in *results {
+                    let tls = o.tls.as_ref();
+                    let presented_sni = tls.map_or_else(|| strip_host_brackets(&o.host), |t| t.sni.as_str());
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.destination.to_string()));
+                    out.push(',');
+                    out.push_str(&csv_field(o.protocol.as_deref().unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.method));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.path));
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.status.map(u64::from))));
+                    out.push(',');
+                    out.push_str(&csv_field(o.location.as_deref().unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.body_bytes)));
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.ttfb_ms)));
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.latency_ms)));
+                    out.push(',');
+                    out.push_str(&csv_field(presented_sni));
+                    out.push(',');
+                    out.push_str(&csv_field(tls.and_then(|t| t.version.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(tls.and_then(|t| t.cipher.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(tls.and_then(|t| t.alpn.as_deref()).unwrap_or("")));
+                    let cert = tls.and_then(|t| t.certificate.as_ref());
+                    out.push(',');
+                    out.push_str(&csv_field(cert.map_or("", |c| c.subject.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.map_or("", |c| c.issuer.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.and_then(|c| c.not_before_utc.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(cert.and_then(|c| c.not_after_utc.as_deref()).unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
+                    out.push(',');
+                    out.push_str(match cert {
+                        Some(c) if cert_covers_hostname(presented_sni, &c.sans) => "yes",
+                        Some(_) => "no",
+                        None => "",
+                    });
+                    out.push(',');
+                    out.push_str(&csv_field(&curated_headers_csv(&o.headers)));
+                    out.push(',');
+                    out.push_str(&csv_field(o.body_snippet.as_deref().unwrap_or("")));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
+                    out.push(',');
+                    out.push_str(if o.body_capped { "1" } else { "0" });
+                    push_csv_error(&mut out, None);
+                    out.push('\n');
+                }
+            }
+            CsvRow::Unresolved { target: host, error } => push_csv_unresolved_row(&mut out, host, 24, error),
         }
-    }
-    for (host, error) in unresolved {
-        push_csv_unresolved_row(&mut out, host, 24, error);
     }
     out
 }
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn render_http_csv_emits_cert_sans_and_covers() {
-        let per_target = vec![(
+        let per_target = [(
             "example.com".to_string(),
             vec![
                 obs("192.0.2.1:443", Some(cert(&["example.com"]))),
@@ -353,7 +354,14 @@ mod tests {
                 obs("192.0.2.3:443", None),
             ],
         )];
-        let out = render_http_csv(&per_target, &[]);
+        let results: Vec<HttpObservation> = per_target
+            .iter()
+            .flat_map(|(_, results)| results.iter().cloned())
+            .collect();
+        let out = render_http_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &results,
+        }]);
         let mut lines = out.lines();
         assert_eq!(
             lines.next(),
@@ -387,12 +395,18 @@ mod tests {
     fn render_http_csv_marks_a_capped_body() {
         let mut capped = obs("192.0.2.5:443", None);
         capped.body_capped = true;
-        let out = render_http_csv(&[("example.com".to_string(), vec![capped])], &[]);
+        let out = render_http_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[capped],
+        }]);
         let row = out.lines().nth(1).expect("data row");
         assert!(row.ends_with(",1,"), "capped body must set body_capped=1: {row}");
 
         let normal = obs("192.0.2.6:443", None);
-        let out = render_http_csv(&[("example.com".to_string(), vec![normal])], &[]);
+        let out = render_http_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[normal],
+        }]);
         let row = out.lines().nth(1).expect("data row");
         assert!(row.ends_with(",0,"), "complete body must set body_capped=0: {row}");
     }
@@ -402,7 +416,10 @@ mod tests {
         let mut plain = obs("192.0.2.4:80", None);
         plain.tls = None;
         plain.protocol = Some("HTTP/1.1".into());
-        let out = render_http_csv(&[("example.com".to_string(), vec![plain])], &[]);
+        let out = render_http_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[plain],
+        }]);
         let row = out.lines().nth(1).expect("data row");
         let columns: Vec<&str> = row.split(',').collect();
         assert_eq!(columns.get(10).copied(), Some("example.com"), "sni column: {row}");
@@ -410,7 +427,10 @@ mod tests {
         let mut v6_plain = obs("[::1]:80", None);
         v6_plain.host = "[::1]".into();
         v6_plain.tls = None;
-        let out = render_http_csv(&[("example.com".to_string(), vec![v6_plain])], &[]);
+        let out = render_http_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[v6_plain],
+        }]);
         let row = out.lines().nth(1).expect("data row");
         let columns: Vec<&str> = row.split(',').collect();
         assert_eq!(

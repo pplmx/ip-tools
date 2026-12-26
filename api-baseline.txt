@@ -650,6 +650,13 @@ pub ip_x::IpVersion::V6
 pub enum ip_x::IpXError
 pub ip_x::IpXError::ListInterfaces(local_ip_address::error::Error)
 pub ip_x::IpXError::LocalIp(local_ip_address::error::Error)
+pub enum ip_x::ProbeStage
+pub ip_x::ProbeStage::Dns
+pub ip_x::ProbeStage::Http
+pub ip_x::ProbeStage::Other
+pub ip_x::ProbeStage::Quic
+pub ip_x::ProbeStage::Tcp
+pub ip_x::ProbeStage::Tls
 pub enum ip_x::ResolverKind
 pub ip_x::ResolverKind::Custom(core::net::socket_addr::SocketAddr)
 pub ip_x::ResolverKind::Doh(alloc::string::String)

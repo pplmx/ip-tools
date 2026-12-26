@@ -140,14 +140,7 @@ async fn http_h1_h2_pre_connect_failures_do_not_emit_failed_tls_evidence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http_h1_h2_and_http3_surface_output_body_write_failures() {
     let fixture = FixtureServer::start().await;
-    let missing_parent = std::env::temp_dir().join(format!(
-        "ip-x-missing-output-dir-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("epoch")
-            .as_nanos()
-    ));
+    let missing_parent = temp_path("ip-x-missing-output-dir", "");
     let output = missing_parent.join("body.bin");
     let h1 = http_probe(
         fixture.tcp_addr(),

@@ -1,15 +1,17 @@
 # ip-x justfile — network tool with library + binary
+nightly := "nightly-2026-11-23"
+
 default:
     @just --list
 
 # Install local dev tools; husky-rs installs .husky/ hooks during this build.
 init:
-    uv tool install rumdl==0.4.3
+    uv tool install rumdl==0.4.4
     rustup component add llvm-tools
-    rustup toolchain install nightly-2026-11-23 --profile minimal
-    cargo install cargo-llvm-cov --locked
-    cargo install cargo-audit --locked
-    cargo install cargo-deny --locked
+    rustup toolchain install {{nightly}} --profile minimal
+    cargo install cargo-llvm-cov --version 0.8.7 --locked
+    cargo install cargo-audit --version 0.22.2 --locked
+    cargo install cargo-deny --version 0.22.0 --locked
     cargo install cargo-public-api --version 0.52.0 --locked
     cargo test --no-run --workspace
     @echo "Setup complete. Run 'just quick' for fast checks or 'just ci' for the full gate."
@@ -56,17 +58,17 @@ quick: fmt-check clippy md-check doc-check doctest test
 # Full CI gate
 ci: quick coverage msrv audit deny public-api-check
 
-# MSRV check
+# MSRV check (rust-toolchain.toml pins the MSRV toolchain)
 msrv:
-    cargo +1.100 check --locked --all-targets --all-features --workspace
+    cargo check --locked --all-targets --all-features --workspace
 
 # Check public API against `api-baseline.txt`.
 public-api-check:
-    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
+    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
 
 # Regenerate public API baseline (run after intentional API changes)
 public-api-baseline:
-    RUSTUP_TOOLCHAIN=nightly-2026-11-23 cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt.tmp && mv api-baseline.txt.tmp api-baseline.txt || { rm -f api-baseline.txt.tmp; exit 1; }
+    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt.tmp && mv api-baseline.txt.tmp api-baseline.txt || { rm -f api-baseline.txt.tmp; exit 1; }
 
 # Auto-fix clippy + format
 fix:

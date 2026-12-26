@@ -732,9 +732,12 @@ impl Expectation {
         body: Option<&str>,
         body_bytes: Option<u64>,
         failed: bool,
+        local_io_failed: bool,
     ) -> Option<String> {
         if failed {
-            let reason = if status.is_some() || body.is_some() || body_bytes.is_some() {
+            let reason = if local_io_failed {
+                "probe failed to complete (local I/O error)"
+            } else if status.is_some() || body.is_some() || body_bytes.is_some() {
                 "probe failed to complete (response body incomplete)"
             } else {
                 "probe failed to complete (no response to assert on)"

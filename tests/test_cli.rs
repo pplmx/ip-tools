@@ -65,6 +65,18 @@ fn test_get_json_global_flag() {
 }
 
 #[test]
+fn test_global_flags_without_subcommand_are_usage_errors() {
+    for args in [["--json"], ["--no-color"]] {
+        Command::cargo_bin("ip-x")
+            .unwrap()
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(contains("subcommand is required"));
+    }
+}
+
+#[test]
 fn test_help_flag_shows_usage() {
     let mut cmd = Command::cargo_bin("ip-x").unwrap();
     cmd.arg("--help")
@@ -293,9 +305,16 @@ fn completions_output_survives_an_early_closing_pipe() {
         // async-signal-safe `fcntl(2)` system call before returning / exec.
         unsafe {
             command.pre_exec(|| {
-                if libc::fcntl(1, libc::F_SETPIPE_SZ, 4096) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+                let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+                let min_size = if page_size > 4096 {
+                    i32::try_from(page_size).unwrap_or(i32::MAX)
+                } else {
+                    4096
+                };
+                // Shrinking the pipe is best-effort: containers may forbid
+                // F_SETPIPE_SZ or have a page size larger than the requested
+                // minimum, and the exit-status assertion remains valid without it.
+                let _ = libc::fcntl(1, libc::F_SETPIPE_SZ, min_size);
                 Ok(())
             });
         }

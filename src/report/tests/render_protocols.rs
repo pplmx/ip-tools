@@ -155,6 +155,10 @@ fn render_http_covers_success_redirect_and_failure() {
         "http report must show the cert: {out}"
     );
     assert!(
+        out.contains("cipher: TLS_AES_128_GCM_SHA256"),
+        "http report must show the negotiated cipher: {out}"
+    );
+    assert!(
         out.contains("covers example.com: yes"),
         "http report must show a covers verdict: {out}"
     );

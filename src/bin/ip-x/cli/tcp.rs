@@ -1,5 +1,5 @@
 use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row};
-use super::{ProbeFlowConfig, run_probe_flow};
+use super::{CsvRow, ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::model::TcpObservation;
 use ip_x::report::render_tcp;
@@ -33,34 +33,36 @@ pub(super) async fn run_tcp(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await
 }
 
-fn render_tcp_csv(per_target: &[(String, Vec<TcpObservation>)], unresolved: &[(String, String)]) -> String {
+fn render_tcp_csv(rows: &[CsvRow<'_, TcpObservation>]) -> String {
     let mut out = String::from("host,destination,success,latency_ms,failure_kind,failure_message,error\n");
-    for (host, results) in per_target {
-        for o in results {
-            out.push_str(&csv_field(host));
-            out.push(',');
-            out.push_str(&csv_field(&o.destination.to_string()));
-            out.push(',');
-            out.push(if o.success { '1' } else { '0' });
-            out.push(',');
-            out.push_str(&csv_field(&opt_u64(o.latency_ms)));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
-            out.push(',');
-            out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
-            push_csv_error(&mut out, None);
-            out.push('\n');
+    for row in rows {
+        match row {
+            CsvRow::Target { target: host, results } => {
+                for o in *results {
+                    out.push_str(&csv_field(host));
+                    out.push(',');
+                    out.push_str(&csv_field(&o.destination.to_string()));
+                    out.push(',');
+                    out.push(if o.success { '1' } else { '0' });
+                    out.push(',');
+                    out.push_str(&csv_field(&opt_u64(o.latency_ms)));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.kind.as_str())));
+                    out.push(',');
+                    out.push_str(&csv_field(o.failure.as_ref().map_or("", |e| e.message.as_str())));
+                    push_csv_error(&mut out, None);
+                    out.push('\n');
+                }
+            }
+            CsvRow::Unresolved { target: host, error } => push_csv_unresolved_row(&mut out, host, 5, error),
         }
-    }
-    for (host, error) in unresolved {
-        push_csv_unresolved_row(&mut out, host, 5, error);
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_tcp_csv;
+    use super::{CsvRow, render_tcp_csv};
     use ip_x::model::{FailureKind, ProbeError, TcpObservation};
 
     #[test]
@@ -75,7 +77,10 @@ mod tests {
                 stage: None,
             }),
         };
-        let out = render_tcp_csv(&[("example.com".into(), vec![obs])], &[]);
+        let out = render_tcp_csv(&[CsvRow::Target {
+            target: "example.com",
+            results: &[obs],
+        }]);
         assert_eq!(
             out.lines().nth(1),
             Some("example.com,192.0.2.1:443,0,,connection_refused,connection refused,")

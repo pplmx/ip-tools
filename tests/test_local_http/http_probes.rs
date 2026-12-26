@@ -223,6 +223,24 @@ async fn http3_default_verification_reports_certificate_failure() {
         "HTTP/3 certificate rejection must be classified as Certificate: {failure:?}"
     );
     assert_eq!(obs.protocol.as_deref(), Some("HTTP/3"));
+    let tls = obs
+        .tls
+        .as_ref()
+        .expect("HTTP/3 certificate failure must retain TLS evidence");
+    assert!(!tls.success, "failed TLS evidence must be marked unsuccessful: {tls:?}");
+    assert_eq!(
+        tls.failure.as_ref().map(|f| f.kind),
+        Some(ip_x::FailureKind::Certificate),
+        "retained TLS evidence must carry the certificate failure: {tls:?}"
+    );
+    let cert = tls
+        .certificate
+        .as_ref()
+        .expect("HTTP/3 validation failure must capture the leaf certificate");
+    assert!(
+        cert.sans.iter().any(|s| s == "localhost"),
+        "captured HTTP/3 certificate must carry the fixture SANs: {cert:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

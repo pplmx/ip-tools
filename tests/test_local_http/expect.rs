@@ -275,7 +275,7 @@ async fn http1_205_without_content_length_is_bodyless() {
         tokio::time::sleep(Duration::from_secs(2)).await;
     });
     let obs = tokio::time::timeout(
-        Duration::from_millis(900),
+        Duration::from_secs(2),
         http_probe(addr, http_plain("localhost", "GET", "/", Duration::from_millis(800))),
     )
     .await
@@ -374,7 +374,7 @@ async fn http3_lowercase_head_is_not_treated_as_head() {
 #[tokio::test(flavor = "multi_thread")]
 async fn zero_body_cap_skips_body_and_preserves_output_capture() {
     let fixture = FixtureServer::start().await;
-    let dir = std::env::temp_dir().join(format!("ip-x-zero-cap-{}", std::process::id()));
+    let dir = temp_path("ip-x-zero-cap", "");
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let out_path = dir.join("capture.bin");
     std::fs::write(&out_path, b"PREVIOUS CAPTURE").expect("seed capture");

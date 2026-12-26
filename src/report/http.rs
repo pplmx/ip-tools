@@ -88,6 +88,9 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             if let Some(version) = &tls.version {
                 let _ = writeln!(out, "    TLS: {}", escape_control_chars(version));
             }
+            if let Some(cipher) = &tls.cipher {
+                let _ = writeln!(out, "    cipher: {}", escape_control_chars(cipher));
+            }
             if let Some(alpn) = &tls.alpn {
                 let _ = writeln!(out, "    ALPN: {}", escape_control_chars(alpn));
             }
