@@ -3,6 +3,7 @@
 
 # Tool caches
 .rumdl_cache/
+api-baseline.txt.tmp
 
 # Local editor / OS files
 .DS_Store

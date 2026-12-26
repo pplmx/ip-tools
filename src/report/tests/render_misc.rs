@@ -315,6 +315,7 @@ fn render_cert_annotates_expiry_lifetime() {
         not_before_utc: Some("2026-01-01T00:00:00Z".into()),
         not_after_utc: Some(days_out_rfc3339(days)),
         sans: Vec::new(),
+        ip_sans: Vec::new(),
     };
     let far = render_cert(Style::plain(), &cert(400));
     assert!(!far.contains("expires in"), "far expiry has no annotation: {far}");
@@ -331,6 +332,7 @@ fn render_cert_annotates_expiry_lifetime() {
         not_before_utc: Some(rfc3339_relative(3600)),
         not_after_utc: None,
         sans: Vec::new(),
+        ip_sans: Vec::new(),
     };
     let future = render_cert(Style::plain(), &not_yet_valid);
     assert!(
@@ -357,6 +359,7 @@ fn render_cert_reads_a_passed_same_day_expiry_as_expired() {
         not_before_utc: None,
         not_after_utc: Some(rfc3339_relative(-3600)),
         sans: Vec::new(),
+        ip_sans: Vec::new(),
     };
     let plain = render_cert(Style::plain(), &cert);
     assert!(
@@ -379,6 +382,7 @@ fn render_cert_shows_subject_alternative_names() {
         not_before_utc: None,
         not_after_utc: None,
         sans: vec!["example.com".into(), "127.0.0.1".into()],
+        ip_sans: vec!["127.0.0.1".into()],
     };
     let out = render_cert(Style::plain(), &with_sans);
     assert!(
@@ -392,6 +396,7 @@ fn render_cert_shows_subject_alternative_names() {
         not_before_utc: None,
         not_after_utc: None,
         sans: Vec::new(),
+        ip_sans: Vec::new(),
     };
     assert_eq!(render_cert(Style::plain(), &none), "CN=x issued by CN=y");
 }
@@ -421,6 +426,26 @@ fn cert_covers_hostname_matches_rfc6125_semantics() {
 }
 
 #[test]
+fn certificate_summary_coverage_keeps_san_types_distinct() {
+    let mut summary = CertificateSummary {
+        subject: "CN=example.com".into(),
+        issuer: "CN=CA".into(),
+        not_before_utc: None,
+        not_after_utc: None,
+        sans: vec!["127.0.0.1".into(), "example.com".into()],
+        ip_sans: Vec::new(),
+    };
+    assert!(
+        !summary.covers_hostname("127.0.0.1"),
+        "a DNS SAN that looks like an IP literal must not cover an IP SNI"
+    );
+    assert!(summary.covers_hostname("example.com"));
+    summary.ip_sans.push("127.0.0.1".into());
+    assert!(summary.covers_hostname("127.0.0.1"));
+    assert!(summary.covers_hostname("[127.0.0.1]"));
+}
+
+#[test]
 fn cert_covers_hostname_matches_bracketed_ipv6_literal_sni() {
     let sans = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert!(cert_covers_hostname("[2001:db8::1]", &sans(&["2001:db8::1"])));
@@ -444,6 +469,7 @@ fn render_tls_failure_keeps_captured_certificate_evidence() {
             not_before_utc: None,
             not_after_utc: None,
             sans: vec!["other.example".into()],
+            ip_sans: Vec::new(),
         }),
         latency_ms: None,
         failure: Some(ProbeError {
@@ -480,6 +506,7 @@ fn render_tls_reports_cert_hostname_coverage_verdict() {
             not_before_utc: None,
             not_after_utc: None,
             sans: vec!["example.com".into(), "127.0.0.1".into()],
+            ip_sans: vec!["127.0.0.1".into()],
         }),
         latency_ms: Some(7),
         failure: None,

@@ -64,6 +64,7 @@ fn render_tls_covers_success_and_failure() {
             not_before_utc: None,
             not_after_utc: None,
             sans: Vec::new(),
+            ip_sans: Vec::new(),
         },
     );
     assert_eq!(no_validity, "CN=x issued by CN=y");

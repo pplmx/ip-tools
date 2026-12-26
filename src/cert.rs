@@ -4,13 +4,12 @@
 pub const CERT_EXPIRY_WINDOW_DAYS: i64 = 30;
 
 /// Whether any SAN covers the presented hostname/SNI (RFC 6125-style).
+///
+/// This compatibility helper accepts a combined DNS/IP SAN list. Prefer
+/// [`crate::model::CertificateSummary::covers_hostname`] when the SAN types are
+/// available so a DNS SAN that looks like an IP literal cannot match an IP SNI.
 #[must_use]
 pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
-    // An IPv6-literal SNI keeps its brackets (`Target::parse("[2001:db8::1]", _)`
-    // stores the host as `[2001:db8::1]`), which fails to parse as an address.
-    // Strip them so the presented name matches the bare IP SAN. A trailing root
-    // dot is equivalent for a DNS name (`example.com.`), so normalize it on
-    // both sides of the match.
     let sni = crate::target::strip_host_brackets(sni);
     let sni = sni.strip_suffix('.').unwrap_or(sni);
     if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
@@ -19,6 +18,29 @@ pub fn cert_covers_hostname(sni: &str, sans: &[String]) -> bool {
             san.parse::<std::net::IpAddr>().ok() == Some(ip)
         });
     }
+    cert_covers_dns_hostname(sni, sans)
+}
+
+/// Whether any typed SAN covers the presented hostname/SNI (RFC 6125-style).
+#[must_use]
+pub fn cert_covers_hostname_typed(sni: &str, sans: &[String], ip_sans: &[String]) -> bool {
+    // An IPv6-literal SNI keeps its brackets (`Target::parse("[2001:db8::1]", _)`
+    // stores the host as `[2001:db8::1]`), which fails to parse as an address.
+    // Strip them so the presented name matches the bare IP SAN. A trailing root
+    // dot is equivalent for a DNS name (`example.com.`), so normalize it on
+    // both sides of the match.
+    let sni = crate::target::strip_host_brackets(sni);
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
+    if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
+        return ip_sans.iter().any(|san| {
+            let san = san.strip_suffix('.').unwrap_or(san);
+            san.parse::<std::net::IpAddr>().ok() == Some(ip)
+        });
+    }
+    cert_covers_dns_hostname(sni, sans)
+}
+
+fn cert_covers_dns_hostname(sni: &str, sans: &[String]) -> bool {
     let sni_lower = sni.to_ascii_lowercase();
     sans.iter().any(|san| {
         let san = san.strip_suffix('.').unwrap_or(san);

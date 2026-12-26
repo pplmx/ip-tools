@@ -1,5 +1,6 @@
 use super::output::{JsonEnvelope, csv_field, print_json, print_stdout};
 use super::parallel::{note_concurrency_cap, parallel_map, parallel_map_with_limit, shared_semaphore};
+use super::resolve::dedup_preserving_order;
 use clap::ArgMatches;
 use ip_x::diagnostics::{DiagnosticInput, diagnose};
 use ip_x::dns::DnsClient;
@@ -47,6 +48,13 @@ impl FamilyScope {
             Self::V4 => addr.is_ipv4(),
             Self::V6 => addr.is_ipv6(),
         }
+    }
+
+    const fn keeps_record(self, record_type: DnsRecordType) -> bool {
+        !matches!(
+            (self, record_type),
+            (Self::V4, DnsRecordType::Aaaa) | (Self::V6, DnsRecordType::A)
+        )
     }
 }
 
@@ -106,14 +114,18 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     };
-    let doh_endpoints: Arc<[String]> = sub_m
-        .get_many::<String>("doh")
-        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
-        .into();
-    let dot_eps: Arc<[String]> = sub_m
-        .get_many::<String>("dot")
-        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
-        .into();
+    let doh_endpoints: Arc<[String]> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("doh")
+            .map_or_default(std::iter::Iterator::cloned),
+    )
+    .into();
+    let dot_eps: Arc<[String]> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("dot")
+            .map_or_default(std::iter::Iterator::cloned),
+    )
+    .into();
     if !reverse
         && (!custom_servers.is_empty() || !doh_endpoints.is_empty() || !dot_eps.is_empty())
         && targets
@@ -127,7 +139,8 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let progress = Arc::new(super::Progress::new(targets.len(), sub_m.get_flag("no-color")));
     let progress_for_tasks = progress.clone();
     let probe_limit = shared_semaphore(concurrency);
-    let dns_client = Arc::new(DnsClient::new(&custom_servers, timeout, 1));
+    let resolver_limit = shared_semaphore(concurrency);
+    let dns_client = Arc::new(DnsClient::new(&custom_servers, timeout, 1).with_resolver_limit(resolver_limit));
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
     let mut indexed: Vec<(usize, DiagnoseReport)> =
         parallel_map(targets_with_index, concurrency, move |(idx, target)| {
@@ -339,6 +352,7 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
         } else {
             let details: Vec<String> = dns_obs
                 .iter()
+                .filter(|observation| family.keeps_record(observation.record_type))
                 .filter_map(|observation| {
                     observation.error.as_ref().map(|error| {
                         format!(
@@ -363,9 +377,14 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
         let diagnoses: Vec<Diagnosis> = if resolved_any {
             Vec::new()
         } else {
+            let diagnostic_dns: Vec<DnsObservation> = dns_obs
+                .iter()
+                .filter(|observation| family.keeps_record(observation.record_type))
+                .cloned()
+                .collect();
             let input = DiagnosticInput {
                 hostname: &target.host,
-                dns: &dns_obs,
+                dns: &diagnostic_dns,
                 tcp: &[],
                 tls: &[],
                 http: &[],
@@ -505,9 +524,14 @@ async fn diagnose_one(request: DiagnoseRequest<'_>) -> DiagnoseReport {
         .collect();
     probe_obs.sort_by_key(|o| o.destination);
 
+    let diagnostic_dns: Vec<DnsObservation> = dns_obs
+        .iter()
+        .filter(|observation| family.keeps_record(observation.record_type))
+        .cloned()
+        .collect();
     let input = DiagnosticInput {
         hostname: &target.host,
-        dns: &dns_obs,
+        dns: &diagnostic_dns,
         tcp: &tcp_obs,
         tls: &tls_obs,
         http: &http_obs,

@@ -1,6 +1,7 @@
 use super::output::{JsonEnvelope, csv_field, failure_counts_csv, print_json, print_stdout, push_latency_csv};
 use super::parallel::{note_concurrency_cap, parallel_map};
 use super::parse_custom_servers;
+use super::resolve::dedup_preserving_order;
 use clap::ArgMatches;
 use ip_x::dns::{DnsClient, aggregate_repeat};
 use ip_x::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, LatencyStats, ResolverKind};
@@ -26,7 +27,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         );
     }
 
-    let targets = match super::parse_targets(sub_m).await {
+    let targets = match super::parse_targets_with_port(sub_m, 0).await {
         Ok(t) => t,
         Err(e) => return super::usage_error(e),
     };
@@ -34,7 +35,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
         return super::usage_error("no targets to probe (the target list is empty)");
     }
     for t in &targets {
-        if t.port != super::DEFAULT_PORT {
+        if t.port != 0 {
             eprintln!(
                 "Note: ignoring the :{} port of {} (DNS queries a resolver, not the target's port)",
                 t.port, t.host
@@ -49,12 +50,16 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let only_v4 = sub_m.get_flag("ipv4");
     let only_v6 = sub_m.get_flag("ipv6");
     let insecure = sub_m.get_flag("insecure");
-    let doh_endpoints: Vec<String> = sub_m
-        .get_many::<String>("doh")
-        .map_or_default(|vals| vals.cloned().collect());
-    let dot_eps: Vec<String> = sub_m
-        .get_many::<String>("dot")
-        .map_or_default(|vals| vals.cloned().collect());
+    let doh_endpoints: Vec<String> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("doh")
+            .map_or_default(std::iter::Iterator::cloned),
+    );
+    let dot_eps: Vec<String> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("dot")
+            .map_or_default(std::iter::Iterator::cloned),
+    );
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
     note_concurrency_cap(sub_m);
@@ -85,8 +90,31 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
             ));
         }
     }
+    let resolver_limit = super::parallel::shared_semaphore(concurrency);
+    let dns_client = std::sync::Arc::new(DnsClient::new(&custom, timeout, 1).with_resolver_limit(resolver_limit));
     let has_custom_resolvers = !custom.is_empty();
-    let dns_client = std::sync::Arc::new(DnsClient::new(&custom, timeout, 1));
+    let literal_notes: Vec<Vec<String>> = targets
+        .iter()
+        .map(|target| {
+            let mut notes = Vec::new();
+            let literal = strip_host_brackets(&target.host).parse::<IpAddr>().is_ok();
+            let ptr_only = record_types.len() == 1 && record_types[0] == DnsRecordType::Ptr;
+            if literal && !ptr_only {
+                if has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty() {
+                    notes.push(
+                        "--server/--doh/--dot are ignored for an IP-literal forward lookup (the address is reported directly, nothing is resolved); use --record-type PTR <ip> to query a resolver for the reverse zone"
+                            .to_string(),
+                    );
+                }
+                if count > 1 {
+                    notes.push(format!(
+                        "--count {count} is ignored for an IP-literal target (no repeat aggregation applies); use --record-type PTR <ip> to repeat a reverse lookup"
+                    ));
+                }
+            }
+            notes
+        })
+        .collect();
 
     let progress = std::sync::Arc::new(super::Progress::new(targets.len(), sub_m.get_flag("no-color")));
     let progress_for_tasks = progress.clone();
@@ -102,7 +130,6 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
                 target: &target,
                 record_types: &record_types,
                 client: &dns_client,
-                has_custom_resolvers,
                 doh_endpoints: &doh_endpoints,
                 dot_eps: &dot_eps,
                 count,
@@ -117,6 +144,11 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     .await;
     progress.finish();
     indexed.sort_by_key(|(idx, _)| *idx);
+    for notes in &literal_notes {
+        for note in notes {
+            eprintln!("Note: {note}");
+        }
+    }
     let outputs: Vec<DnsTarget> = indexed.into_iter().map(|(_, o)| o).collect();
 
     let out_ok = if csv {
@@ -228,7 +260,6 @@ struct ResolveRequest<'a> {
     target: &'a Target,
     record_types: &'a [DnsRecordType],
     client: &'a std::sync::Arc<DnsClient>,
-    has_custom_resolvers: bool,
     doh_endpoints: &'a [String],
     dot_eps: &'a [String],
     count: usize,
@@ -242,7 +273,6 @@ async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
         target,
         record_types,
         client,
-        has_custom_resolvers,
         doh_endpoints,
         dot_eps,
         count,
@@ -292,16 +322,6 @@ async fn resolve_target(request: ResolveRequest<'_>) -> DnsTarget {
                 host: target.host.clone(),
                 observations,
             };
-        }
-        if has_custom_resolvers || !doh_endpoints.is_empty() || !dot_eps.is_empty() {
-            eprintln!(
-                "Note: --server/--doh/--dot are ignored for an IP-literal forward lookup (the address is reported directly, nothing is resolved); use --record-type PTR <ip> to query a resolver for the reverse zone"
-            );
-        }
-        if count > 1 {
-            eprintln!(
-                "Note: --count {count} is ignored for an IP-literal target (no repeat aggregation applies); use --record-type PTR <ip> to repeat a reverse lookup"
-            );
         }
         return DnsTarget::Single {
             host: target.host.clone(),

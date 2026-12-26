@@ -39,6 +39,38 @@ fn probe_command_resolves_through_doh_fixture_endpoint() {
 }
 
 #[test]
+fn dns_cli_doh_hostname_endpoint_works_at_concurrency_one() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let fixture = rt.block_on(FixtureServer::start());
+    let doh = format!("https://localhost:{}/dns-query", fixture.tcp_addr().port());
+    let out = Command::cargo_bin("ip-x")
+        .expect("ip-x binary")
+        .args([
+            "dns",
+            "host.example",
+            "--doh",
+            &doh,
+            "--insecure",
+            "--concurrency",
+            "1",
+            "--timeout",
+            "1500",
+        ])
+        .output()
+        .expect("run dns --doh --concurrency 1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "dns --doh must exit 0: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("192.0.2.77"),
+        "the DoH hostname endpoint must resolve and answer at concurrency 1: {stdout}\n{stderr}"
+    );
+}
+
+#[test]
 fn probe_command_resolves_through_dot_fixture_endpoint() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

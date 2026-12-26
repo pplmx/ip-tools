@@ -14,6 +14,7 @@ impl ip_x::dns::DnsClient
 pub fn ip_x::dns::DnsClient::new(&[core::net::socket_addr::SocketAddr], core::time::Duration, usize) -> Self
 pub async fn ip_x::dns::DnsClient::resolve(&self, &str, ip_x::model::dns::DnsRecordType) -> alloc::vec::Vec<ip_x::model::dns::DnsObservation>
 pub async fn ip_x::dns::DnsClient::resolve_repeat(&self, &str, ip_x::model::dns::DnsRecordType, usize) -> alloc::vec::Vec<ip_x::model::dns::DnsRepeatResult>
+pub fn ip_x::dns::DnsClient::with_resolver_limit(self, alloc::rcs::arc::Arc<tokio::sync::semaphore::Semaphore>) -> Self
 pub fn ip_x::dns::aggregate_repeat(&[ip_x::model::dns::DnsObservation], ip_x::model::dns::DnsRecordType, usize) -> ip_x::model::dns::DnsRepeatResult
 pub async fn ip_x::dns::doh_query(&str, &str, ip_x::model::dns::DnsRecordType, core::time::Duration, bool) -> ip_x::model::dns::DnsObservation
 pub async fn ip_x::dns::doh_query_with_client(&str, &str, ip_x::model::dns::DnsRecordType, core::time::Duration, bool, &ip_x::dns::DnsClient) -> ip_x::model::dns::DnsObservation
@@ -239,11 +240,14 @@ pub ip_x::model::tcp::TcpObservation::latency_ms: core::option::Option<u64>
 pub ip_x::model::tcp::TcpObservation::success: bool
 pub mod ip_x::model::tls
 pub struct ip_x::model::tls::CertificateSummary
+pub ip_x::model::tls::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::issuer: alloc::string::String
 pub ip_x::model::tls::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::subject: alloc::string::String
+impl ip_x::model::tls::CertificateSummary
+pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool
 pub struct ip_x::model::tls::TlsObservation
 pub ip_x::model::tls::TlsObservation::alpn: core::option::Option<alloc::string::String>
 pub ip_x::model::tls::TlsObservation::certificate: core::option::Option<ip_x::model::tls::CertificateSummary>
@@ -337,9 +341,6 @@ impl ip_x::model::FailureKind
 pub const fn ip_x::model::FailureKind::as_str(self) -> &'static str
 impl core::fmt::Display for ip_x::model::FailureKind
 pub fn ip_x::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum ip_x::model::IpVersion
-pub ip_x::model::IpVersion::V4
-pub ip_x::model::IpVersion::V6
 pub enum ip_x::model::ProbeStage
 pub ip_x::model::ProbeStage::Dns
 pub ip_x::model::ProbeStage::Http
@@ -364,11 +365,14 @@ pub ip_x::model::Severity::Medium
 impl ip_x::model::diagnosis::Severity
 pub const fn ip_x::model::diagnosis::Severity::as_str(self) -> &'static str
 pub struct ip_x::model::CertificateSummary
+pub ip_x::model::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::model::CertificateSummary::issuer: alloc::string::String
 pub ip_x::model::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::model::CertificateSummary::subject: alloc::string::String
+impl ip_x::model::tls::CertificateSummary
+pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool
 pub struct ip_x::model::Diagnosis
 pub ip_x::model::Diagnosis::category: ip_x::model::diagnosis::DiagnosticCategory
 pub ip_x::model::Diagnosis::confidence: ip_x::model::diagnosis::Confidence
@@ -476,6 +480,7 @@ pub async fn ip_x::probe::tcp_repeat(core::net::socket_addr::SocketAddr, usize, 
 pub async fn ip_x::probe::tls_repeat(core::net::socket_addr::SocketAddr, ip_x::tls::TlsProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
 pub mod ip_x::report
 pub fn ip_x::report::cert_covers_hostname(&str, &[alloc::string::String]) -> bool
+pub fn ip_x::report::curated_response_header(&str) -> bool
 pub fn ip_x::report::render_diagnoses(&ip_x::style::Style, &[ip_x::model::diagnosis::Diagnosis]) -> alloc::string::String
 pub fn ip_x::report::render_dns(&ip_x::style::Style, &str, &[ip_x::model::dns::DnsObservation]) -> alloc::string::String
 pub fn ip_x::report::render_dns_repeat(&ip_x::style::Style, &str, &[ip_x::model::dns::DnsRepeatResult]) -> alloc::string::String
@@ -504,6 +509,9 @@ pub ip_x::route::RouteHopStats::ttl: u8
 pub struct ip_x::route::RouteRepeat
 pub ip_x::route::RouteRepeat::hops: alloc::vec::Vec<ip_x::route::RouteHopStats>
 pub ip_x::route::RouteRepeat::runs: usize
+pub struct ip_x::route::RouteRepeatCoverage
+pub ip_x::route::RouteRepeatCoverage::runs_reaching_target: usize
+pub ip_x::route::RouteRepeatCoverage::runs_with_lost_hops: usize
 pub struct ip_x::route::TracerouteConfig
 pub ip_x::route::TracerouteConfig::max_hops: u8
 pub ip_x::route::TracerouteConfig::probes_per_hop: u8
@@ -513,6 +521,7 @@ pub fn ip_x::route::TracerouteConfig::default() -> Self
 pub fn ip_x::route::aggregate_runs(&[alloc::vec::Vec<ip_x::route::RouteHop>]) -> ip_x::route::RouteRepeat
 pub fn ip_x::route::traceroute(core::net::ip_addr::IpAddr, &ip_x::route::TracerouteConfig) -> core::result::Result<alloc::vec::Vec<ip_x::route::RouteHop>, alloc::string::String>
 pub fn ip_x::route::traceroute_repeat(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<ip_x::route::RouteRepeat, alloc::string::String>
+pub fn ip_x::route::traceroute_repeat_with_coverage(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<(ip_x::route::RouteRepeat, ip_x::route::RouteRepeatCoverage), alloc::string::String>
 pub mod ip_x::style
 pub struct ip_x::style::Style
 impl ip_x::style::Style
@@ -532,6 +541,18 @@ pub fn ip_x::target::Target::parse(&str, u16) -> core::result::Result<Self, ip_x
 pub fn ip_x::target::strip_host_brackets(&str) -> &str
 pub mod ip_x::tcp
 pub async fn ip_x::tcp::probe(core::net::socket_addr::SocketAddr, core::time::Duration) -> ip_x::model::tcp::TcpObservation
+pub mod ip_x::test_support
+pub struct ip_x::test_support::FixtureServer
+pub ip_x::test_support::FixtureServer::roots: rustls::webpki::anchors::RootCertStore
+impl ip_x::test_support::FixtureServer
+pub const fn ip_x::test_support::FixtureServer::dot_addr(&self) -> core::net::socket_addr::SocketAddr
+pub const fn ip_x::test_support::FixtureServer::plain_addr(&self) -> core::net::socket_addr::SocketAddr
+pub const fn ip_x::test_support::FixtureServer::stalled_quic_addr(&self) -> core::net::socket_addr::SocketAddr
+pub async fn ip_x::test_support::FixtureServer::start() -> Self
+pub const fn ip_x::test_support::FixtureServer::tcp_addr(&self) -> core::net::socket_addr::SocketAddr
+pub const fn ip_x::test_support::FixtureServer::udp_addr(&self) -> core::net::socket_addr::SocketAddr
+impl core::ops::drop::Drop for ip_x::test_support::FixtureServer
+pub fn ip_x::test_support::FixtureServer::drop(&mut self)
 pub mod ip_x::text
 pub fn ip_x::text::escape_control_chars(&str) -> alloc::string::String
 pub const fn ip_x::text::is_unsafe_format_char(char) -> bool
@@ -644,9 +665,6 @@ impl ip_x::model::FailureKind
 pub const fn ip_x::model::FailureKind::as_str(self) -> &'static str
 impl core::fmt::Display for ip_x::model::FailureKind
 pub fn ip_x::model::FailureKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub enum ip_x::IpVersion
-pub ip_x::IpVersion::V4
-pub ip_x::IpVersion::V6
 pub enum ip_x::IpXError
 pub ip_x::IpXError::ListInterfaces(local_ip_address::error::Error)
 pub ip_x::IpXError::LocalIp(local_ip_address::error::Error)
@@ -682,11 +700,14 @@ pub ip_x::TlsTrust::CustomRoots(&'a rustls::webpki::anchors::RootCertStore)
 pub ip_x::TlsTrust::Insecure
 pub ip_x::TlsTrust::SystemRoots
 pub struct ip_x::CertificateSummary
+pub ip_x::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::CertificateSummary::issuer: alloc::string::String
 pub ip_x::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
 pub ip_x::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::CertificateSummary::subject: alloc::string::String
+impl ip_x::model::tls::CertificateSummary
+pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool
 pub struct ip_x::Diagnosis
 pub ip_x::Diagnosis::category: ip_x::model::diagnosis::DiagnosticCategory
 pub ip_x::Diagnosis::confidence: ip_x::model::diagnosis::Confidence
@@ -812,6 +833,9 @@ pub ip_x::RouteHopStats::ttl: u8
 pub struct ip_x::RouteRepeat
 pub ip_x::RouteRepeat::hops: alloc::vec::Vec<ip_x::route::RouteHopStats>
 pub ip_x::RouteRepeat::runs: usize
+pub struct ip_x::RouteRepeatCoverage
+pub ip_x::RouteRepeatCoverage::runs_reaching_target: usize
+pub ip_x::RouteRepeatCoverage::runs_with_lost_hops: usize
 pub struct ip_x::StatusCount
 pub ip_x::StatusCount::count: usize
 pub ip_x::StatusCount::status: u16
@@ -851,3 +875,4 @@ pub fn ip_x::get_local_ip() -> core::result::Result<core::net::ip_addr::IpAddr, 
 pub fn ip_x::list_net_ifs() -> core::result::Result<alloc::vec::Vec<(alloc::string::String, core::net::ip_addr::IpAddr)>, ip_x::IpXError>
 pub fn ip_x::traceroute(core::net::ip_addr::IpAddr, &ip_x::route::TracerouteConfig) -> core::result::Result<alloc::vec::Vec<ip_x::route::RouteHop>, alloc::string::String>
 pub fn ip_x::traceroute_repeat(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<ip_x::route::RouteRepeat, alloc::string::String>
+pub fn ip_x::traceroute_repeat_with_coverage(core::net::ip_addr::IpAddr, ip_x::route::TracerouteConfig, usize) -> core::result::Result<(ip_x::route::RouteRepeat, ip_x::route::RouteRepeatCoverage), alloc::string::String>

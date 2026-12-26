@@ -114,6 +114,68 @@ fn all_fail_repeat_without_single_shot_is_unknown_not_healthy() {
 }
 
 #[test]
+fn unclassified_failure_is_reported_alongside_a_specific_diagnosis() {
+    let tcp = [tp("192.0.2.1:443", true)];
+    let http = [
+        http_obs("192.0.2.1:443", "HTTP/1.1", Some(500), None),
+        http_obs(
+            "192.0.2.1:443",
+            "HTTP/3",
+            None,
+            Some(ProbeError {
+                kind: FailureKind::Other,
+                message: "could not bind QUIC endpoint".into(),
+                stage: None,
+            }),
+        ),
+    ];
+    let out = diagnose(&input(&[], &tcp, &[], &http, &[]));
+    assert!(
+        out.iter().any(|d| d.rule == "http_layer_failure"),
+        "HTTP 500 should still produce its specific diagnosis: {out:?}"
+    );
+    let unknown = out
+        .iter()
+        .find(|d| d.rule == "unknown_unclassified_failure")
+        .expect("the uncovered HTTP/3 failure must not be dropped");
+    let details = unknown
+        .evidence
+        .iter()
+        .map(|e| e.detail.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(
+        details.contains("HTTP/3") && details.contains("192.0.2.1:443") && details.contains("other"),
+        "unclassified evidence must name the uncovered failure: {details}"
+    );
+    assert!(
+        !details.contains("HTTP/1.1"),
+        "the covered HTTP 500 failure must not be duplicated as unclassified: {details}"
+    );
+}
+
+#[test]
+fn ptr_only_dns_observation_does_not_raise_healthy_confidence() {
+    let dns = [DnsObservation {
+        hostname: "example.com".into(),
+        resolver: ResolverKind::System,
+        record_type: DnsRecordType::Ptr,
+        records: vec![DnsRecord::Ptr("host.example.com".into())],
+        ttl: Some(60),
+        latency_ms: Some(5),
+        error: None,
+    }];
+    let tcp = [tp("192.0.2.1:443", true)];
+    let out = diagnose(&input(&dns, &tcp, &[], &[], &[]));
+    let healthy = out.iter().find(|d| d.rule == "healthy").expect("healthy diagnosis");
+    assert_eq!(
+        healthy.confidence,
+        Confidence::Low,
+        "an optional PTR lookup must not count as a second healthy protocol layer: {out:?}"
+    );
+}
+
+#[test]
 fn address_family_causes_name_the_failing_family() {
     let tcp = [
         TcpObservation {

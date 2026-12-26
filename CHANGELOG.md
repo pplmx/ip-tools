@@ -3,6 +3,53 @@
 All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- `CertificateSummary::covers_hostname` keeps DNS and IP SANs distinct;
+  `curated_response_header` is shared by human and CSV reports;
+  `RouteRepeatCoverage` and `traceroute_repeat_with_coverage` expose per-run
+  strict-mode route coverage; `DnsClient::with_resolver_limit` bounds resolver
+  concurrency.
+
+### Changed
+
+- CLI target/header input limits apply cumulatively across inline, file, and
+  stdin sources; positional targets are never treated as comments; duplicate
+  `--doh`/`--dot` endpoints are ignored in first-seen order; resolver work is
+  bounded by `--concurrency`; stderr writes tolerate closed pipes.
+- `--ipv4`/`--ipv6` suppress out-of-scope A/AAAA resolver failures in probe
+  warnings and diagnose verdicts while diagnose JSON keeps raw observations;
+  progress finishes before warnings and per-target notes stay in input order.
+- DNS custom resolvers honor RFC 6761 special-use names, support root queries,
+  keep the full UDP timeout with a hedged TCP fallback, accept search-domain
+  NODATA without mistaking NXDOMAIN for NODATA, and validate CNAME chains in
+  linear time with deterministic resolver error ordering.
+- HTTP/2 disables push and limits concurrent streams and response headers;
+  HTTP/3 limits response field sections, disables QUIC's idle timeout, and
+  tolerates zero-length DATA frames without truncating bodies; all HTTP
+  versions reject non-zero `Content-Length` on 204/205 responses.
+- `--output-body` rejects directories, symlinks, and special files and
+  preserves existing regular-file permissions; unclassified diagnose failures
+  are reported alongside specific diagnoses; PTR-only evidence no longer
+  raises Healthy confidence.
+- Route repeat `--strict` requires clean runs and target reachability in every
+  run, JSON `reached` reflects all runs, zero traceroute config values are
+  rejected, and route aggregate deduplication is linear. Curated
+  response-header matching is shared by reports and CSVs.
+
+### Fixed
+
+- HTTP/3 CLI concurrency no longer deadlocks while resolving hostname DoH/DoT
+  endpoints.
+- Release-asset rebuilds normalize `refs/tags/` before naming and uploading
+  assets; manual crate publishing verifies the input points at a real tag and
+  omits registry credentials from dry runs; public-API gates cover all
+  features; release binaries are architecture-checked where available.
+- README and contributor docs document the revised CLI, HTTP, DNS, diagnose,
+  and route contracts; `AGENTS.md` records the actual release-asset inputs.
+
 ## [0.4.0] - 2026-12-26
 
 ### Changed

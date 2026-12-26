@@ -41,17 +41,27 @@ flags.
   delimiters (`/`, `?`, `#`, `%`, `\`) are rejected (`--path` carries the HTTP
   request target); `%` rejection also means scoped IPv6 zone IDs are not
   supported. Default port is `443` (`80` with `--plain`). Multi-target
-  commands accept `@file` and `-` (stdin); target input is bounded to 1 MiB and
-  10,000 targets, header input to 256 KiB and 1,024 headers, and only one
-  input source may read stdin. `--ipv4`/`--ipv6` restrict the address family.
+  commands accept `@file` and `-` (stdin); blank lines and `#` comments are
+  skipped only in those file/stdin inputs, while positional arguments are
+  always parsed as targets (an empty or `#` target is rejected). Target input
+  (inline plus file/stdin) is cumulatively bounded to 1 MiB and 10,000
+  targets; header input is cumulatively bounded to 256 KiB and 1,024 headers,
+  and only one input source may read stdin. `--ipv4`/`--ipv6` restrict the
+  address family; out-of-scope A/AAAA resolver failures do not produce probe
+  warnings/errors or diagnose verdicts (diagnose JSON retains raw DNS
+  observations).
 - Resolvers: `--server IP[:PORT]`, `--doh URL`, and `--dot HOST[:PORT]` are
-  repeatable; answers are merged, deduplicated, and probed per address.
-  DoH/DoT endpoint hostnames are resolved through the configured resolvers
-  (system plus `--server`). `--insecure` skips certificate validation for
-  encrypted resolvers and probes.
+  repeatable and deduplicated in first-seen order; answers are merged,
+  deduplicated, and probed per address. DoH/DoT endpoint hostnames are resolved
+  through the configured resolvers (system plus `--server`); resolver work,
+  including DoH/DoT endpoint resolution and queries, is bounded by
+  `--concurrency`. `--insecure` skips certificate validation for encrypted
+  resolvers and probes.
 - Time/concurrency: `--timeout` is milliseconds (`5000` default; `1000` for
-  `route`); `--concurrency` caps parallel work (`256` max; `32` default for
-  probes, `1` for `dns` sweeps). TLS probes support `--tls-version 1.2|1.3|auto`.
+  `route`); `--concurrency` caps parallel work and resolver fan-out (`256`
+  max; `32` default for probes, `1` for `dns` sweeps). TLS probes support
+  `--tls-version 1.2|1.3|auto`. Progress output is finished before warnings
+  and errors, and stderr writes tolerate a closed pipe.
 - Output: human by default; `--json` and `--csv` are mutually exclusive.
   Colors and progress are TTY-only and disabled by `--no-color`/`NO_COLOR=1`.
 - JSON: every document is an object with `"schema_version": 1`. Sweep
@@ -61,12 +71,14 @@ flags.
   are report objects whose diagnoses carry `rule`, `category`, and `confidence`
   (unresolved targets carry an `error`), `route` entries add `mode`
   (`single`/`repeat`), `reached`, and optional `error`, and `get`/`list` emit
-  `ip`/`interfaces`. Runtime failures for `route`/`get`/`list` with `--json`
-  emit a schema-v1 object with an `error` field. CSV uses RFC 4180 escaping and
+  `ip`/`interfaces`. Runtime failures for `route` with `--json` emit a
+  schema-v1 `targets[]` entry carrying `error`; `get`/`list` emit a top-level
+  `error` field. CSV uses RFC 4180 escaping and
   snake_case failure fields; probe-family and `route` CSVs include a trailing
   `error` column (probe-family rows exist for each unresolved target; `route`
   emits an empty-hop error row on runtime/resolution failure), and `diagnose`
-  CSV carries `rule`, `possible_causes`, and `error`.
+  CSV carries `rule`, `possible_causes`, and `error`, with one row per
+  diagnosis or a single host-plus-error row when there are no diagnosis rows.
 - Exit codes: `0` completed and gates passed; `1` runtime or gate failure; `2`
   invalid invocation. A completed probe with connection failures exits `0`
   unless a gate is requested.
@@ -92,8 +104,13 @@ ip-x route example.com --count 5
   split-horizon system misses answered by an explicit resolver. DNS names are
   rendered consistently for system/custom and DoH/DoT paths, including root
   `"."`; TXT JSON values are plain text while human/CSV display quotes them.
-  DoH/DoT endpoint hostnames resolve through the configured resolvers, racing
-  resolvers so a silent one cannot consume the whole budget, and cached briefly.
+  Explicit `--server` resolvers are queried for RFC 6761 special-use names
+  (such as `localhost` and `.invalid`) instead of returning synthetic answers.
+  Custom UDP lookups keep the full timeout and hedge a TCP fallback after half
+  the timeout; CNAME chains are validated in linear time, while search-domain
+  NODATA and NXDOMAIN remain distinct. DoH/DoT endpoint hostnames resolve
+  through the configured resolvers, racing resolvers so a silent one cannot
+  consume the whole budget, and cached briefly.
 - `tls` reports SNI, version, cipher, ALPN, certificate validity/SAN coverage,
   and expiry. `--sni NAME` connects to the target address while presenting a
   different name.
@@ -103,13 +120,19 @@ ip-x route example.com --count 5
   `--output-body`, and `--max-body-bytes` shape the request/response handling.
   `--max-body-bytes 0` reads response headers only and marks a body-bearing
   response `body_capped: true`; HTTP/1.1 and HTTP/2 retain a failed TLS
-  observation (including a captured certificate) only when certificate
-  validation fails, not for pre-connect TCP or SNI errors. HTTP/2 and HTTP/3
-  validate response `Content-Length` and report malformed, conflicting,
-  truncated, or overlong bodies as failures. A local `--output-body` write
-  failure is recorded as an I/O failure and exits non-zero. HTTP/3 uses QUIC
-  TLS 1.3 only and reports `cipher` as `null`/empty because quinn does not
-  expose the negotiated cipher suite.
+  observation (including a captured certificate) when the failure is a
+  certificate failure or a leaf certificate was captured, not for pre-connect
+  TCP or SNI errors. HTTP/1.1, HTTP/2, and HTTP/3 validate response
+  `Content-Length`, reject non-zero lengths on 204/205 responses, and report
+  malformed, conflicting, truncated, or overlong bodies as failures. HTTP/2
+  disables push and allows one concurrent stream; HTTP/2 and HTTP/3 cap the
+  response header block at 64 KiB. HTTP/3 uses QUIC TLS 1.3 only, disables
+  QUIC's built-in idle timeout so `--timeout` controls the probe deadline, and
+  reports `cipher` as `null`/empty because quinn does not expose the
+  negotiated cipher suite. `--output-body` atomically replaces an existing
+  regular file (preserving permissions) and rejects directories, symlinks,
+  and special files; local write failures are recorded as I/O failures and
+  exit non-zero.
 - `diagnose` runs DNS, TCP, TLS, HTTP/1.1+2+3, and stability probes (HTTP
   stability repeats honor `--max-body-bytes`). `--strict` fails on any
   non-Healthy verdict; `--fail-on low|medium|high` gates severity; `--plain`
@@ -117,23 +140,30 @@ ip-x route example.com --count 5
   `--reverse` adds PTR evidence; `--count` sizes repeated probes. `--json`
   includes raw observations and structured unresolved-target errors; `--csv`
   emits one row per diagnosis with `rule`, evidence, causes, and an `error`
-  column (or a host plus error row with empty diagnosis columns for unresolved
-  targets). System-resolver split-horizon misses answered by an explicit
-  resolver do not become unclassified anomalies.
+  column (targets with no diagnosis rows emit a host plus error row with empty
+  diagnosis columns). `--ipv4`/`--ipv6` restrict forward DNS diagnostics to
+  the selected family while keeping raw observations in JSON. System-resolver
+  split-horizon misses answered by an explicit resolver do not become
+  unclassified anomalies; failures not covered by a specific rule are
+  reported alongside other verdicts instead of being dropped.
 - `probe` supports `tcp|tls|http|http2|http3`, sequential attempts per address,
   percentile/jitter/TTFB/status distributions, and `--expect-rate` /
   `--expect-status` gates. `--expect-status` requires every attempted exchange
   to complete with the expected status; use `--expect-rate` to tolerate partial
-  failures.
+  failures. When a captured body snippet is capped (`body_capped` or larger
+  than 1 KiB), a missing `--expect-contains` needle is annotated as possibly
+  lying beyond the snippet.
 - `route` is Linux/IPv4 only (target port ignored) and resolves the target via
   the system resolver (it does not accept `--server`/`--doh`/`--dot`). Lost hops
-  are recorded; `--strict` also requires a reply from the destination address,
-  and JSON reports `reached` alongside the normalized target host. A silent hop
+  are recorded; `--strict` requires no lost hop in any run and a reply from the
+  destination address in every run; JSON `reached` is true only when every run
+  reached the destination alongside the normalized target host. A silent hop
   can cost up to `probes-per-hop × timeout` (default 3 × 1 s per hop) and a
   trace has no global deadline, so a full `max-hops` trace (default 30) can
   take up to `max-hops × probes-per-hop × timeout`; `--count` runs traces
   sequentially and must be at least 1, multiplying that bound by the count and
-  aggregating answer rates, routers, RTT bounds, and path changes. Reverse DNS
+  aggregating answer rates, routers, RTT bounds, and path changes; zero
+  `max-hops`, `probes-per-hop`, or timeout values are rejected. Reverse DNS
   for single and repeated hops is best-effort: missing PTR records are silent,
   resolver failures are reported on stderr, lookups are bounded to 1024
   distinct addresses at 32 concurrent queries, and changed paths join
@@ -160,8 +190,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 runs the full gate. Tests use local in-process fixtures (`test-server` feature)
 and need no external service; a few resolver/route tests also exercise the host
 resolver and TEST-NET addresses, so they assume normal local resolver behavior
-for `.example`/`.invalid` names. See [CONTRIBUTING.md](CONTRIBUTING.md) and
-[AGENTS.md](AGENTS.md) for repository-specific agent rules.
+ for `.example`/`.invalid` names. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+ [AGENTS.md](https://github.com/pplmx/ip-x/blob/main/AGENTS.md) for
+ repository-specific agent rules.
 
 ## License
 

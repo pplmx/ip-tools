@@ -138,16 +138,6 @@ impl std::fmt::Display for FailureKind {
     }
 }
 
-/// Version of the IP protocol an endpoint uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IpVersion {
-    /// IPv4.
-    V4,
-    /// IPv6.
-    V6,
-}
-
 #[cfg(test)]
 mod tests {
     use super::FailureKind;

@@ -1,4 +1,3 @@
-use super::DEFAULT_PORT;
 use clap::ArgMatches;
 use ip_x::dns::DnsClient;
 use ip_x::model::{DnsObservation, DnsRecord, DnsRecordType, ResolverKind};
@@ -14,6 +13,11 @@ const MAX_HEADER_COUNT: usize = 1024;
 pub(super) struct ResolvedTarget {
     pub(super) addresses: Vec<IpAddr>,
     pub(super) warnings: Vec<String>,
+}
+
+pub(super) fn dedup_preserving_order(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    values.into_iter().filter(|value| seen.insert(value.clone())).collect()
 }
 
 pub(super) fn record_resolution(
@@ -119,11 +123,13 @@ pub(super) async fn resolve_dns_sources(
     ordered.into_iter().flatten().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_target_with_client(
     host: &str,
     client: &std::sync::Arc<DnsClient>,
     doh_endpoints: &[String],
     dot_eps: &[String],
+    record_types: &[DnsRecordType],
     insecure: bool,
     timeout: Duration,
 ) -> Result<ResolvedTarget, String> {
@@ -145,15 +151,32 @@ pub(super) async fn resolve_target_with_client(
     )
     .await;
     let mut addrs = Vec::new();
+    let mut system_errors = Vec::new();
     let mut explicit: std::collections::BTreeMap<(String, String), (bool, Option<String>)> =
         std::collections::BTreeMap::new();
     for obs in &observations {
+        let in_scope = !matches!(obs.record_type, DnsRecordType::A | DnsRecordType::Aaaa)
+            || record_types.contains(&obs.record_type);
+        if matches!(&obs.resolver, ResolverKind::System)
+            && in_scope
+            && let Some(error) = &obs.error
+        {
+            system_errors.push(format!(
+                "{} ({}): {}",
+                obs.resolver.label(),
+                obs.record_type,
+                error.message
+            ));
+        }
         record_resolution(obs, &mut addrs, &mut explicit);
     }
     let warnings: Vec<String> = explicit
         .into_iter()
         .filter_map(|((label, record_type), (had_success, error))| {
-            (!had_success)
+            let in_scope = record_type
+                .parse::<DnsRecordType>()
+                .is_ok_and(|rt| !matches!(rt, DnsRecordType::A | DnsRecordType::Aaaa) || record_types.contains(&rt));
+            (!had_success && in_scope)
                 .then_some(error)
                 .flatten()
                 .map(|error| format!("resolver {label} failed for {host} ({record_type}): {error}"))
@@ -162,10 +185,12 @@ pub(super) async fn resolve_target_with_client(
     let mut seen = std::collections::HashSet::new();
     addrs.retain(|a| seen.insert(*a));
     if addrs.is_empty() {
-        let detail = if warnings.is_empty() {
+        let mut details = warnings;
+        details.extend(system_errors);
+        let detail = if details.is_empty() {
             String::new()
         } else {
-            format!(" ({})", warnings.join("; "))
+            format!(" ({})", details.join("; "))
         };
         return Err(format!(
             "hostname {host} did not resolve to any address via the configured resolvers{detail}"
@@ -186,9 +211,17 @@ pub(super) async fn resolve_target_addresses(
     timeout: Duration,
 ) -> Result<Vec<IpAddr>, String> {
     let client = std::sync::Arc::new(DnsClient::new(servers, timeout, 1));
-    resolve_target_with_client(host, &client, doh_endpoints, dot_eps, insecure, timeout)
-        .await
-        .map(|resolution| resolution.addresses)
+    resolve_target_with_client(
+        host,
+        &client,
+        doh_endpoints,
+        dot_eps,
+        &[DnsRecordType::A, DnsRecordType::Aaaa],
+        insecure,
+        timeout,
+    )
+    .await
+    .map(|resolution| resolution.addresses)
 }
 
 pub(super) fn preflight_output_body(path: &str) -> std::io::Result<()> {
@@ -235,11 +268,13 @@ pub(super) fn parse_header_line(line: &str) -> Result<(String, String), String> 
             "invalid header {line:?}; expected NAME:VALUE, e.g. --header 'authorization: Bearer abc'"
         ));
     };
-    if raw_name
-        .bytes()
-        .chain(raw_value.bytes())
-        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-    {
+    let has_control = |text: &str| text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f);
+    if has_control(raw_name) {
+        return Err(format!(
+            "invalid header {line:?}: the name contains a control character"
+        ));
+    }
+    if has_control(raw_value) {
         return Err(format!(
             "invalid header {line:?}: the value contains a control character"
         ));
@@ -305,10 +340,26 @@ async fn read_bounded_utf8_file(path: String, limit: usize, what: String) -> Res
 
 pub(super) async fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(String, String)>, String> {
     let mut headers = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut account = |added: usize| -> Result<(), String> {
+        let Some(next) = total_bytes.checked_add(added) else {
+            return Err(format!(
+                "request headers exceed the maximum of {MAX_HEADER_INPUT_BYTES} bytes"
+            ));
+        };
+        if next > MAX_HEADER_INPUT_BYTES {
+            return Err(format!(
+                "request headers exceed the maximum of {MAX_HEADER_INPUT_BYTES} bytes"
+            ));
+        }
+        total_bytes = next;
+        Ok(())
+    };
     if let Some(values) = sub_m.get_many::<String>("header") {
         for raw in values {
             if raw == "-" {
                 let text = read_bounded_utf8_stdin(MAX_HEADER_INPUT_BYTES, "headers from stdin").await?;
+                account(text.len())?;
                 push_header_lines(&mut headers, &text, "stdin")?;
             } else if let Some(path) = raw.strip_prefix('@') {
                 if path.is_empty() {
@@ -320,8 +371,10 @@ pub(super) async fn parse_custom_headers(sub_m: &ArgMatches) -> Result<Vec<(Stri
                     format!("header file {path:?}"),
                 )
                 .await?;
+                account(text.len())?;
                 push_header_lines(&mut headers, &text, &format!("file {path:?}"))?;
             } else {
+                account(raw.len())?;
                 if headers.len() >= MAX_HEADER_COUNT {
                     return Err(format!("too many request headers (maximum {MAX_HEADER_COUNT})"));
                 }
@@ -383,10 +436,6 @@ pub(super) fn check_stdin_conflict(sub_m: &ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) async fn parse_targets(sub_m: &ArgMatches) -> Result<Vec<Target>, String> {
-    parse_targets_with_port(sub_m, DEFAULT_PORT).await
-}
-
 fn parse_target_line(raw: &str, default_port: u16) -> Result<Option<Target>, String> {
     let line = raw.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -401,9 +450,38 @@ fn parse_target_line(raw: &str, default_port: u16) -> Result<Option<Target>, Str
     Target::parse(line, default_port).map(Some).map_err(|e| e.to_string())
 }
 
+fn parse_target_argument(raw: &str, default_port: u16) -> Result<Target, String> {
+    let line = raw.trim();
+    if line.is_empty() {
+        return Err("target must not be empty".to_string());
+    }
+    if raw.chars().any(char::is_control) {
+        return Target::parse(raw, default_port).map_err(|e| e.to_string());
+    }
+    if let Some(hint) = ipv6_port_hint(line) {
+        eprintln!("{hint}");
+    }
+    Target::parse(line, default_port).map_err(|e| e.to_string())
+}
+
 pub(super) async fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u16) -> Result<Vec<Target>, String> {
     check_stdin_conflict(sub_m)?;
     let mut targets = Vec::new();
+    let mut total_bytes = 0usize;
+    let account = |total: &mut usize, added: usize| -> Result<(), String> {
+        let Some(next) = total.checked_add(added) else {
+            return Err(format!(
+                "target input exceeds the maximum of {MAX_TARGET_INPUT_BYTES} bytes"
+            ));
+        };
+        if next > MAX_TARGET_INPUT_BYTES {
+            return Err(format!(
+                "target input exceeds the maximum of {MAX_TARGET_INPUT_BYTES} bytes"
+            ));
+        }
+        *total = next;
+        Ok(())
+    };
     let mut push_target = |target: Option<Target>| -> Result<(), String> {
         if let Some(target) = target {
             if targets.len() >= MAX_TARGET_COUNT {
@@ -417,6 +495,7 @@ pub(super) async fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u1
         for raw in values {
             if raw == "-" {
                 let text = read_bounded_utf8_stdin(MAX_TARGET_INPUT_BYTES, "targets from stdin").await?;
+                account(&mut total_bytes, text.len())?;
                 for line in text.lines() {
                     push_target(parse_target_line(line, default_port)?)?;
                 }
@@ -430,11 +509,13 @@ pub(super) async fn parse_targets_with_port(sub_m: &ArgMatches, default_port: u1
                     format!("target file {path:?}"),
                 )
                 .await?;
+                account(&mut total_bytes, text.len())?;
                 for line in text.lines() {
                     push_target(parse_target_line(line, default_port)?)?;
                 }
             } else {
-                push_target(parse_target_line(raw, default_port)?)?;
+                account(&mut total_bytes, raw.len())?;
+                push_target(Some(parse_target_argument(raw, default_port)?))?;
             }
         }
     }

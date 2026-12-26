@@ -10,6 +10,7 @@ use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Configured DNS resolvers (system plus custom servers).
@@ -18,6 +19,7 @@ pub struct DnsClient {
     system: Option<TokioResolver>,
     custom: HashMap<SocketAddr, CustomResolvers>,
     timeout: Duration,
+    limit: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 #[derive(Clone)]
@@ -94,7 +96,19 @@ impl DnsClient {
             system,
             custom,
             timeout,
+            limit: None,
         }
+    }
+
+    /// Bound the number of concurrent resolver lookups performed by this client.
+    #[must_use]
+    pub fn with_resolver_limit(mut self, limit: Arc<tokio::sync::Semaphore>) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub(super) async fn acquire_resolver_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        acquire_limit(self.limit.as_ref()).await
     }
 
     /// Resolve a DoH/DoT endpoint hostname through the configured resolvers.
@@ -129,26 +143,27 @@ impl DnsClient {
                 message: format!(
                     "could not resolve DNS endpoint host {host:?} via configured resolvers (no DNS resolver available)"
                 ),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             });
         }
 
         let budget = timeout.max(Duration::from_millis(1));
-        let per_family = (budget / 2).max(Duration::from_millis(1));
         let host_owned = host.to_string();
         let mut tasks = tokio::task::JoinSet::new();
-        for handle in handles {
+        for (index, handle) in handles.into_iter().enumerate() {
             let host = host_owned.clone();
+            let limit = self.limit.clone();
             tasks.spawn(async move {
-                let a = handle.query(per_family, host.clone(), DnsRecordType::A);
-                let aaaa = handle.query(per_family, host, DnsRecordType::Aaaa);
+                let _permit = acquire_limit(limit.as_ref()).await;
+                let a = handle.query(budget, host.clone(), DnsRecordType::A);
+                let aaaa = handle.query(budget, host, DnsRecordType::Aaaa);
                 tokio::pin!(a);
                 tokio::pin!(aaaa);
                 let mut a_done = None;
                 let mut aaaa_done = None;
                 loop {
                     if a_done.is_some() && aaaa_done.is_some() {
-                        return (a_done, aaaa_done);
+                        return (index, a_done, aaaa_done);
                     }
                     tokio::select! {
                         obs = &mut a, if a_done.is_none() => {
@@ -159,7 +174,7 @@ impl DnsClient {
                                     Some(done) => Some(done),
                                     None => tokio::time::timeout(ENDPOINT_FAMILY_GRACE, &mut aaaa).await.ok(),
                                 };
-                                return (Some(obs), sibling);
+                                return (index, Some(obs), sibling);
                             }
                             a_done = Some(obs);
                         }
@@ -169,22 +184,22 @@ impl DnsClient {
                                     Some(done) => Some(done),
                                     None => tokio::time::timeout(ENDPOINT_FAMILY_GRACE, &mut a).await.ok(),
                                 };
-                                return (sibling, Some(obs));
+                                return (index, sibling, Some(obs));
                             }
                             aaaa_done = Some(obs);
                         }
-                        else => return (a_done, aaaa_done),
+                        else => return (index, a_done, aaaa_done),
                     }
                 }
             });
         }
 
         let lookup = async {
-            let mut errors = Vec::new();
+            let mut errors: Vec<(usize, String)> = Vec::new();
             let mut saw_timeout = false;
             let mut saw_other_error = false;
             while let Some(joined) = tasks.join_next().await {
-                let Ok((a, aaaa)) = joined else {
+                let Ok((index, a, aaaa)) = joined else {
                     continue;
                 };
                 let mut v4 = Vec::new();
@@ -196,11 +211,9 @@ impl DnsClient {
                         } else {
                             saw_other_error = true;
                         }
-                        errors.push(format!(
-                            "{} ({}): {}",
-                            obs.resolver.label(),
-                            obs.record_type,
-                            err.message
+                        errors.push((
+                            index,
+                            format!("{} ({}): {}", obs.resolver.label(), obs.record_type, err.message),
                         ));
                     } else {
                         for ip in obs.records.iter().filter_map(DnsRecord::address) {
@@ -219,18 +232,26 @@ impl DnsClient {
                 return Err(ProbeError {
                     kind: FailureKind::Timeout,
                     message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
-                    stage: None,
+                    stage: Some(ProbeStage::Dns),
                 });
             }
+            errors.sort_by_key(|(index, _)| *index);
             let detail = if errors.is_empty() {
                 String::new()
             } else {
-                format!(" ({})", errors.join("; "))
+                format!(
+                    " ({})",
+                    errors
+                        .into_iter()
+                        .map(|(_, error)| error)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
             };
             Err(ProbeError {
                 kind: FailureKind::Dns,
                 message: format!("could not resolve DNS endpoint host {host:?} via configured resolvers{detail}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             })
         };
 
@@ -238,7 +259,7 @@ impl DnsClient {
             Err(ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             })
         })
     }
@@ -254,22 +275,24 @@ impl DnsClient {
     pub async fn resolve(&self, host: &str, record_type: DnsRecordType) -> Vec<DnsObservation> {
         let mut tasks = tokio::task::JoinSet::new();
         if let Some(resolver) = &self.system {
-            tasks.spawn(query(
-                resolver.clone(),
-                self.timeout,
-                ResolverKind::System,
-                host.to_string(),
-                record_type,
-            ));
+            let resolver = resolver.clone();
+            let limit = self.limit.clone();
+            let host = host.to_string();
+            let timeout = self.timeout;
+            tasks.spawn(async move {
+                let _permit = acquire_limit(limit.as_ref()).await;
+                query(resolver, timeout, ResolverKind::System, host, record_type).await
+            });
         }
         for (&server, resolvers) in &self.custom {
-            tasks.spawn(query_custom(
-                server,
-                resolvers.clone(),
-                self.timeout,
-                host.to_string(),
-                record_type,
-            ));
+            let resolvers = resolvers.clone();
+            let limit = self.limit.clone();
+            let host = host.to_string();
+            let timeout = self.timeout;
+            tasks.spawn(async move {
+                let _permit = acquire_limit(limit.as_ref()).await;
+                query_custom(server, resolvers, timeout, host, record_type).await
+            });
         }
 
         let mut results = Vec::with_capacity(tasks.len());
@@ -317,6 +340,13 @@ impl DnsClient {
 
 const ENDPOINT_FAMILY_GRACE: Duration = Duration::from_millis(10);
 
+async fn acquire_limit(limit: Option<&Arc<tokio::sync::Semaphore>>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match limit {
+        Some(semaphore) => semaphore.clone().acquire_owned().await.ok(),
+        None => None,
+    }
+}
+
 fn has_address(obs: &DnsObservation) -> bool {
     obs.error.is_none() && obs.records.iter().any(|record| record.address().is_some())
 }
@@ -329,8 +359,11 @@ pub(super) fn no_resolver_observation(host: &str, record_type: DnsRecordType) ->
         records: Vec::new(),
         ttl: None,
         latency_ms: None,
-        error: Some(ProbeError { kind: FailureKind::Dns, message: "no DNS resolver available (system resolver configuration could not be read and no custom server was constructed)"
-            .to_string(), stage: None }),
+        error: Some(ProbeError {
+            kind: FailureKind::Dns,
+            message: "no DNS resolver available (system resolver configuration could not be read and no custom server was constructed)".to_string(),
+            stage: Some(ProbeStage::Dns),
+        }),
     }
 }
 
@@ -414,7 +447,7 @@ pub(super) fn name_server_config(server: SocketAddr, protocol: ProtocolConfig) -
 }
 
 async fn lookup_cname(resolver: &TokioResolver, name: &Name) -> Result<Option<Name>, hickory_resolver::net::NetError> {
-    let lookup = match resolver.lookup(name_text(name), RecordType::CNAME).await {
+    let lookup = match resolver.lookup(name.clone(), RecordType::CNAME).await {
         Ok(lookup) => lookup,
         Err(err) if is_nodata(&err) => return Ok(None),
         Err(err) => return Err(err),
@@ -440,26 +473,22 @@ async fn verify_nodata(
         return Ok(());
     };
     let expected = no_records.query.name();
-    if super::wire::names_equal_ci(&requested, expected) {
-        if no_records.soa.is_some() {
-            return Ok(());
-        }
-        if lookup_cname(resolver, &requested).await?.is_some() {
-            return Err(hickory_resolver::net::NetError::Message("DNS CNAME loop detected"));
-        }
-        return Ok(());
-    }
-
-    let mut current = requested;
+    let mut current = requested.clone();
     let mut seen = vec![current.clone()];
-    for _ in 0..8 {
+    for _ in 0..=8 {
         if super::wire::names_equal_ci(&current, expected) {
-            if lookup_cname(resolver, &current).await?.is_some() {
-                return Err(hickory_resolver::net::NetError::Message("DNS CNAME loop detected"));
+            if no_records.soa.is_some() {
+                return Ok(());
             }
-            return Ok(());
+            return match lookup_cname(resolver, &current).await? {
+                None => Ok(()),
+                Some(target) => Err(walk_cname_tail(resolver, target, seen).await),
+            };
         }
         let Some(target) = lookup_cname(resolver, &current).await? else {
+            if super::wire::names_equal_ci(&current, &requested) && is_search_expanded(expected, &requested) {
+                return Ok(());
+            }
             return Err(hickory_resolver::net::NetError::Message(
                 "DNS response reported NODATA after an unverified CNAME chain",
             ));
@@ -473,6 +502,35 @@ async fn verify_nodata(
     Err(hickory_resolver::net::NetError::Message(
         "DNS CNAME chain exceeds maximum depth",
     ))
+}
+
+pub(super) fn is_search_expanded(expected: &Name, requested: &Name) -> bool {
+    let requested = name_text(requested).to_ascii_lowercase();
+    let expected = name_text(expected).to_ascii_lowercase();
+    expected.len() > requested.len()
+        && expected.starts_with(&requested)
+        && expected.as_bytes().get(requested.len()) == Some(&b'.')
+}
+
+async fn walk_cname_tail(
+    resolver: &TokioResolver,
+    mut current: Name,
+    mut seen: Vec<Name>,
+) -> hickory_resolver::net::NetError {
+    for _ in 0..8 {
+        if seen.iter().any(|name| super::wire::names_equal_ci(name, &current)) {
+            return hickory_resolver::net::NetError::Message("DNS CNAME loop detected");
+        }
+        seen.push(current.clone());
+        match lookup_cname(resolver, &current).await {
+            Ok(Some(next)) => current = next,
+            Ok(None) => {
+                return hickory_resolver::net::NetError::Message("DNS CNAME chain exceeds maximum depth");
+            }
+            Err(err) => return err,
+        }
+    }
+    hickory_resolver::net::NetError::Message("DNS CNAME chain exceeds maximum depth")
 }
 
 pub(super) const fn is_nodata(err: &hickory_resolver::net::NetError) -> bool {
@@ -513,7 +571,7 @@ async fn query(
             Some(ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             }),
         ),
     };
@@ -539,6 +597,229 @@ pub(super) fn should_fallback_to_tcp(err: &hickory_resolver::net::NetError) -> b
         )
 }
 
+enum CustomAttempt {
+    Success(Vec<DnsRecord>, Option<u32>),
+    Nodata,
+    Error(hickory_resolver::net::NetError),
+}
+
+fn is_hickory_special_use(host: &str) -> bool {
+    use hickory_resolver::proto::rr::domain::usage::{
+        IN_ADDR_ARPA_127, INVALID, IP6_ARPA_1, LOCAL, LOCALHOST, ONION, ResolverUsage,
+    };
+    let Ok(name) = Name::from_utf8(host) else {
+        return false;
+    };
+    let usage = if LOCALHOST.zone_of(&name) || IN_ADDR_ARPA_127.zone_of(&name) || IP6_ARPA_1.zone_of(&name) {
+        &*LOCALHOST
+    } else if INVALID.zone_of(&name) {
+        &*INVALID
+    } else if LOCAL.zone_of(&name) {
+        &*LOCAL
+    } else if ONION.zone_of(&name) {
+        &*ONION
+    } else {
+        return false;
+    };
+    matches!(usage.resolver(), ResolverUsage::Loopback | ResolverUsage::NxDomain)
+}
+
+const fn response_is_truncated(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[2] & 0x02 != 0
+}
+
+fn custom_dns_timeout_error(server: SocketAddr, timeout: Duration) -> ProbeError {
+    ProbeError {
+        kind: FailureKind::Timeout,
+        message: format!("dns lookup via custom server {server} timed out after {timeout:?}"),
+        stage: Some(ProbeStage::Dns),
+    }
+}
+
+async fn raw_udp_exchange(
+    server: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, ProbeError> {
+    use tokio::net::UdpSocket;
+    let bind_addr = if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let udp = UdpSocket::bind(bind_addr).await.map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("udp bind for {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    udp.connect(server).await.map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("udp connect to {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), udp.send(query))
+        .await
+        .map_err(|_| custom_dns_timeout_error(server, timeout))?
+        .map_err(|e| ProbeError {
+            kind: crate::tcp::classify_io_error(&e),
+            message: format!("dns udp send to {server} failed: {e}"),
+            stage: Some(ProbeStage::Dns),
+        })?;
+    let mut buf = vec![0u8; u16::MAX as usize];
+    let n = tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), udp.recv(&mut buf))
+        .await
+        .map_err(|_| custom_dns_timeout_error(server, timeout))?
+        .map_err(|e| ProbeError {
+            kind: crate::tcp::classify_io_error(&e),
+            message: format!("dns udp receive from {server} failed: {e}"),
+            stage: Some(ProbeStage::Dns),
+        })?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+async fn raw_tcp_exchange(
+    server: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, ProbeError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let mut stream = tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        TcpStream::connect(server),
+    )
+    .await
+    .map_err(|_| custom_dns_timeout_error(server, timeout))?
+    .map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("dns tcp connect to {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    let Ok(len) = u16::try_from(query.len()) else {
+        return Err(ProbeError {
+            kind: FailureKind::Protocol,
+            message: format!("DNS query is too large for a TCP length prefix ({} bytes)", query.len()),
+            stage: Some(ProbeStage::Dns),
+        });
+    };
+    let mut wire = Vec::with_capacity(2 + query.len());
+    wire.extend_from_slice(&len.to_be_bytes());
+    wire.extend_from_slice(query);
+    tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        stream.write_all(&wire),
+    )
+    .await
+    .map_err(|_| custom_dns_timeout_error(server, timeout))?
+    .map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("dns tcp write to {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    let mut header = [0u8; 2];
+    tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        stream.read_exact(&mut header),
+    )
+    .await
+    .map_err(|_| custom_dns_timeout_error(server, timeout))?
+    .map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("dns tcp read from {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    let resp_len = usize::from(u16::from_be_bytes(header));
+    let mut body = vec![0u8; resp_len];
+    tokio::time::timeout(
+        crate::time::remaining_timeout(deadline, timeout),
+        stream.read_exact(&mut body),
+    )
+    .await
+    .map_err(|_| custom_dns_timeout_error(server, timeout))?
+    .map_err(|e| ProbeError {
+        kind: crate::tcp::classify_io_error(&e),
+        message: format!("dns tcp read from {server} failed: {e}"),
+        stage: Some(ProbeStage::Dns),
+    })?;
+    Ok(body)
+}
+
+async fn query_special_use_custom(
+    server: SocketAddr,
+    host: String,
+    record_type: DnsRecordType,
+    timeout: Duration,
+) -> DnsObservation {
+    let start = Instant::now();
+    let deadline = start.checked_add(timeout);
+    let base = DnsObservation {
+        hostname: host.clone(),
+        resolver: ResolverKind::Custom(server),
+        record_type,
+        records: Vec::new(),
+        ttl: None,
+        latency_ms: None,
+        error: None,
+    };
+    let fail = |kind, message| DnsObservation {
+        error: Some(ProbeError {
+            kind,
+            message,
+            stage: Some(ProbeStage::Dns),
+        }),
+        ..base.clone()
+    };
+    let finish = |bytes: &[u8]| {
+        super::wire::finish_wire_response(
+            "custom",
+            &server.to_string(),
+            &host,
+            record_type,
+            bytes,
+            start,
+            base.clone(),
+        )
+    };
+    let query = match super::wire::build_query(&host, record_type) {
+        Ok(query) => query,
+        Err(message) => return fail(FailureKind::Protocol, message),
+    };
+
+    let udp = raw_udp_exchange(server, &query, timeout, deadline);
+    let tcp = async {
+        tokio::time::sleep(timeout / 2).await;
+        raw_tcp_exchange(server, &query, timeout, deadline).await
+    };
+    tokio::pin!(udp);
+    tokio::pin!(tcp);
+    let mut udp_done = false;
+    let mut tcp_done = false;
+    let mut last_err = None;
+    loop {
+        if udp_done && tcp_done {
+            break;
+        }
+        tokio::select! {
+            res = &mut udp, if !udp_done => {
+                udp_done = true;
+                match res {
+                    Ok(bytes) if !response_is_truncated(&bytes) => return finish(&bytes),
+                    Ok(_) => {}
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            res = &mut tcp, if !tcp_done => {
+                tcp_done = true;
+                match res {
+                    Ok(bytes) => return finish(&bytes),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| custom_dns_timeout_error(server, timeout));
+    fail(err.kind, err.message)
+}
+
 async fn query_custom(
     server: SocketAddr,
     resolvers: CustomResolvers,
@@ -546,6 +827,9 @@ async fn query_custom(
     host: String,
     record_type: DnsRecordType,
 ) -> DnsObservation {
+    if is_hickory_special_use(&host) {
+        return query_special_use_custom(server, host, record_type, timeout).await;
+    }
     let start = Instant::now();
     let make = |latency_ms, records, ttl, error| DnsObservation {
         hostname: host.clone(),
@@ -556,41 +840,48 @@ async fn query_custom(
         latency_ms,
         error,
     };
-    let udp_budget = timeout / 2;
-    match tokio::time::timeout(udp_budget, resolver_lookup(&resolvers.udp, &host, record_type)).await {
-        Ok(Ok((records, ttl))) => {
-            return make(Some(start.elapsed().as_millis() as u64), records, ttl, None);
+    let udp = resolver_lookup(&resolvers.udp, &host, record_type);
+    let tcp = async {
+        tokio::time::sleep(timeout / 2).await;
+        resolver_lookup(&resolvers.tcp, &host, record_type).await
+    };
+    tokio::pin!(udp);
+    tokio::pin!(tcp);
+    let outcome = tokio::time::timeout(timeout, async {
+        let mut udp_done = false;
+        let mut tcp_done = false;
+        let mut udp_err = None;
+        let mut tcp_err = None;
+        loop {
+            if udp_done && tcp_done {
+                return CustomAttempt::Error(udp_err.or(tcp_err).unwrap_or(hickory_resolver::net::NetError::Timeout));
+            }
+            tokio::select! {
+                res = &mut udp, if !udp_done => {
+                    udp_done = true;
+                    match res {
+                        Ok((records, ttl)) => return CustomAttempt::Success(records, ttl),
+                        Err(err) if is_nodata(&err) => return CustomAttempt::Nodata,
+                        Err(err) if !should_fallback_to_tcp(&err) => return CustomAttempt::Error(err),
+                        Err(err) => udp_err = Some(err),
+                    }
+                }
+                res = &mut tcp, if !tcp_done => {
+                    tcp_done = true;
+                    match res {
+                        Ok((records, ttl)) => return CustomAttempt::Success(records, ttl),
+                        Err(err) if is_nodata(&err) => return CustomAttempt::Nodata,
+                        Err(err) => tcp_err = Some(err),
+                    }
+                }
+            }
         }
-        Ok(Err(err)) if is_nodata(&err) => {
-            return make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None);
-        }
-        Ok(Err(err)) if !should_fallback_to_tcp(&err) => {
-            return make(
-                None,
-                Vec::new(),
-                None,
-                Some(net_error_probe_error(&host, record_type, timeout, &err)),
-            );
-        }
-        Ok(Err(_)) | Err(_) => {}
-    }
-    let remaining = timeout.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-        return make(
-            None,
-            Vec::new(),
-            None,
-            Some(ProbeError {
-                kind: FailureKind::Timeout,
-                message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
-                stage: None,
-            }),
-        );
-    }
-    match tokio::time::timeout(remaining, resolver_lookup(&resolvers.tcp, &host, record_type)).await {
-        Ok(Ok((records, ttl))) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
-        Ok(Err(err)) if is_nodata(&err) => make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
-        Ok(Err(err)) => make(
+    })
+    .await;
+    match outcome {
+        Ok(CustomAttempt::Success(records, ttl)) => make(Some(start.elapsed().as_millis() as u64), records, ttl, None),
+        Ok(CustomAttempt::Nodata) => make(Some(start.elapsed().as_millis() as u64), Vec::new(), None, None),
+        Ok(CustomAttempt::Error(err)) => make(
             None,
             Vec::new(),
             None,
@@ -603,7 +894,7 @@ async fn query_custom(
             Some(ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("dns lookup of {host} ({record_type}) timed out after {timeout:?}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             }),
         ),
     }
@@ -679,34 +970,21 @@ async fn resolver_lookup(
     let lookup = match resolver.lookup(host, proto_record_type(record_type)).await {
         Ok(lookup) => lookup,
         Err(err) => {
-            if let hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(no_records)) =
-                &err
+            if is_nodata(&err)
+                && let hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(no_records)) =
+                    &err
             {
                 verify_nodata(resolver, host, record_type, no_records).await?;
             }
             return Err(err);
         }
     };
-    let mut allowed = vec![lookup.query().name().clone()];
-    loop {
-        let before = allowed.len();
-        for rec in lookup.answers() {
-            if let RData::CNAME(target) = &rec.data
-                && allowed.iter().any(|name| super::wire::names_equal_ci(name, &rec.name))
-                && !allowed.iter().any(|name| super::wire::names_equal_ci(name, &target.0))
-            {
-                allowed.push(target.0.clone());
-            }
-        }
-        if allowed.len() == before {
-            break;
-        }
-    }
+    let allowed = super::wire::allowed_cname_owner_keys(lookup.answers(), lookup.query().name());
     let mut records = Vec::new();
     let mut ttl = None;
     for rec in lookup.answers() {
         if let Some(record) = record_from_rdata(record_type, &rec.data) {
-            if !allowed.iter().any(|name| super::wire::names_equal_ci(name, &rec.name)) {
+            if !allowed.contains(&super::wire::name_key(&rec.name)) {
                 return Err(hickory_resolver::net::NetError::Message(
                     "DNS response contains an answer for an unrelated name",
                 ));

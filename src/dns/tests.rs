@@ -12,7 +12,9 @@ fn build_query_accepts_a_single_trailing_root_dot() {
     let trailing = build_query("example.com.", DnsRecordType::A).unwrap();
     assert_eq!(bare, trailing, "a trailing root dot must not change the question");
     assert!(build_query("example.com..", DnsRecordType::A).is_err());
-    assert!(build_query(".", DnsRecordType::A).is_err());
+    let root = build_query(".", DnsRecordType::Ns).expect("root zone is queryable");
+    assert_eq!(root[12], 0, "the root question must be the single root label");
+    assert!(build_query("", DnsRecordType::A).is_err());
     let mut expected = vec![7];
     expected.extend_from_slice(b"example");
     expected.push(3);
@@ -219,6 +221,43 @@ async fn custom_server_preserves_ttls_above_86400_seconds() {
     assert_eq!(o.ttl, Some(172_800));
 }
 
+#[tokio::test]
+async fn custom_server_is_queried_for_rfc6761_special_use_names() {
+    let fake = FakeDns::start(&["192.0.2.9"], &[]);
+    let client = custom(&[fake.addr()], Duration::from_secs(2));
+    for host in ["foo.invalid", "localhost"] {
+        let obs = client.resolve(host, DnsRecordType::A).await;
+        let o = obs
+            .iter()
+            .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+            .expect("custom resolver observation");
+        assert!(o.error.is_none(), "{host} must be queried via the custom server: {o:?}");
+        assert_eq!(
+            o.records,
+            vec![addr_rec("192.0.2.9")],
+            "{host} must return the configured server's answer, not a synthetic one"
+        );
+    }
+}
+
+#[tokio::test]
+async fn custom_udp_answer_is_not_cut_off_at_half_the_timeout() {
+    let fake = FakeDns::spawn(|query| {
+        std::thread::sleep(Duration::from_millis(350));
+        fake_dns_response(query, &["192.0.2.7".parse().unwrap()], &[])
+    });
+    let client = custom(&[fake.addr()], Duration::from_millis(500));
+    let obs = client.resolve("slow.example", DnsRecordType::A).await;
+    let o = obs
+        .iter()
+        .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+        .expect("custom resolver observation");
+    assert!(
+        o.error.is_none(),
+        "an answer within the full timeout must succeed: {o:?}"
+    );
+    assert_eq!(o.records, vec![addr_rec("192.0.2.7")]);
+}
 #[tokio::test]
 async fn custom_server_cname_to_nodata_is_still_a_successful_empty_answer() {
     use hickory_resolver::proto::rr::Record;
@@ -994,6 +1033,65 @@ fn parse_accepts_qdcount_zero_error_responses() {
         response_matches_query(&parsed, "host.example", DnsRecordType::A).is_ok(),
         "a QDCOUNT=0 error response is valid and surfaces its rcode"
     );
+}
+
+#[tokio::test]
+async fn endpoint_resolution_uses_the_full_timeout_for_concurrent_families() {
+    let fake = FakeDns::spawn(|query| {
+        std::thread::sleep(Duration::from_millis(350));
+        fake_dns_response(
+            query,
+            &["192.0.2.8".parse().unwrap()],
+            &["2001:db8::8".parse().unwrap()],
+        )
+    });
+    let client = custom(&[fake.addr()], Duration::from_millis(500));
+    let ips = client
+        .resolve_endpoint_addresses("endpoint.example", Duration::from_millis(500))
+        .await
+        .expect("an answer within the full timeout must resolve");
+    let v4 = "192.0.2.8".parse::<IpAddr>().unwrap();
+    let v6 = "2001:db8::8".parse::<IpAddr>().unwrap();
+    assert!(!ips.is_empty(), "at least the first answered family must be returned");
+    assert!(ips.iter().all(|ip| *ip == v4 || *ip == v6), "{ips:?}");
+}
+
+#[test]
+fn parse_reverse_cname_chain_is_linear_and_resolves_the_wanted_record() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::{A, CNAME};
+    const N: usize = 600;
+    let name = |i: usize| Name::from_utf8(format!("x{i}.example")).unwrap();
+    let mut answers = Vec::with_capacity(N + 1);
+    for i in (1..N).rev() {
+        answers.push(Record::from_rdata(name(i - 1), 60, RData::CNAME(CNAME(name(i)))));
+    }
+    answers.push(Record::from_rdata(
+        Name::from_utf8("host.example").unwrap(),
+        60,
+        RData::CNAME(CNAME(name(0))),
+    ));
+    answers.push(Record::from_rdata(
+        name(N - 1),
+        60,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 44))),
+    ));
+    let bytes = message_response("host.example", answers);
+    let parsed = parse_dns_response(&bytes, DnsRecordType::A).expect("deep chain response");
+    assert_eq!(parsed.records, vec![DnsRecord::A(Ipv4Addr::new(192, 0, 2, 44))]);
+    assert!(parsed.saw_cname);
+}
+
+#[test]
+fn search_expanded_nodata_names_are_recognized() {
+    let requested = Name::from_utf8("api.internal").unwrap();
+    let expanded = Name::from_utf8("api.internal.corp.example").unwrap();
+    assert!(is_search_expanded(&expanded, &requested));
+    assert!(!is_search_expanded(&requested, &expanded));
+    assert!(!is_search_expanded(
+        &Name::from_utf8("api.internalx").unwrap(),
+        &requested
+    ));
 }
 
 #[test]

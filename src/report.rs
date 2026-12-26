@@ -12,7 +12,7 @@ mod tls;
 pub use crate::cert::cert_covers_hostname;
 pub use diagnose::render_diagnoses;
 pub use dns::{render_dns, render_dns_repeat};
-pub use http::{render_http, render_http_plain};
+pub use http::{curated_response_header, render_http, render_http_plain};
 pub use probe::render_probe;
 pub use route::{render_route, render_route_repeat};
 pub use tcp::render_tcp;

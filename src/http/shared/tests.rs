@@ -1,7 +1,7 @@
 use super::{
     BodyCollector, authority_has_explicit_port, collect_response_headers, parse_content_length, push_bounded_body,
     response_has_no_body, uri_authority, uri_authority_at, validate_h2_h3_request_headers, validate_probe_inputs,
-    validate_request_authority, validate_request_target, wire_authority, wire_host,
+    validate_request_authority, validate_request_target, validate_response_content_length, wire_authority, wire_host,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,9 +32,6 @@ fn wire_host_strips_brackets_only() {
 fn uri_authority_rebrackets_a_bare_ipv6_literal() {
     assert_eq!(uri_authority("[::1]"), "[::1]");
     assert_eq!(uri_authority("::1"), "[::1]");
-    assert_eq!(uri_authority("[fe80::1%eth0]"), "[fe80::1%eth0]");
-    assert_eq!(uri_authority("fe80::1%eth0"), "[fe80::1%eth0]");
-    assert_eq!(uri_authority_at("fe80::1%eth0", 8443), "[fe80::1%eth0]:8443");
     assert_eq!(uri_authority("vhost.example"), "vhost.example");
     assert_eq!(uri_authority("1.2.3.4"), "1.2.3.4");
 }
@@ -218,6 +215,47 @@ fn content_length_accepts_identical_duplicates_and_rejects_non_decimal_lists() {
         );
         assert!(parse_content_length(&map).is_err(), "{bad:?} must be rejected");
     }
+}
+
+#[test]
+fn response_content_length_validation_rejects_nonzero_bodyless_responses() {
+    assert!(validate_response_content_length(200, Some(10)).is_ok());
+    assert!(validate_response_content_length(204, None).is_ok());
+    assert!(validate_response_content_length(204, Some(0)).is_ok());
+    assert!(validate_response_content_length(205, Some(0)).is_ok());
+    assert!(validate_response_content_length(304, Some(10)).is_ok());
+    assert!(validate_response_content_length(204, Some(1)).is_err());
+    assert!(validate_response_content_length(205, Some(1)).is_err());
+}
+
+#[test]
+fn body_output_rejects_existing_directories_and_special_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "ip-x-output-safety-{}-{}",
+        std::process::id(),
+        TEMP_TEST_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    assert!(super::preflight_body_output(&dir).is_err());
+    assert!(super::write_body_to_file(&dir, b"x").is_err());
+    let regular = dir.join("result.bin");
+    super::preflight_body_output(&regular).expect("missing regular path is allowed");
+    super::write_body_to_file(&regular, b"ok").expect("new regular file write");
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").expect("seed victim");
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+        assert!(super::preflight_body_output(&link).is_err(), "symlink must be rejected");
+        assert!(super::write_body_to_file(&link, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        assert!(
+            super::preflight_body_output(std::path::Path::new("/dev/null")).is_err(),
+            "character devices must be rejected"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

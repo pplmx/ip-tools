@@ -27,25 +27,34 @@ jobs:
         name: Build ${{ inputs.target }} asset
         runs-on: ${{ (inputs.target == 'x86_64-apple-darwin' || inputs.target == 'aarch64-apple-darwin') && 'macos-15-intel' || (inputs.target == 'x86_64-pc-windows-msvc' && 'windows-latest' || 'ubuntu-latest') }}
         steps:
+            -   name: Resolve release tag
+                id: release
+                shell: bash
+                env:
+                    RAW_TAG: ${{ inputs.tag }}
+                run: |
+                    set -euo pipefail
+                    tag="${RAW_TAG#refs/tags/}"
+                    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                      echo "invalid release tag '$RAW_TAG' (expected vX.Y.Z or X.Y.Z)" >&2
+                      exit 1
+                    fi
+                    echo "tag=$tag" >> "$GITHUB_OUTPUT"
             -   name: Checkout release tag
                 uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
                 with:
-                    ref: ${{ inputs.tag }}
+                    ref: refs/tags/${{ steps.release.outputs.tag }}
                     persist-credentials: false
             -   name: Validate release tag
                 shell: bash
                 env:
-                    RELEASE_TAG: ${{ inputs.tag }}
+                    RELEASE_TAG: ${{ steps.release.outputs.tag }}
                 run: |
                     set -euo pipefail
-                    tag="${RELEASE_TAG#refs/tags/}"
-                    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                      echo "invalid release tag '$RELEASE_TAG' (expected vX.Y.Z or X.Y.Z)" >&2
-                      exit 1
-                    fi
+                    tag="$RELEASE_TAG"
                     version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
                     if [[ -z "$version" || "${tag#v}" != "$version" ]]; then
-                      echo "release tag '$RELEASE_TAG' does not match Cargo.toml version '$version'" >&2
+                      echo "release tag '$tag' does not match Cargo.toml version '$version'" >&2
                       exit 1
                     fi
                     if ! grep -Fq "## [$version]" CHANGELOG.md; then
@@ -91,7 +100,7 @@ jobs:
                 shell: bash
                 env:
                     TARGET: ${{ inputs.target }}
-                    RELEASE_TAG: ${{ inputs.tag }}
+                    RELEASE_TAG: ${{ steps.release.outputs.tag }}
                 run: |
                     set -euo pipefail
                     case "$TARGET" in
@@ -109,7 +118,16 @@ jobs:
                     case "$TARGET" in
                       aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "$binary" ;;
                       x86_64-unknown-linux-gnu|i686-unknown-linux-gnu) strip "$binary" ;;
-                      *-apple-darwin) file "$binary"; strip "$binary" ;;
+                      *-apple-darwin) strip "$binary" ;;
+                    esac
+                    case "$TARGET" in
+                      x86_64-apple-darwin) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
+                      aarch64-apple-darwin) file -b "$binary" | grep -Eiq 'arm64|aarch64' ;;
+                      x86_64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
+                      aarch64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'aarch64' ;;
+                      i686-unknown-linux-gnu) file -b "$binary" | grep -Eiq '80386|i386' ;;
+                      x86_64-pc-windows-msvc) ;;
+                      *) echo "unsupported target $TARGET" >&2; exit 1 ;;
                     esac
 
                     release_name="ip-x-${RELEASE_TAG}-${OS_NAME}-${ARCH}"
@@ -122,7 +140,7 @@ jobs:
             -   name: Upload release assets
                 uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:
-                    tag_name: ${{ inputs.tag }}
+                    tag_name: ${{ steps.release.outputs.tag }}
                     files: |
-                        target/${{ inputs.target }}/release/ip-x-${{ inputs.tag }}-*.tar.gz
-                        target/${{ inputs.target }}/release/ip-x-${{ inputs.tag }}-*.sha256
+                        target/${{ inputs.target }}/release/ip-x-${{ steps.release.outputs.tag }}-*.tar.gz
+                        target/${{ inputs.target }}/release/ip-x-${{ steps.release.outputs.tag }}-*.sha256

@@ -64,11 +64,11 @@ msrv:
 
 # Check public API against `api-baseline.txt`.
 public-api-check:
-    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
+    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml --all-features -sss | diff -u - api-baseline.txt || (echo "Public API changed. Run 'just public-api-baseline' to update." && false)
 
 # Regenerate public API baseline (run after intentional API changes)
 public-api-baseline:
-    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml -sss > api-baseline.txt.tmp && mv api-baseline.txt.tmp api-baseline.txt || { rm -f api-baseline.txt.tmp; exit 1; }
+    RUSTUP_TOOLCHAIN={{nightly}} cargo public-api --manifest-path Cargo.toml --all-features -sss > api-baseline.txt.tmp && mv api-baseline.txt.tmp api-baseline.txt || { rm -f api-baseline.txt.tmp; exit 1; }
 
 # Auto-fix clippy + format
 fix:

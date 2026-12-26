@@ -184,6 +184,9 @@ pub const BODY_SNIPPET_BYTES: usize = 1024;
 /// Response-header record cap.
 pub const MAX_RESPONSE_HEADERS: usize = 24;
 
+/// Maximum encoded response header block accepted by HTTP/2 and HTTP/3.
+pub const MAX_RESPONSE_HEADER_BYTES: u32 = 64 * 1024;
+
 /// Reject connection-specific headers and non-`trailers` `TE` for HTTP/2 and HTTP/3.
 ///
 /// # Errors
@@ -238,6 +241,17 @@ pub fn parse_content_length(headers: &hyper::HeaderMap) -> Result<Option<u64>, S
         }
     }
     Ok(parsed)
+}
+
+/// Validate a parsed response `Content-Length` against statuses that forbid a
+/// non-zero body length.
+pub fn validate_response_content_length(status: u16, declared: Option<u64>) -> Result<(), String> {
+    if matches!(status, 204 | 205) && declared.is_some_and(|length| length > 0) {
+        return Err(format!(
+            "HTTP {status} response must not declare a non-zero content-length"
+        ));
+    }
+    Ok(())
 }
 
 pub fn header_text(value: &hyper::header::HeaderValue) -> Option<&str> {
@@ -344,22 +358,35 @@ fn body_temp_path(path: &Path) -> std::io::Result<PathBuf> {
     )))
 }
 
+fn existing_output_permissions(path: &Path) -> std::io::Result<Option<std::fs::Permissions>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output-body path is a symlink",
+        )),
+        Ok(metadata) if metadata.is_dir() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output-body path is a directory",
+        )),
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.permissions())),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output-body path is not a regular file",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Validate that an output body can be written through the same parent
 /// directory temporary-file path used by the atomic writer.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when the destination is a directory, has no file
-/// name, or the parent directory cannot create a temporary file.
+/// Returns an I/O error when the destination is a directory, symlink, special
+/// file, has no file name, or the parent directory cannot create a temporary file.
 pub fn preflight_body_output(path: &Path) -> std::io::Result<()> {
-    if let Ok(metadata) = std::fs::metadata(path)
-        && metadata.is_dir()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "output-body path is a directory",
-        ));
-    }
+    existing_output_permissions(path)?;
     let temp = body_temp_path(path)?;
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     drop(file);
@@ -377,11 +404,7 @@ pub fn uri_authority(host: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Owned(host.trim().to_string());
     }
     let bare = wire_host(host);
-    let is_ipv6 = bare.parse::<std::net::Ipv6Addr>().is_ok()
-        || bare
-            .split_once('%')
-            .is_some_and(|(addr, zone)| !zone.is_empty() && addr.parse::<std::net::Ipv6Addr>().is_ok());
-    if is_ipv6 {
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
         std::borrow::Cow::Owned(format!("[{bare}]"))
     } else {
         std::borrow::Cow::Borrowed(bare)
@@ -585,11 +608,15 @@ fn body_snippet_string(snippet: &[u8], truncated: bool) -> Option<String> {
 
 fn write_body_to_file(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
+    let permissions = existing_output_permissions(path)?;
     let temp = body_temp_path(path)?;
     let result = (|| {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(body)?;
         file.flush()?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         drop(file);
         std::fs::rename(&temp, path)
     })();

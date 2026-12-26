@@ -1,7 +1,22 @@
 use super::{
     ICMP_RECV_BUFFER, ICMP_SOCKET_TYPE, IcmpReply, RouteHop, aggregate_runs, decode_icmp_source, icmp_reply_matches,
-    is_terminal_icmp_reply, next_probe_payload, parse_icmp_reply,
+    is_terminal_icmp_reply, next_probe_payload, parse_icmp_reply, probe_destination_port,
 };
+
+#[test]
+fn probe_ports_are_unique_across_ttls_and_probes() {
+    let mut seen = std::collections::HashSet::new();
+    for ttl in 1..=u8::MAX {
+        for probe in 0..u8::MAX {
+            assert!(
+                seen.insert(probe_destination_port(ttl, probe)),
+                "duplicate port for ttl {ttl} probe {probe}"
+            );
+        }
+    }
+    assert_eq!(probe_destination_port(1, 0), 0x0100);
+    assert_eq!(probe_destination_port(255, 255), 0xFFFF);
+}
 
 #[test]
 fn aggregate_runs_saturates_answered_at_u16_max() {

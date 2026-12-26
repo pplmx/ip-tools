@@ -18,6 +18,21 @@ async fn parallel_map_returns_all_values_in_any_order() {
     assert_eq!(results, vec![2, 4, 6]);
 }
 
+#[test]
+fn resolver_dedup_preserves_first_seen_order() {
+    let values = [
+        "https://b.example/dns-query",
+        "https://a.example/dns-query",
+        "https://b.example/dns-query",
+    ]
+    .into_iter()
+    .map(str::to_string);
+    assert_eq!(
+        dedup_preserving_order(values),
+        vec!["https://b.example/dns-query", "https://a.example/dns-query"]
+    );
+}
+
 #[tokio::test]
 async fn resolve_recognizes_ip_literals_bracketed_or_bare() {
     let short = Duration::from_millis(50);
@@ -95,7 +110,10 @@ fn expectation_violation_is_none_when_everything_satisfied() {
         contains: Some("ok".into()),
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
-    assert!(e.violation(&dest, Some(200), Some("ok"), None, false, false).is_none());
+    assert!(
+        e.violation(&dest, Some(200), Some("ok"), None, false, false, false)
+            .is_none()
+    );
 }
 
 #[test]
@@ -105,7 +123,9 @@ fn expectation_violation_names_status_and_body_reasons() {
         contains: Some("ready".into()),
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
-    let reason = e.violation(&dest, Some(503), Some("ok"), None, false, false).unwrap();
+    let reason = e
+        .violation(&dest, Some(503), Some("ok"), None, false, false, false)
+        .unwrap();
     assert!(
         reason.contains("status 503 (expected 200)") && reason.contains("body missing \"ready\""),
         "both reasons must be named: {reason}"
@@ -120,9 +140,11 @@ fn expectation_violation_treats_failed_probe_as_violation() {
         contains: None,
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
-    let reason = e.violation(&dest, None, None, None, true, false).unwrap();
+    let reason = e.violation(&dest, None, None, None, true, false, false).unwrap();
     assert!(reason.contains("failed to complete"), "{reason}");
-    let reason = e.violation(&dest, Some(200), Some("ok"), Some(2), true, true).unwrap();
+    let reason = e
+        .violation(&dest, Some(200), Some("ok"), Some(2), true, true, false)
+        .unwrap();
     assert!(reason.contains("local I/O error"), "{reason}");
 }
 
@@ -134,10 +156,12 @@ fn expectation_violation_with_no_expected_status_only_checks_needle() {
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
     assert!(
-        e.violation(&dest, Some(503), Some("it is ok"), None, false, false)
+        e.violation(&dest, Some(503), Some("it is ok"), None, false, false, false)
             .is_none()
     );
-    let reason = e.violation(&dest, Some(200), Some("nope"), None, false, false).unwrap();
+    let reason = e
+        .violation(&dest, Some(200), Some("nope"), None, false, false, false)
+        .unwrap();
     assert!(reason.contains("body missing \"ok\""), "{reason}");
 }
 
@@ -148,7 +172,7 @@ fn expectation_violation_reports_no_status_observed() {
         contains: None,
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
-    let reason = e.violation(&dest, None, None, None, false, false).unwrap();
+    let reason = e.violation(&dest, None, None, None, false, false, false).unwrap();
     assert!(reason.contains("no status observed (expected 200)"), "{reason}");
 }
 
@@ -160,26 +184,26 @@ fn expectation_missing_needle_names_when_the_body_was_larger_than_the_snippet() 
         contains: Some("needle".into()),
     };
     let reason = e
-        .violation(&dest, Some(200), Some("small"), Some(5), false, false)
+        .violation(&dest, Some(200), Some("small"), Some(5), false, false, false)
         .unwrap();
     assert!(reason.contains("body missing \"needle\""), "{reason}");
     assert!(!reason.contains("beyond the 1 KiB snippet"), "{reason}");
 
     let reason = e
-        .violation(&dest, Some(200), Some("prefix"), Some(2048), false, false)
+        .violation(&dest, Some(200), Some("prefix"), Some(2048), false, false, false)
         .unwrap();
     assert!(
         reason.contains("the needle may lie beyond the captured body snippet"),
         "a body past the snippet cap must not claim the needle is truly absent: {reason}"
     );
     let reason = e
-        .violation(&dest, Some(200), Some("prefix…"), Some(512), false, false)
+        .violation(&dest, Some(200), Some("prefix…"), Some(512), false, false, true)
         .unwrap();
     assert!(
         reason.contains("the needle may lie beyond the captured body snippet"),
         "a small capped snippet must carry the caveat: {reason}"
     );
-    let reason = e.violation(&dest, Some(200), None, None, false, false).unwrap();
+    let reason = e.violation(&dest, Some(200), None, None, false, false, false).unwrap();
     assert!(!reason.contains("beyond the captured body snippet"), "{reason}");
 }
 
@@ -292,7 +316,16 @@ fn header_line_validation_rejects_malformed_names_and_values() {
     );
     assert!(parse_header_line("foo bar: baz").unwrap_err().contains("HTTP token"));
     assert!(parse_header_line(": v").unwrap_err().contains("HTTP token"));
-    assert!(parse_header_line("x: a\nb").unwrap_err().contains("control character"));
+    let name_control = parse_header_line("bad\nname: v").unwrap_err();
+    assert!(
+        name_control.contains("name contains a control character"),
+        "the error must name the offending side: {name_control}"
+    );
+    let value_control = parse_header_line("x: a\nb").unwrap_err();
+    assert!(
+        value_control.contains("value contains a control character"),
+        "the error must name the offending side: {value_control}"
+    );
     assert!(parse_header_line("x: a\n").unwrap_err().contains("control character"));
     assert!(
         parse_header_line("x: a\x7fb")
@@ -361,7 +394,15 @@ fn expectation_violation_escapes_hostile_body_snippet() {
     };
     let dest: SocketAddr = "192.0.2.1:443".parse().unwrap();
     let reason = expectation
-        .violation(&dest, Some(200), Some("\x1b[31mred\nline"), Some(16), false, false)
+        .violation(
+            &dest,
+            Some(200),
+            Some("\x1b[31mred\nline"),
+            Some(16),
+            false,
+            false,
+            false,
+        )
         .expect("violation");
     assert!(reason.contains("\\x1b"), "ESC must be escaped: {reason:?}");
     assert!(reason.contains("\\n"), "newline must be escaped: {reason:?}");

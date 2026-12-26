@@ -27,7 +27,7 @@ use output::{JsonEnvelope, JsonTarget, print_json, print_stdout};
 use parallel::{note_concurrency_cap, parallel_map_with_limit, shared_semaphore};
 use progress::Progress;
 use resolve::{
-    check_stdin_conflict, parse_body, parse_custom_headers, parse_custom_servers, parse_targets,
+    check_stdin_conflict, dedup_preserving_order, parse_body, parse_custom_headers, parse_custom_servers,
     parse_targets_with_port, preflight_output_body, resolve_dns_sources, resolve_target_addresses,
     resolve_target_with_client,
 };
@@ -37,6 +37,9 @@ use std::time::Duration;
 
 const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 const SNIPPET_BODY_BYTES: u64 = ip_x::http::BODY_SNIPPET_BYTES as u64;
+const A_ONLY: &[DnsRecordType] = &[DnsRecordType::A];
+const AAAA_ONLY: &[DnsRecordType] = &[DnsRecordType::Aaaa];
+const BOTH_FAMILIES: &[DnsRecordType] = &[DnsRecordType::A, DnsRecordType::Aaaa];
 pub const DEFAULT_PORT: u16 = ip_x::http::HTTPS_DEFAULT_PORT;
 pub const DEFAULT_PLAIN_HTTP_PORT: u16 = ip_x::http::HTTP_DEFAULT_PORT;
 
@@ -171,14 +174,18 @@ where
         Ok(v) => v,
         Err(e) => return usage_error(e),
     };
-    let doh_endpoints: std::sync::Arc<[String]> = sub_m
-        .get_many::<String>("doh")
-        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
-        .into();
-    let dot_eps: std::sync::Arc<[String]> = sub_m
-        .get_many::<String>("dot")
-        .map_or_default(|vals| vals.cloned().collect::<Vec<_>>())
-        .into();
+    let doh_endpoints: std::sync::Arc<[String]> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("doh")
+            .map_or_default(std::iter::Iterator::cloned),
+    )
+    .into();
+    let dot_eps: std::sync::Arc<[String]> = dedup_preserving_order(
+        sub_m
+            .get_many::<String>("dot")
+            .map_or_default(std::iter::Iterator::cloned),
+    )
+    .into();
     let insecure = sub_m
         .try_get_one::<bool>("insecure")
         .ok()
@@ -220,12 +227,18 @@ where
         ));
     }
 
-    let dns_client = std::sync::Arc::new(DnsClient::new(&servers, timeout, 1));
+    let resolver_limit = shared_semaphore(concurrency);
+    let dns_client = std::sync::Arc::new(DnsClient::new(&servers, timeout, 1).with_resolver_limit(resolver_limit));
     let limit = shared_semaphore(concurrency);
     let target_count = targets.len();
     let progress = std::sync::Arc::new(Progress::new(target_count, sub_m.get_flag("no-color")));
     let progress_for_tasks = progress.clone();
     let targets_with_index: Vec<(usize, Target)> = targets.into_iter().enumerate().collect();
+    let record_types = match (ipv4_only, ipv6_only) {
+        (true, _) => A_ONLY,
+        (_, true) => AAAA_ONLY,
+        _ => BOTH_FAMILIES,
+    };
     let mut resolved: Vec<ResolvedTarget> =
         parallel_map_with_limit(targets_with_index, limit.clone(), move |(idx, target)| {
             let dns_client = dns_client.clone();
@@ -238,6 +251,7 @@ where
                     &dns_client,
                     doh_endpoints.as_ref(),
                     dot_eps.as_ref(),
+                    record_types,
                     insecure,
                     timeout,
                 )
@@ -277,6 +291,7 @@ where
         })
         .await;
     resolved.sort_by_key(|(idx, _, _, _, _, _)| *idx);
+    progress.finish();
     let resolver_warnings: Vec<String> = resolved
         .iter()
         .flat_map(|(_, _, _, _, _, warnings)| warnings.iter().cloned())
@@ -315,7 +330,6 @@ where
             }
         }
     }
-    progress.finish();
     let probe_items: Vec<(usize, String, SocketAddr)> = resolved
         .iter()
         .flat_map(|(idx, _, _, output, _, _)| {

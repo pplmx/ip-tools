@@ -112,6 +112,65 @@ pub fn local_dns_server(ipv4: &[&str], ipv6: &[&str]) -> SocketAddr {
     addr
 }
 
+/// A local DNS server answering A with `ipv4` and SERVFAIL for AAAA.
+pub fn servfail_aaaa_dns_server(ipv4: &[&str]) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind dns server");
+    let addr = sock.local_addr().expect("dns server address");
+    let ipv4: Vec<IpAddr> = ipv4.iter().map(|a| a.parse().unwrap()).collect();
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            if let Some(mut resp) = response(&buf[..n], &ipv4, &[]) {
+                let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+                if ancount == 0 {
+                    resp[3] = 0x82; // flags: QR|RD|RA, rcode SERVFAIL
+                }
+                let _ = sock.send_to(&resp, peer);
+            }
+        }
+    });
+    addr
+}
+
+/// A local DNS server that returns NXDOMAIN for names under `prefix` and
+/// otherwise answers A queries with `ipv4`.
+pub fn nxdomain_prefix_dns_server(ipv4: &[&str], prefix: &str) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind dns server");
+    let addr = sock.local_addr().expect("dns server address");
+    let ipv4: Vec<IpAddr> = ipv4.iter().map(|a| a.parse().unwrap()).collect();
+    let prefix = prefix.to_ascii_lowercase();
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            let query = &buf[..n];
+            let mut pos = 12usize;
+            let mut name = String::new();
+            while let Some(&len) = query.get(pos) {
+                pos += 1;
+                if len == 0 {
+                    break;
+                }
+                let Some(label) = query.get(pos..pos + usize::from(len)) else {
+                    name.clear();
+                    break;
+                };
+                name.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+                name.push('.');
+                pos += usize::from(len);
+            }
+            let nxdomain = name.starts_with(&prefix);
+            let Some(mut resp) = response(query, if nxdomain { &[] } else { &ipv4 }, &[]) else {
+                continue;
+            };
+            if nxdomain {
+                resp[3] = 0x83; // flags: QR|RD|RA, rcode NXDomain
+            }
+            let _ = sock.send_to(&resp, peer);
+        }
+    });
+    addr
+}
+
 /// A local DNS server answering every query with NXDOMAIN (rcode 3, empty
 /// answer). Used to verify that a custom resolver's nonexistent-name response
 /// stays a failure rather than being mistaken for NODATA.

@@ -12,7 +12,8 @@ Discuss non-trivial changes in an issue first.
 ## Development
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (edition 2024;
-`rust-version` in `Cargo.toml` records the MSRV). `just init` installs local
+`rust-version` in `Cargo.toml` records the MSRV), plus `just` and `uv` on
+`PATH` for the task runner and `rumdl` installation. `just init` installs local
 tools and dependencies; Git hooks in `.husky/` are installed automatically by
 `husky-rs` when `cargo test` or `just init` runs. Disable them with
 `NO_HUSKY_HOOKS=1 cargo test` or `HUSKY=0 git commit`.

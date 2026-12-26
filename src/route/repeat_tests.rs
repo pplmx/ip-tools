@@ -1,5 +1,9 @@
-use super::{TracerouteConfig, aggregate_runs, traceroute_repeat};
+use super::{
+    RouteRepeatCoverage, TracerouteConfig, aggregate_runs, record_run_coverage, traceroute, traceroute_repeat,
+    traceroute_repeat_with_coverage,
+};
 use crate::RouteHop;
+use std::time::Duration;
 
 fn hop(ttl: u8, addr: Option<&str>, rtt_ms: Option<u64>, lost: bool) -> RouteHop {
     RouteHop {
@@ -89,4 +93,56 @@ fn traceroute_repeat_rejects_zero_runs() {
     let err = traceroute_repeat("127.0.0.1".parse().unwrap(), TracerouteConfig::default(), 0)
         .expect_err("zero runs must be rejected");
     assert!(err.contains("at least 1"), "{err}");
+}
+
+#[test]
+fn traceroute_rejects_invalid_configs_before_opening_a_socket() {
+    let target = "127.0.0.1".parse().unwrap();
+    let base = TracerouteConfig::default();
+    let invalid = [
+        (TracerouteConfig { max_hops: 0, ..base }, "max_hops must be at least 1"),
+        (
+            TracerouteConfig {
+                probes_per_hop: 0,
+                ..base
+            },
+            "probes_per_hop must be at least 1",
+        ),
+        (
+            TracerouteConfig {
+                timeout: Duration::ZERO,
+                ..base
+            },
+            "timeout must be greater than zero",
+        ),
+    ];
+    for (cfg, expected) in invalid {
+        let err = traceroute(target, &cfg).expect_err("invalid config must be rejected");
+        assert!(err.contains(expected), "{err}");
+    }
+    let err = traceroute_repeat_with_coverage(target, TracerouteConfig { max_hops: 0, ..base }, 1)
+        .expect_err("repeat must reject invalid config");
+    assert!(err.contains("max_hops"), "{err}");
+}
+
+#[test]
+fn repeat_coverage_counts_each_run_that_lost_a_hop_or_missed_the_target() {
+    let destination = "192.0.2.9".parse().unwrap();
+    let mut coverage = RouteRepeatCoverage {
+        runs_with_lost_hops: 0,
+        runs_reaching_target: 0,
+    };
+    let runs = [
+        vec![
+            hop(1, Some("192.0.2.1"), Some(1), false),
+            hop(2, Some("192.0.2.9"), Some(2), false),
+        ],
+        vec![hop(1, None, None, true), hop(2, Some("192.0.2.9"), Some(2), false)],
+        vec![hop(1, Some("192.0.2.1"), Some(1), false)],
+    ];
+    for run in &runs {
+        record_run_coverage(&mut coverage, run, destination);
+    }
+    assert_eq!(coverage.runs_with_lost_hops, 1);
+    assert_eq!(coverage.runs_reaching_target, 2);
 }

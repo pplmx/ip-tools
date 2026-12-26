@@ -73,6 +73,50 @@ fn probe_flow_family_scope_empty_pool_fails_cleanly() {
 }
 
 #[test]
+fn probe_ipv4_scope_suppresses_out_of_scope_aaaa_resolver_failures() {
+    let listener = local_tcp_listener();
+    let dns_server = servfail_aaaa_dns_server(&["127.0.0.1"]);
+    let target = format!("host.example:{}", listener.port());
+
+    let scoped = cmd()
+        .args([
+            "tcp",
+            &target,
+            "--server",
+            &dns_server.to_string(),
+            "--ipv4",
+            "--strict",
+            "--timeout",
+            "800",
+        ])
+        .assert()
+        .success();
+    let err = stderr(&scoped);
+    assert!(
+        !err.contains("AAAA"),
+        "--ipv4 must not surface out-of-scope AAAA resolver failures: {err}"
+    );
+
+    let unscoped = cmd()
+        .args([
+            "tcp",
+            &target,
+            "--server",
+            &dns_server.to_string(),
+            "--strict",
+            "--timeout",
+            "800",
+        ])
+        .assert()
+        .failure();
+    let err = stderr(&unscoped);
+    assert!(
+        err.contains("Warning: resolver") && err.contains("AAAA"),
+        "without a family scope the AAAA failure must remain visible: {err}"
+    );
+}
+
+#[test]
 fn probe_flow_keeps_non_default_target_ports_in_json_and_csv() {
     let dns_server = local_dns_server(&["127.0.0.1"], &[]);
     let listener = local_tcp_listener();
@@ -120,7 +164,7 @@ fn probe_flow_keeps_non_default_target_ports_in_json_and_csv() {
 
 #[test]
 fn probe_flow_csv_rows_keep_input_order_across_resolved_and_unresolved_targets() {
-    let dns_server = local_dns_server(&["127.0.0.1"], &[]);
+    let dns_server = nxdomain_prefix_dns_server(&["127.0.0.1"], "missing.");
     let listener = local_tcp_listener();
     let resolved = format!("host.example:{}", listener.port());
     let assert = cmd()

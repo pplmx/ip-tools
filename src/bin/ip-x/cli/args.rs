@@ -725,6 +725,7 @@ pub(super) struct Expectation {
 }
 
 impl Expectation {
+    #[allow(clippy::too_many_arguments)] // direct snapshot inputs from one observation
     pub(super) fn violation(
         &self,
         destination: &std::net::SocketAddr,
@@ -733,6 +734,7 @@ impl Expectation {
         body_bytes: Option<u64>,
         failed: bool,
         local_io_failed: bool,
+        body_capped: bool,
     ) -> Option<String> {
         if failed {
             let reason = if local_io_failed {
@@ -757,8 +759,7 @@ impl Expectation {
             if !found {
                 let shown = body.map_or_else(|| "none".to_string(), escape_control_chars);
                 let mut reason = format!("body missing {needle:?} (snippet {shown})");
-                let snippet_truncated =
-                    body_bytes.is_some_and(|n| n > SNIPPET_BODY_BYTES) || body.is_some_and(|b| b.ends_with('…'));
+                let snippet_truncated = body_capped || body_bytes.is_some_and(|n| n > SNIPPET_BODY_BYTES);
                 if snippet_truncated {
                     reason.push_str(" (the needle may lie beyond the captured body snippet)");
                 }

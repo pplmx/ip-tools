@@ -1,6 +1,6 @@
 use super::output::{JsonEnvelope, csv_field, opt_u64, print_json, print_stdout};
 use super::parallel::{parallel_map_with_limit, shared_semaphore};
-use super::{DEFAULT_PORT, resolve_target_addresses};
+use super::resolve_target_addresses;
 use clap::ArgMatches;
 use ip_x::RouteHop;
 use ip_x::RouteRepeat;
@@ -30,7 +30,7 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
         return super::usage_error("--count is at most 65535 for route (the per-hop aggregate is 16-bit)");
     }
 
-    let target = match Target::parse(target_str, DEFAULT_PORT) {
+    let target = match Target::parse(target_str, 0) {
         Ok(t) => t,
         Err(e) => return super::usage_error(e),
     };
@@ -134,29 +134,26 @@ async fn run_route_repeat(
     output: RouteOutput,
 ) -> ExitCode {
     let hostname_timeout = cfg.timeout;
-    let mut repeat = match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat(dest_ip, cfg, count)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return report_route_error(output.json, output.csv, target, count, &e),
-        Err(e) => {
-            return report_route_error(
-                output.json,
-                output.csv,
-                target,
-                count,
-                &format!("traceroute task failed: {e}"),
-            );
-        }
-    };
+    let (mut repeat, coverage) =
+        match tokio::task::spawn_blocking(move || ip_route::traceroute_repeat_with_coverage(dest_ip, cfg, count)).await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => return report_route_error(output.json, output.csv, target, count, &e),
+            Err(e) => {
+                return report_route_error(
+                    output.json,
+                    output.csv,
+                    target,
+                    count,
+                    &format!("traceroute task failed: {e}"),
+                );
+            }
+        };
 
     resolve_repeat_hostnames(&mut repeat, hostname_timeout).await;
 
     let strict = sub_m.get_flag("strict");
-    let reached = repeat_reached(&repeat, dest_ip);
-    let lost = if strict {
-        repeat.hops.iter().filter(|h| h.answered == 0).count()
-    } else {
-        0
-    };
+    let reached = coverage.runs_reaching_target == count;
 
     let out_ok = if output.csv {
         print_stdout(&render_route_repeat_csv(&repeat))
@@ -174,12 +171,18 @@ async fn run_route_repeat(
     if !out_ok {
         return ExitCode::FAILURE;
     }
-    if lost > 0 {
-        eprintln!("Error: {lost} route hop(s) entirely lost across {count} runs (--strict)");
+    if strict && coverage.runs_with_lost_hops > 0 {
+        eprintln!(
+            "Error: {} of {count} route run(s) had lost hop(s) (--strict)",
+            coverage.runs_with_lost_hops
+        );
         return ExitCode::FAILURE;
     }
     if strict && !reached {
-        eprintln!("Error: destination {dest_ip} was not reached across {count} run(s) (--strict)");
+        eprintln!(
+            "Error: destination {dest_ip} was reached in {}/{count} run(s) (--strict)",
+            coverage.runs_reaching_target
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -380,12 +383,8 @@ fn single_reached(hops: &[RouteHop], dest_ip: IpAddr) -> bool {
     hops.iter().any(|hop| hop.addr == Some(dest_ip))
 }
 
-fn repeat_reached(repeat: &RouteRepeat, dest_ip: IpAddr) -> bool {
-    repeat.hops.iter().any(|hop| hop.addrs.contains(&dest_ip))
-}
-
 fn route_port_note(target: &Target) -> Option<String> {
-    (target.port != DEFAULT_PORT).then(|| {
+    (target.port != 0).then(|| {
         format!(
             "ignoring the :{} port of {} (route uses UDP/ICMP probes, not a TCP destination port)",
             target.port, target.host
@@ -447,7 +446,7 @@ mod tests {
 
     #[test]
     fn route_reported_target_normalizes_port_and_whitespace() {
-        let target = Target::parse("  example.com:8080  ", DEFAULT_PORT).expect("target");
+        let target = Target::parse("  example.com:8080  ", 0).expect("target");
         assert_eq!(target.host, "example.com");
         assert!(route_port_note(&target).is_some());
     }
@@ -634,36 +633,19 @@ mod tests {
         };
         assert!(!single_reached(std::slice::from_ref(&intermediate), destination));
         assert!(single_reached(&[intermediate, reached_hop], destination));
-        let repeat = RouteRepeat {
-            runs: 1,
-            hops: vec![
-                ip_x::RouteHopStats {
-                    ttl: 1,
-                    answered: 1,
-                    addrs: vec!["192.0.2.254".parse().unwrap()],
-                    hostname: None,
-                    rtt: LatencyStats::default().summarize(),
-                    path_changed: false,
-                },
-                ip_x::RouteHopStats {
-                    ttl: 2,
-                    answered: 1,
-                    addrs: vec![destination],
-                    hostname: None,
-                    rtt: LatencyStats::default().summarize(),
-                    path_changed: false,
-                },
-            ],
-        };
-        assert!(repeat_reached(&repeat, destination));
     }
 
     #[test]
-    fn route_port_note_reports_only_non_default_ports() {
-        let default = Target::parse("example.com", DEFAULT_PORT).expect("default target");
+    fn route_port_note_reports_only_explicit_ports() {
+        let default = Target::parse("example.com", 0).expect("default target");
         assert!(route_port_note(&default).is_none());
-        let custom = Target::parse("example.com:8080", DEFAULT_PORT).expect("custom target");
+        let custom = Target::parse("example.com:8080", 0).expect("custom target");
         let note = route_port_note(&custom).expect("custom port note");
         assert!(note.contains("8080") && note.contains("example.com"), "{note}");
+        let explicit_default = Target::parse("example.com:443", 0).expect("explicit default-port target");
+        assert!(
+            route_port_note(&explicit_default).is_some(),
+            "explicit :443 is still ignored"
+        );
     }
 }

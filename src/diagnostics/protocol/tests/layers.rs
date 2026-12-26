@@ -320,6 +320,40 @@ fn consistency_flags_cross_family_status_divergence() {
 }
 
 #[test]
+fn consistency_does_not_misread_within_family_protocols_as_family_divergence() {
+    let obs = [
+        http("1.1.1.1:443", "HTTP/1.1", Some(200), None),
+        http("1.1.1.1:443", "HTTP/2", Some(404), None),
+        http("[2606:4700::1]:443", "HTTP/1.1", Some(200), None),
+    ];
+    let mut out = Vec::new();
+    http_consistency_rules(&input(&[], &obs, &[]), &mut out);
+    assert!(
+        out.iter().all(|d| d.rule != "http_address_family_divergence"),
+        "a protocol present only in one family must not look like a family split: {out:?}"
+    );
+}
+
+#[test]
+fn consistency_skips_family_verdict_when_address_divergence_exists_within_a_family() {
+    let obs = [
+        http("1.1.1.1:443", "HTTP/1.1", Some(200), None),
+        http("1.1.1.2:443", "HTTP/1.1", Some(503), None),
+        http("[2606:4700::1]:443", "HTTP/1.1", Some(200), None),
+    ];
+    let mut out = Vec::new();
+    http_consistency_rules(&input(&[], &obs, &[]), &mut out);
+    assert!(
+        out.iter().any(|d| d.rule == "http_address_divergence"),
+        "within-family address divergence must still be reported: {out:?}"
+    );
+    assert!(
+        out.iter().all(|d| d.rule != "http_address_family_divergence"),
+        "ambiguous family status sets must not emit a family verdict: {out:?}"
+    );
+}
+
+#[test]
 fn consistency_flags_cross_address_status_divergence() {
     let obs = [
         http("1.1.1.1:443", "HTTP/1.1", Some(200), None),
@@ -662,6 +696,7 @@ fn tls_layer_recognizes_failed_certificate_embedded_in_http_observation() {
             not_before_utc: None,
             not_after_utc: Some("2030-01-01T00:00:00Z".into()),
             sans: vec!["example.com".into()],
+            ip_sans: Vec::new(),
         }),
         latency_ms: None,
         failure: Some(ProbeError {

@@ -291,6 +291,23 @@ fn dns_cli_notes_an_ignored_target_port_on_stderr() {
         !err.contains("ignoring the :"),
         "a bare hostname must not trigger the port note: {err}"
     );
+    let err = stderr(
+        &cmd()
+            .args([
+                "dns",
+                "host.example:443",
+                "--server",
+                &server.to_string(),
+                "--timeout",
+                "1200",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(
+        err.contains("ignoring the :443 port of host.example"),
+        "an explicit :443 target port is still ignored by DNS and must be noted: {err}"
+    );
 }
 
 #[test]

@@ -10,13 +10,17 @@ license = "MIT OR Apache-2.0"
 keywords = ["network", "diagnostics", "dns", "http", "quic"]
 categories = ["command-line-utilities", "network-programming"]
 exclude = [
+    ".editorconfig",
     ".github/**",
+    ".gitignore",
     ".husky/**",
     "AGENTS.md",
     "api-baseline.txt",
     "deny.toml",
     "justfile",
     ".rumdl.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
 ]
 
 [features]

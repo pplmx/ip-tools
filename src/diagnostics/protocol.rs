@@ -87,47 +87,58 @@ pub(super) fn tls_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>)
     }
 }
 
+fn http_failure_flags(h: &HttpObservation, input: &DiagnosticInput) -> (bool, bool) {
+    let tls_evidence = h.tls.as_ref().is_some_and(|t| {
+        t.success
+            || t.failure.as_ref().is_some_and(|e| {
+                e.stage == Some(ProbeStage::Tls)
+                    || matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate)
+            })
+    });
+    let post_connect_evidence = tls_evidence || h.failure.as_ref().is_some_and(|e| e.stage == Some(ProbeStage::Http));
+    let inherited_tcp = h.failure.is_some()
+        && !post_connect_evidence
+        && input.tcp.iter().any(|t| t.destination == h.destination && !t.success);
+    let own_failure = h.failure.as_ref().is_some_and(|e| {
+        if matches!(
+            e.kind,
+            FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate | FailureKind::Io
+        ) || matches!(e.stage, Some(ProbeStage::Tcp | ProbeStage::Tls | ProbeStage::Quic))
+        {
+            return false;
+        }
+        if h.protocol.as_deref() == Some("HTTP/3") {
+            if tls_evidence {
+                true
+            } else {
+                matches!(e.kind, FailureKind::Http | FailureKind::Protocol)
+            }
+        } else if tls_evidence {
+            true
+        } else {
+            match e.kind {
+                FailureKind::Http | FailureKind::Protocol => true,
+                FailureKind::Timeout => !matches!(e.stage, Some(ProbeStage::Tcp | ProbeStage::Tls)),
+                _ => false,
+            }
+        }
+    });
+    (inherited_tcp, own_failure)
+}
+
+pub(super) fn http_failure_inherited_tcp(h: &HttpObservation, input: &DiagnosticInput) -> bool {
+    http_failure_flags(h, input).0
+}
+
+pub(super) fn http_failure_covered_by_layer(h: &HttpObservation, input: &DiagnosticInput) -> bool {
+    let (inherited_tcp, own_failure) = http_failure_flags(h, input);
+    (own_failure && !inherited_tcp) || h.status.is_some_and(|s| s >= 400)
+}
+
 pub(super) fn http_layer_rules(input: &DiagnosticInput, out: &mut Vec<Diagnosis>) {
     let mut failing: Vec<String> = Vec::new();
     for h in input.http {
-        let tls_evidence = h.tls.as_ref().is_some_and(|t| {
-            t.success
-                || t.failure.as_ref().is_some_and(|e| {
-                    e.stage == Some(ProbeStage::Tls)
-                        || matches!(e.kind, FailureKind::TlsHandshake | FailureKind::Certificate)
-                })
-        });
-        let post_connect_evidence =
-            tls_evidence || h.failure.as_ref().is_some_and(|e| e.stage == Some(ProbeStage::Http));
-        let inherited_tcp = h.failure.is_some()
-            && !post_connect_evidence
-            && input.tcp.iter().any(|t| t.destination == h.destination && !t.success);
-        let own_failure = h.failure.as_ref().is_some_and(|e| {
-            if matches!(
-                e.kind,
-                FailureKind::Quic | FailureKind::TlsHandshake | FailureKind::Certificate | FailureKind::Io
-            ) || matches!(e.stage, Some(ProbeStage::Tcp | ProbeStage::Tls | ProbeStage::Quic))
-            {
-                return false;
-            }
-            if h.protocol.as_deref() == Some("HTTP/3") {
-                if tls_evidence {
-                    true
-                } else {
-                    matches!(e.kind, FailureKind::Http | FailureKind::Protocol)
-                }
-            } else if tls_evidence {
-                true
-            } else {
-                match e.kind {
-                    FailureKind::Http | FailureKind::Protocol => true,
-                    FailureKind::Timeout => !matches!(e.stage, Some(ProbeStage::Tcp | ProbeStage::Tls)),
-                    _ => false,
-                }
-            }
-        });
-        let layer_failed = (own_failure && !inherited_tcp) || h.status.is_some_and(|s| s >= 400);
-        if layer_failed {
+        if http_failure_covered_by_layer(h, input) {
             let outcome = match (h.status, h.failure.as_ref()) {
                 (Some(status), Some(err)) => format!("{status} ({})", err.kind),
                 (Some(status), None) => status.to_string(),
@@ -530,7 +541,7 @@ pub(super) fn certificate_coverage_rules(input: &DiagnosticInput, out: &mut Vec<
             }
             continue;
         }
-        if !crate::cert::cert_covers_hostname(&t.sni, &cert.sans) {
+        if !cert.covers_hostname(&t.sni) {
             let summary = format!(
                 "Certificate for {} does not cover the presented hostname (subject {})",
                 t.sni, cert.subject
@@ -625,27 +636,40 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
         })
         .collect();
 
-    let family_status = |ipv4: bool| -> Vec<u16> {
-        input
-            .http
-            .iter()
-            .filter(|h| h.failure.is_none() && h.body_bytes.is_some() && h.destination.is_ipv4() == ipv4)
-            .filter_map(|h| h.status)
-            .collect()
-    };
-    let v4 = family_status(true);
-    let v6 = family_status(false);
-    let status_set = |statuses: &[u16]| statuses.iter().copied().collect::<std::collections::BTreeSet<_>>();
-    let family_divergence: Option<String> = if !v4.is_empty() && !v6.is_empty() && status_set(&v4) != status_set(&v6) {
-        let render = |name: &str, raw: &[u16]| {
-            format!(
-                "{name}({})",
-                raw.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
-            )
-        };
-        Some(format!("{} vs {}", render("IPv4", &v4), render("IPv6", &v6)))
-    } else {
-        None
+    let mut per_proto_family: std::collections::BTreeMap<
+        (String, bool),
+        std::collections::BTreeMap<std::net::SocketAddr, u16>,
+    > = std::collections::BTreeMap::new();
+    for h in input.http {
+        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() && h.body_bytes.is_some() {
+            per_proto_family
+                .entry((h.protocol.clone().unwrap(), h.destination.is_ipv4()))
+                .or_default()
+                .insert(h.destination, h.status.unwrap_or(0));
+        }
+    }
+    let family_divergence: Option<String> = {
+        let protocols: std::collections::BTreeSet<&str> =
+            per_proto_family.keys().map(|(protocol, _)| protocol.as_str()).collect();
+        let mut details = Vec::new();
+        for protocol in protocols {
+            let statuses = |ipv4: bool| -> std::collections::BTreeSet<u16> {
+                per_proto_family
+                    .get(&(protocol.to_string(), ipv4))
+                    .into_iter()
+                    .flat_map(|by_addr| by_addr.values().copied())
+                    .collect()
+            };
+            let v4 = statuses(true);
+            let v6 = statuses(false);
+            if v4.is_empty() || v6.is_empty() || v4.len() != 1 || v6.len() != 1 || v4 == v6 {
+                continue;
+            }
+            let v4_status = v4.iter().next().copied().unwrap_or(0);
+            let v6_status = v6.iter().next().copied().unwrap_or(0);
+            details.push(format!("{protocol}: IPv4({v4_status}) vs IPv6({v6_status})"));
+        }
+        (!details.is_empty()).then(|| details.join("; "))
     };
 
     if !proto_divergences.is_empty() {
@@ -686,18 +710,6 @@ pub(super) fn http_consistency_rules(input: &DiagnosticInput, out: &mut Vec<Diag
         });
     }
 
-    let mut per_proto_family: std::collections::BTreeMap<
-        (String, bool),
-        std::collections::BTreeMap<std::net::SocketAddr, u16>,
-    > = std::collections::BTreeMap::new();
-    for h in input.http {
-        if h.failure.is_none() && h.status.is_some() && h.protocol.is_some() && h.body_bytes.is_some() {
-            per_proto_family
-                .entry((h.protocol.clone().unwrap(), h.destination.is_ipv4()))
-                .or_default()
-                .insert(h.destination, h.status.unwrap_or(0));
-        }
-    }
     let address_divergences: Vec<String> = per_proto_family
         .iter()
         .filter_map(|((proto, _ipv4), by_addr)| {

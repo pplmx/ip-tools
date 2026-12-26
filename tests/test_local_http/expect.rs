@@ -287,6 +287,39 @@ async fn http1_205_without_content_length_is_bodyless() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn http1_204_with_nonzero_content_length_is_an_http_failure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf).await;
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 5\r\n\r\n")
+            .await
+            .expect("write 204");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let obs = tokio::time::timeout(
+        Duration::from_secs(2),
+        http_probe(addr, http_plain("localhost", "GET", "/", Duration::from_millis(800))),
+    )
+    .await
+    .expect("invalid 204 must not stall the probe");
+    assert_eq!(obs.status, Some(204), "{obs:?}");
+    let failure = obs.failure.expect("non-zero content-length on 204 must fail");
+    assert_eq!(failure.kind, ip_x::model::FailureKind::Http, "{failure:?}");
+    assert!(
+        failure.message.contains("204") && failure.message.contains("content-length"),
+        "failure must explain the 204 length violation: {failure:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn http1_transfer_encoding_header_is_not_forwarded() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

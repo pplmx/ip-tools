@@ -1,5 +1,5 @@
 use crate::model::{LatencyStats, LatencySummary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -67,73 +67,143 @@ pub struct RouteRepeat {
     pub hops: Vec<RouteHopStats>,
 }
 
-/// Aggregate repeated traceroute runs per hop.
-#[must_use]
-pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
-    let mut by_ttl: BTreeMap<u8, (u16, Vec<IpAddr>, Option<String>, LatencyStats)> = BTreeMap::new();
-    for run in hops_by_run {
+/// Per-run strict-mode coverage for a repeated traceroute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteRepeatCoverage {
+    /// Number of runs that had at least one lost hop.
+    pub runs_with_lost_hops: usize,
+    /// Number of runs that reached the target address.
+    pub runs_reaching_target: usize,
+}
+
+#[derive(Default)]
+struct HopAccumulator {
+    answered: u16,
+    addrs: Vec<IpAddr>,
+    seen: HashSet<IpAddr>,
+    hostname: Option<String>,
+    latency: LatencyStats,
+}
+
+#[derive(Default)]
+struct RepeatAccumulator {
+    by_ttl: BTreeMap<u8, HopAccumulator>,
+}
+
+impl RepeatAccumulator {
+    fn push_run(&mut self, run: &[RouteHop]) {
         for hop in run {
-            let entry = by_ttl
-                .entry(hop.ttl)
-                .or_insert_with(|| (0, Vec::new(), None, LatencyStats::default()));
+            let entry = self.by_ttl.entry(hop.ttl).or_default();
             if hop.lost {
                 continue;
             }
-            entry.0 = entry.0.saturating_add(1);
+            entry.answered = entry.answered.saturating_add(1);
             if let Some(addr) = hop.addr
-                && !entry.1.contains(&addr)
+                && entry.seen.insert(addr)
             {
-                entry.1.push(addr);
+                entry.addrs.push(addr);
             }
             if let Some(ms) = hop.rtt_ms {
-                entry.3.push(ms);
+                entry.latency.push(ms);
             }
             if let Some(name) = &hop.hostname
-                && entry.2.is_none()
+                && entry.hostname.is_none()
                 && !name.is_empty()
             {
-                entry.2 = Some(name.clone());
+                entry.hostname = Some(name.clone());
             }
         }
     }
-    let runs = hops_by_run.len();
-    let hops = by_ttl
-        .into_iter()
-        .map(|(ttl, (answered, addrs, hostname, latency))| RouteHopStats {
-            ttl,
-            answered,
-            path_changed: addrs.len() > 1,
-            addrs,
-            hostname,
-            rtt: latency.summarize(),
-        })
-        .collect();
-    RouteRepeat { runs, hops }
+
+    fn finish(self, runs: usize) -> RouteRepeat {
+        let hops = self
+            .by_ttl
+            .into_iter()
+            .map(|(ttl, hop)| RouteHopStats {
+                ttl,
+                answered: hop.answered,
+                path_changed: hop.addrs.len() > 1,
+                addrs: hop.addrs,
+                hostname: hop.hostname,
+                rtt: hop.latency.summarize(),
+            })
+            .collect();
+        RouteRepeat { runs, hops }
+    }
+}
+
+fn record_run_coverage(coverage: &mut RouteRepeatCoverage, run: &[RouteHop], target: IpAddr) {
+    if run.iter().any(|hop| hop.lost) {
+        coverage.runs_with_lost_hops += 1;
+    }
+    if run.iter().any(|hop| hop.addr == Some(target)) {
+        coverage.runs_reaching_target += 1;
+    }
+}
+
+/// Aggregate repeated traceroute runs per hop.
+#[must_use]
+pub fn aggregate_runs(hops_by_run: &[Vec<RouteHop>]) -> RouteRepeat {
+    let mut accumulator = RepeatAccumulator::default();
+    for run in hops_by_run {
+        accumulator.push_run(run);
+    }
+    accumulator.finish(hops_by_run.len())
+}
+
+/// Run `count` traces, aggregate them per hop, and report strict-mode coverage.
+///
+/// # Errors
+///
+/// Returns an error when `count` is zero, the config is invalid, or a platform
+/// or socket error from the trace occurs.
+pub fn traceroute_repeat_with_coverage(
+    target: IpAddr,
+    cfg: TracerouteConfig,
+    count: usize,
+) -> Result<(RouteRepeat, RouteRepeatCoverage), String> {
+    if count == 0 {
+        return Err("traceroute repeat count must be at least 1".to_string());
+    }
+    let mut accumulator = RepeatAccumulator::default();
+    let mut coverage = RouteRepeatCoverage {
+        runs_with_lost_hops: 0,
+        runs_reaching_target: 0,
+    };
+    for _ in 0..count {
+        let run = traceroute(target, &cfg)?;
+        record_run_coverage(&mut coverage, &run, target);
+        accumulator.push_run(&run);
+    }
+    Ok((accumulator.finish(count), coverage))
 }
 
 /// Run `count` traces and aggregate them per hop.
 ///
 /// # Errors
 ///
-/// Returns an error when `count` is zero, or a platform or socket error from
-/// the trace.
+/// Returns an error when `count` is zero, the config is invalid, or a platform
+/// or socket error from the trace occurs.
 pub fn traceroute_repeat(target: IpAddr, cfg: TracerouteConfig, count: usize) -> Result<RouteRepeat, String> {
-    if count == 0 {
-        return Err("traceroute repeat count must be at least 1".to_string());
-    }
-    let mut runs = Vec::with_capacity(count);
-    for _ in 0..count {
-        runs.push(traceroute(target, &cfg)?);
-    }
-    Ok(aggregate_runs(&runs))
+    traceroute_repeat_with_coverage(target, cfg, count).map(|(repeat, _)| repeat)
 }
 
 /// Trace the route to `target`.
 ///
 /// # Errors
 ///
-/// Returns a platform or socket error, or an unsupported-platform message.
+/// Returns an error for an invalid config, or a platform or socket error or
+/// unsupported-platform message.
 pub fn traceroute(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop>, String> {
+    if cfg.max_hops == 0 {
+        return Err("traceroute max_hops must be at least 1".to_string());
+    }
+    if cfg.probes_per_hop == 0 {
+        return Err("traceroute probes_per_hop must be at least 1".to_string());
+    }
+    if cfg.timeout.is_zero() {
+        return Err("traceroute timeout must be greater than zero".to_string());
+    }
     #[cfg(target_os = "linux")]
     {
         traceroute_linux(target, cfg)
@@ -177,7 +247,7 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
             if let Err(e) = udp.set_ttl(u32::from(ttl)) {
                 return Err(format!("failed to set TTL {ttl}: {e}"));
             }
-            let probe_dest = SocketAddr::new(target, 33_434 + u16::from(probe));
+            let probe_dest = SocketAddr::new(target, probe_destination_port(ttl, probe));
             let probe_payload = next_probe_payload();
             if let Err(e) = udp.send_to(&probe_payload, probe_dest) {
                 return Err(format!("failed to send traceroute probe to {probe_dest}: {e}"));
@@ -214,6 +284,11 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
     }
 
     Ok(hops)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_destination_port(ttl: u8, probe: u8) -> u16 {
+    (u16::from(ttl) << 8) | u16::from(probe)
 }
 
 #[cfg(target_os = "linux")]

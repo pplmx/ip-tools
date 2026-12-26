@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::cert::{CERT_EXPIRY_WINDOW_DAYS, cert_covers_hostname};
+use crate::cert::CERT_EXPIRY_WINDOW_DAYS;
 use crate::model::{CertificateSummary, TlsObservation};
 use crate::style::Style;
 use crate::text::escape_control_chars;
@@ -32,7 +32,7 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
             // Render the captured leaf certificate even after validation failure.
             if let Some(cert) = &obs.certificate {
                 let _ = writeln!(out, "    cert : {}", render_cert(*style, cert));
-                let covers = if cert_covers_hostname(&obs.sni, &cert.sans) {
+                let covers = if cert.covers_hostname(&obs.sni) {
                     style.pass("yes")
                 } else {
                     style.fail("no")
@@ -54,7 +54,7 @@ pub fn render_tls(style: &Style, observations: &[TlsObservation]) -> String {
         }
         if let Some(cert) = &obs.certificate {
             let _ = writeln!(out, "    cert : {}", render_cert(*style, cert));
-            let covers = if cert_covers_hostname(&obs.sni, &cert.sans) {
+            let covers = if cert.covers_hostname(&obs.sni) {
                 style.pass("yes")
             } else {
                 style.fail("no")

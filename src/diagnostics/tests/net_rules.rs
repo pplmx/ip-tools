@@ -336,6 +336,7 @@ fn certificate_coverage_uses_http_embedded_tls_evidence() {
         not_before_utc: None,
         not_after_utc: None,
         sans: vec!["wrong.example".into()],
+        ip_sans: Vec::new(),
     };
     let mut http = HttpObservation::base(dest, "example.com", "GET", "/");
     http.protocol = Some("HTTP/3".into());

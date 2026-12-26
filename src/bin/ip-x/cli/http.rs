@@ -6,7 +6,7 @@ use ip_x::http::HttpProbeOptions;
 use ip_x::http2 as ip_http2;
 use ip_x::http3 as ip_http3;
 use ip_x::model::{FailureKind, HttpObservation};
-use ip_x::report::{cert_covers_hostname, render_http, render_http_plain};
+use ip_x::report::{curated_response_header, render_http, render_http_plain};
 use ip_x::style::Style;
 use ip_x::target::strip_host_brackets;
 use ip_x::tls::{TlsProtocol, TlsTrust};
@@ -187,6 +187,7 @@ pub(super) fn expect_check(expectation: Option<super::Expectation>) -> Option<su
             obs.body_bytes,
             probe_failed(obs),
             local_io_failed,
+            obs.body_capped,
         )
     }) as super::ExpectCheck<HttpObservation>)
 }
@@ -241,7 +242,7 @@ pub(super) fn render_http_csv(rows: &[CsvRow<'_, HttpObservation>]) -> String {
                     out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
                     out.push(',');
                     out.push_str(match cert {
-                        Some(c) if cert_covers_hostname(presented_sni, &c.sans) => "yes",
+                        Some(c) if c.covers_hostname(presented_sni) => "yes",
                         Some(_) => "no",
                         None => "",
                     });
@@ -266,31 +267,12 @@ pub(super) fn render_http_csv(rows: &[CsvRow<'_, HttpObservation>]) -> String {
 }
 
 fn curated_headers_csv(headers: &[(String, String)]) -> String {
-    let mut parts = Vec::new();
-    for (name, value) in headers {
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "server"
-                | "via"
-                | "x-powered-by"
-                | "x-served-by"
-                | "x-cache"
-                | "x-cache-hits"
-                | "cf-ray"
-                | "cf-cache-status"
-                | "age"
-                | "cache-control"
-                | "expires"
-                | "etag"
-                | "last-modified"
-                | "content-type"
-                | "alt-svc"
-                | "set-cookie"
-        ) {
-            parts.push(format!("{name}: {value}"));
-        }
-    }
-    parts.join("; ")
+    headers
+        .iter()
+        .filter(|(name, _)| curated_response_header(name))
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -335,6 +317,11 @@ mod tests {
             not_before_utc: None,
             not_after_utc: Some("2027-01-01T00:00:00Z".into()),
             sans: sans.iter().map(|s| (*s).to_string()).collect(),
+            ip_sans: sans
+                .iter()
+                .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 

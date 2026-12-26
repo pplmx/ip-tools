@@ -2,10 +2,33 @@
 
 use std::fmt::Write as _;
 
-use crate::cert::cert_covers_hostname;
 use crate::model::HttpObservation;
 use crate::style::Style;
 use crate::text::escape_control_chars;
+
+/// Whether a response header belongs in the curated diagnostic view.
+#[must_use]
+pub fn curated_response_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "server"
+            | "via"
+            | "x-powered-by"
+            | "x-served-by"
+            | "x-cache"
+            | "x-cache-hits"
+            | "cf-ray"
+            | "cf-cache-status"
+            | "age"
+            | "cache-control"
+            | "expires"
+            | "etag"
+            | "last-modified"
+            | "content-type"
+            | "alt-svc"
+            | "set-cookie"
+    )
+}
 
 use super::tls::render_cert;
 use super::{ms_or_dash, presented_name_differs};
@@ -97,7 +120,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
             // Certificate and SAN coverage stay visible under `--insecure`.
             if let Some(cert) = &tls.certificate {
                 let _ = writeln!(out, "    cert : {}", render_cert(style, cert));
-                let covers = if cert_covers_hostname(&tls.sni, &cert.sans) {
+                let covers = if cert.covers_hostname(&tls.sni) {
                     style.pass("yes")
                 } else {
                     style.fail("no")
@@ -107,25 +130,7 @@ fn render_http_impl(style: Style, plain: bool, observations: &[HttpObservation])
         }
         // Curated diagnostic headers; full headers remain in JSON.
         for (name, value) in &obs.headers {
-            if matches!(
-                name.to_ascii_lowercase().as_str(),
-                "server"
-                    | "via"
-                    | "x-powered-by"
-                    | "x-served-by"
-                    | "x-cache"
-                    | "x-cache-hits"
-                    | "cf-ray"
-                    | "cf-cache-status"
-                    | "age"
-                    | "cache-control"
-                    | "expires"
-                    | "etag"
-                    | "last-modified"
-                    | "content-type"
-                    | "alt-svc"
-                    | "set-cookie"
-            ) {
+            if curated_response_header(name) {
                 let _ = writeln!(
                     out,
                     "    {}: {}",

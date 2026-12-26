@@ -1,7 +1,7 @@
 use crate::http::HttpProbeOptions;
 use crate::http::shared::{
     BodyCollector, body_write_failure, collect_response_headers, parse_content_length, response_has_no_body,
-    validate_probe_inputs, validate_request_authority, write_body_file_async,
+    validate_probe_inputs, validate_request_authority, validate_response_content_length, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::tls::TlsObservation;
@@ -9,19 +9,25 @@ use crate::model::{FailureKind, ProbeError, ProbeStage};
 use bytes::Buf;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type CapturedCertificate = Arc<Mutex<Option<crate::model::CertificateSummary>>>;
 
-static QUIC_CONFIGS: std::sync::LazyLock<std::sync::RwLock<HashMap<bool, QuinnClientConfig>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+static INSECURE_QUIC_CONFIG: std::sync::LazyLock<Result<QuinnClientConfig, String>> = std::sync::LazyLock::new(|| {
+    let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Tls13);
+    build_quic_config((*cfg).clone())
+});
 
 fn build_quic_config(rustls_cfg: rustls::ClientConfig) -> Result<QuinnClientConfig, String> {
     let quic_cfg = QuicClientConfig::try_from(rustls_cfg).map_err(|e| format!("invalid QUIC config: {e}"))?;
-    Ok(QuinnClientConfig::new(Arc::new(quic_cfg)))
+    let mut config = QuinnClientConfig::new(Arc::new(quic_cfg));
+    let mut transport = quinn::TransportConfig::default();
+    // QUIC's built-in idle timeout must not expire before the probe deadline.
+    transport.max_idle_timeout(None);
+    config.transport_config(Arc::new(transport));
+    Ok(config)
 }
 
 fn quic_client_config(
@@ -32,19 +38,10 @@ fn quic_client_config(
             let (cfg, captured) = crate::tls::recording_client_config(&[b"h3"], roots, crate::tls::TlsProtocol::Tls13);
             Ok((build_quic_config((*cfg).clone())?, Some(captured)))
         }
-        crate::tls::TlsMode::Insecure => {
-            if let Some(config) = QUIC_CONFIGS
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&true)
-            {
-                return Ok((config.clone(), None));
-            }
-            let cfg = crate::tls::insecure_client_config(&[b"h3"], crate::tls::TlsProtocol::Tls13);
-            let config = build_quic_config((*cfg).clone())?;
-            let mut cache = QUIC_CONFIGS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok((cache.entry(true).or_insert(config).clone(), None))
-        }
+        crate::tls::TlsMode::Insecure => match &*INSECURE_QUIC_CONFIG {
+            Ok(config) => Ok((config.clone(), None)),
+            Err(message) => Err(message.clone()),
+        },
     }
 }
 
@@ -197,21 +194,20 @@ async fn probe_impl(
     base.tls = Some(quic_tls_summary(&quic_conn, destination, host, tls_handshake_ms));
 
     let h3_quinn = h3_quinn::Connection::new(quic_conn.clone());
-    let (driver, mut send_request) = match tokio::time::timeout(
-        crate::time::remaining_timeout(deadline, timeout),
-        h3::client::new(h3_quinn),
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return base.with_failure(failure(FailureKind::Http, format!("http/3 setup failed: {e}"))),
-        Err(_) => {
-            return base.with_failure(failure(
-                FailureKind::Timeout,
-                format!("http/3 setup to {destination} timed out after {timeout:?}"),
-            ));
-        }
-    };
+    let mut h3_builder = h3::client::builder();
+    h3_builder.max_field_section_size(u64::from(crate::http::shared::MAX_RESPONSE_HEADER_BYTES));
+    let h3_setup = h3_builder.build(h3_quinn);
+    let (driver, mut send_request) =
+        match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), h3_setup).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return base.with_failure(failure(FailureKind::Http, format!("http/3 setup failed: {e}"))),
+            Err(_) => {
+                return base.with_failure(failure(
+                    FailureKind::Timeout,
+                    format!("http/3 setup to {destination} timed out after {timeout:?}"),
+                ));
+            }
+        };
     let _driver = crate::http::shared::DriverGuard::spawn(
         async move {
             let mut driver = driver;
@@ -382,12 +378,21 @@ async fn probe_impl(
             );
         }
     };
+    if let Err(msg) = validate_response_content_length(status, declared_length) {
+        return failure_observation(
+            FailureKind::Http,
+            format!("invalid content-length in HTTP/3 response: {msg}"),
+            None,
+            false,
+        );
+    }
     let no_body = response_has_no_body(method, status);
     let expected_actual_length = if no_body { Some(0) } else { declared_length };
 
     let header_only = max_body_bytes == 0;
     let mut collector = BodyCollector::new(max_body_bytes, body_output.is_some(), no_body || header_only);
     let mut stream_ended = false;
+    let mut empty_data_polls = 0u8;
     if !collector.ended() {
         loop {
             let remaining = crate::time::remaining_timeout(deadline, timeout);
@@ -421,8 +426,18 @@ async fn probe_impl(
                     break;
                 }
                 Ok(None) => continue,
-                Ok(Some(Ok(Some(chunk)))) => chunk,
+                Ok(Some(Ok(Some(chunk)))) => {
+                    empty_data_polls = 0;
+                    chunk
+                }
                 Ok(Some(Ok(None))) => {
+                    // h3 0.0.8 reports `Ok(None)` once for a zero-length DATA frame instead of
+                    // continuing to the next frame. Re-poll a couple of times before treating it
+                    // as EOF so an empty DATA frame cannot truncate the response body.
+                    if empty_data_polls < 2 {
+                        empty_data_polls += 1;
+                        continue;
+                    }
                     collector.mark_stream_ended();
                     stream_ended = true;
                     break;
@@ -469,7 +484,6 @@ async fn probe_impl(
             collector.body_capped(),
         );
     }
-
     let ended = collector.ended();
     let body_bytes = ended.then_some(collector.bytes_read());
     let body_snippet = collector.snippet_string();

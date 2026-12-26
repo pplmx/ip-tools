@@ -12,7 +12,7 @@ pub use crate::http::shared::{
 use crate::http::shared::{
     BodyCollector, body_write_failure, build_tls_observation, collect_response_headers, http_error,
     parse_content_length, response_has_no_body, retain_failed_tls_observation, validate_probe_inputs,
-    write_body_file_async,
+    validate_response_content_length, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage, TlsObservation};
@@ -405,7 +405,7 @@ where
             return base.with_failure(ProbeError {
                 kind: FailureKind::Protocol,
                 message: format!("could not build http request: {e}"),
-                stage: None,
+                stage: Some(ProbeStage::Http),
             });
         }
     };
@@ -438,7 +438,25 @@ where
         .and_then(crate::http::shared::header_text)
         .map(str::to_string);
     let headers = collect_response_headers(response.headers());
-    if let Err(msg) = parse_content_length(response.headers()) {
+    let declared_length = match parse_content_length(response.headers()) {
+        Ok(length) => length,
+        Err(msg) => {
+            return HttpObservation {
+                status: Some(status),
+                protocol: protocol.clone(),
+                location,
+                headers,
+                ttfb_ms,
+                failure: Some(ProbeError {
+                    kind: FailureKind::Http,
+                    message: format!("invalid content-length in HTTP/1.1 response: {msg}"),
+                    stage: Some(ProbeStage::Http),
+                }),
+                ..base
+            };
+        }
+    };
+    if let Err(msg) = validate_response_content_length(status, declared_length) {
         return HttpObservation {
             status: Some(status),
             protocol: protocol.clone(),
@@ -448,7 +466,7 @@ where
             failure: Some(ProbeError {
                 kind: FailureKind::Http,
                 message: format!("invalid content-length in HTTP/1.1 response: {msg}"),
-                stage: None,
+                stage: Some(ProbeStage::Http),
             }),
             ..base
         };

@@ -57,6 +57,43 @@ fn diagnose_unresolved_json_keeps_target_error_and_resolver_detail() {
 }
 
 #[test]
+fn diagnose_ipv4_scope_filters_out_of_scope_dns_errors_from_diagnoses_but_keeps_raw_json() {
+    let listener = local_tcp_listener();
+    let dns_server = servfail_aaaa_dns_server(&["127.0.0.1"]);
+    let target = format!("host.example:{}", listener.port());
+    let out = stdout(
+        &cmd()
+            .args([
+                "diagnose",
+                &target,
+                "--server",
+                &dns_server.to_string(),
+                "--ipv4",
+                "--json",
+                "--timeout",
+                "500",
+            ])
+            .assert()
+            .success(),
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("diagnose JSON");
+    let report = &parsed["targets"][0];
+    let raw_dns = report["dns"].as_array().expect("raw DNS observations");
+    assert!(
+        raw_dns
+            .iter()
+            .any(|o| { o["record_type"] == "AAAA" && o["error"].is_object() }),
+        "raw JSON must keep the out-of-scope AAAA failure observation: {report}"
+    );
+    assert!(
+        report["diagnoses"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().all(|d| d["rule"] != "dns_partial_resolver_failure")),
+        "--ipv4 must not surface an out-of-scope AAAA resolver diagnosis: {report}"
+    );
+}
+
+#[test]
 fn diagnose_unresolved_csv_includes_rule_and_error_columns() {
     let out = cmd()
         .args(["diagnose", "127.0.0.1", "--ipv6", "--csv", "--timeout", "300"])

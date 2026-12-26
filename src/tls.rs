@@ -566,20 +566,27 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
     let (_, cert) = parse_x509_certificate(der.as_ref()).ok()?;
     let subject = escape_control_chars(&cert.subject().to_string());
     let issuer = escape_control_chars(&cert.issuer().to_string());
-    let sans = cert.subject_alternative_name().ok().flatten().map_or_default(|san| {
-        san.value
-            .general_names
-            .iter()
-            .filter_map(|gn| general_name_string(gn))
-            .map(|s| escape_control_chars(&s))
-            .collect()
-    });
+    let mut sans = Vec::new();
+    let mut ip_sans = Vec::new();
+    if let Some(san) = cert.subject_alternative_name().ok().flatten() {
+        for gn in &san.value.general_names {
+            let Some(value) = general_name_string(gn) else {
+                continue;
+            };
+            let value = escape_control_chars(&value);
+            if matches!(gn, x509_parser::extensions::GeneralName::IPAddress(_)) {
+                ip_sans.push(value.clone());
+            }
+            sans.push(value);
+        }
+    }
     Some(CertificateSummary {
         subject,
         issuer,
         not_before_utc: format_utc(cert.validity().not_before.timestamp()),
         not_after_utc: format_utc(cert.validity().not_after.timestamp()),
         sans,
+        ip_sans,
     })
 }
 

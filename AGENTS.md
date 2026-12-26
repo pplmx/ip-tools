@@ -93,9 +93,9 @@
 - 如果 CD 的 crate 发布被阻塞，可用 `.github/workflows/publish.yml` 手动
   `workflow_dispatch`：输入要发布的 `ref`（例如 tag）和 `dry-run`。
 - 如果某个平台资产缺失，用 `.github/workflows/release-asset.yml` 手动
-  `workflow_dispatch` 重建并上传到已有 tag；默认参数是
-  `os=macos-15-intel`、`target=aarch64-apple-darwin`、`os_name=macos`、
-  `architecture=arm64`。上传后必须下载资产并用 `shasum -a 256 -c` 校验，
-  同时确认二进制架构与目标一致。
+  `workflow_dispatch` 重建并上传到已有 tag；输入只有 `tag`（可带或不带
+  `refs/tags/` 前缀）和 `target`（默认 `aarch64-apple-darwin`），
+  `os`、`os_name` 与 `architecture` 由 `target` 推导。上传后必须下载资产并
+  用 `shasum -a 256 -c` 校验，同时确认二进制架构与目标一致。
 - 发布和修复失败后优先修根因；不要通过删除资产、跳过检查、手工改
   `api-baseline.txt` 或改回旧名来让流程变绿。

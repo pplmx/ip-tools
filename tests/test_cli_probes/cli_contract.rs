@@ -191,6 +191,62 @@ fn oversized_header_and_target_inputs_are_rejected() {
 }
 
 #[test]
+fn positional_targets_are_never_comments_and_empty_targets_are_rejected() {
+    let hash = cmd().args(["dns", "#commented-out"]).assert().code(2);
+    let err = stderr(&hash);
+    assert!(
+        err.contains("'#'") && err.contains("fragment"),
+        "a positional target starting with '#' must be rejected, not skipped as a comment: {err}"
+    );
+
+    let empty = cmd().args(["dns", ""]).assert().code(2);
+    let err = stderr(&empty);
+    assert!(
+        err.contains("target must not be empty") || err.contains("empty target"),
+        "an empty positional target must be an error: {err}"
+    );
+}
+
+#[test]
+fn cumulative_target_and_header_inputs_are_bounded() {
+    let target_a = temp_path("ip-x-multi-targets-a", ".txt");
+    let target_b = temp_path("ip-x-multi-targets-b", ".txt");
+    std::fs::write(&target_a, vec![b'a'; 600 * 1024]).expect("write target file a");
+    std::fs::write(&target_b, vec![b'a'; 600 * 1024]).expect("write target file b");
+    cmd()
+        .args([
+            "tcp",
+            &format!("@{}", target_a.display()),
+            &format!("@{}", target_b.display()),
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("maximum of 1048576 bytes"));
+    let _ = std::fs::remove_file(&target_a);
+    let _ = std::fs::remove_file(&target_b);
+
+    let header_a = temp_path("ip-x-multi-headers-a", ".txt");
+    let header_b = temp_path("ip-x-multi-headers-b", ".txt");
+    let header_line = format!("x: {}\n", "a".repeat(200 * 1024));
+    std::fs::write(&header_a, &header_line).expect("write header file a");
+    std::fs::write(&header_b, &header_line).expect("write header file b");
+    cmd()
+        .args([
+            "http",
+            "127.0.0.1",
+            "--header",
+            &format!("@{}", header_a.display()),
+            "--header",
+            &format!("@{}", header_b.display()),
+        ])
+        .assert()
+        .code(2)
+        .stderr(contains("maximum of 262144 bytes"));
+    let _ = std::fs::remove_file(&header_a);
+    let _ = std::fs::remove_file(&header_b);
+}
+
+#[test]
 fn http_cli_rejects_output_body_directory_target() {
     let dir = temp_path("ip-x-output-dir", "");
     std::fs::create_dir_all(&dir).expect("create output directory");

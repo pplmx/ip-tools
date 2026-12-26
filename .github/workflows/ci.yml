@@ -176,7 +176,7 @@ jobs:
             -   name: Check public API diff
                 env:
                     RUSTUP_TOOLCHAIN: nightly-2026-11-23
-                run: cargo public-api --manifest-path Cargo.toml -sss | diff - api-baseline.txt
+                run: cargo public-api --manifest-path Cargo.toml --all-features -sss | diff - api-baseline.txt
 
     deny:
         name: cargo-deny

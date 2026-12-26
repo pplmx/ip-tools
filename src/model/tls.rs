@@ -16,6 +16,18 @@ pub struct CertificateSummary {
     /// Subject Alternative Names relevant to hostname coverage (DNS names and
     /// IP addresses) in certificate order.
     pub sans: Vec<String>,
+    /// IP address SANs kept separately so coverage checks cannot confuse a
+    /// DNS SAN that resembles an IP literal with an actual IP SAN.
+    #[serde(skip)]
+    pub ip_sans: Vec<String>,
+}
+
+impl CertificateSummary {
+    /// Whether any typed SAN covers the presented hostname/SNI.
+    #[must_use]
+    pub fn covers_hostname(&self, host: &str) -> bool {
+        crate::cert::cert_covers_hostname_typed(host, &self.sans, &self.ip_sans)
+    }
 }
 
 /// A single TLS handshake observation for one destination.

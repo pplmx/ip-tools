@@ -2,7 +2,7 @@ use super::output::{csv_field, opt_u64, push_csv_error, push_csv_unresolved_row}
 use super::{CsvRow, ProbeFlowConfig, run_probe_flow};
 use clap::ArgMatches;
 use ip_x::model::TlsObservation;
-use ip_x::report::{cert_covers_hostname, render_tls};
+use ip_x::report::render_tls;
 use ip_x::style::Style;
 use ip_x::tls as ip_tls;
 use std::process::ExitCode;
@@ -70,7 +70,7 @@ fn render_tls_csv(rows: &[CsvRow<'_, TlsObservation>]) -> String {
                     out.push_str(&csv_field(&cert.map_or_default(|c| c.sans.join(";"))));
                     out.push(',');
                     out.push_str(match cert {
-                        Some(c) if cert_covers_hostname(&o.sni, &c.sans) => "yes",
+                        Some(c) if c.covers_hostname(&o.sni) => "yes",
                         Some(_) => "no",
                         None => "",
                     });
@@ -109,6 +109,7 @@ mod tests {
                 not_before_utc: None,
                 not_after_utc: Some("2027-01-01T00:00:00Z".into()),
                 sans: vec!["example.com".into()],
+                ip_sans: Vec::new(),
             }),
             latency_ms: success.then_some(7),
             failure: (!success).then(|| ProbeError {

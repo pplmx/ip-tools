@@ -2,7 +2,7 @@ use crate::http::HttpProbeOptions;
 use crate::http::shared::{
     BodyCollector, body_write_failure, build_tls_observation, collect_response_headers, http_error,
     parse_content_length, response_has_no_body, retain_failed_tls_observation, validate_probe_inputs,
-    validate_request_authority, write_body_file_async,
+    validate_request_authority, validate_response_content_length, write_body_file_async,
 };
 use crate::model::http::HttpObservation;
 use crate::model::{FailureKind, ProbeError, ProbeStage};
@@ -98,22 +98,23 @@ async fn probe_impl(
     let tls_obs = build_tls_observation(&conn, destination, host);
     base.tls = Some(tls_obs);
 
-    let (mut send_request, connection) = match tokio::time::timeout(
-        crate::time::remaining_timeout(deadline, timeout),
-        h2::client::handshake(conn.stream),
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return base.with_failure(http_error("HTTP/2 handshake", &e)),
-        Err(_) => {
-            return base.with_failure(ProbeError {
-                kind: FailureKind::Timeout,
-                message: format!("http/2 handshake to {destination} timed out after {timeout:?}"),
-                stage: Some(ProbeStage::Http),
-            });
-        }
-    };
+    let mut h2_builder = h2::client::Builder::new();
+    h2_builder.enable_push(false);
+    h2_builder.max_header_list_size(crate::http::shared::MAX_RESPONSE_HEADER_BYTES);
+    h2_builder.max_concurrent_streams(1);
+    let handshake = h2_builder.handshake(conn.stream);
+    let (mut send_request, connection) =
+        match tokio::time::timeout(crate::time::remaining_timeout(deadline, timeout), handshake).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return base.with_failure(http_error("HTTP/2 handshake", &e)),
+            Err(_) => {
+                return base.with_failure(ProbeError {
+                    kind: FailureKind::Timeout,
+                    message: format!("http/2 handshake to {destination} timed out after {timeout:?}"),
+                    stage: Some(ProbeStage::Http),
+                });
+            }
+        };
     let _driver = crate::http::shared::DriverGuard::spawn(
         async move {
             let _ = connection.await;
@@ -149,7 +150,7 @@ async fn probe_impl(
             return base.with_failure(ProbeError {
                 kind: FailureKind::Protocol,
                 message: format!("could not build http/2 request: {e}"),
-                stage: None,
+                stage: Some(ProbeStage::Http),
             });
         }
     };
@@ -216,6 +217,14 @@ async fn probe_impl(
             );
         }
     };
+    if let Err(msg) = validate_response_content_length(status, declared_length) {
+        return failure_observation(
+            FailureKind::Http,
+            format!("invalid content-length in HTTP/2 response: {msg}"),
+            None,
+            false,
+        );
+    }
     let no_body = response_has_no_body(method, status);
     let expected_actual_length = if no_body { Some(0) } else { declared_length };
     let header_only = max_body_bytes == 0;

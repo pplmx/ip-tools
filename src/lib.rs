@@ -36,10 +36,11 @@ pub use http::HttpProbeOptions;
 pub use local_ip::{IpXError, get_local_ip, list_net_ifs};
 pub use model::{
     CertificateSummary, Confidence, Diagnosis, DiagnosticCategory, DnsObservation, DnsRecord, DnsRecordType,
-    DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, IpVersion, LatencyStats, LatencySummary,
-    ProbeError, ProbeResult, ProbeStage, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
+    DnsRepeatResult, Evidence, FailureCount, FailureKind, HttpObservation, LatencyStats, LatencySummary, ProbeError,
+    ProbeResult, ProbeStage, ResolverKind, Severity, StatusCount, TcpObservation, TlsObservation,
 };
 pub use route::{
-    RouteHop, RouteHopStats, RouteRepeat, TracerouteConfig, aggregate_runs, traceroute, traceroute_repeat,
+    RouteHop, RouteHopStats, RouteRepeat, RouteRepeatCoverage, TracerouteConfig, aggregate_runs, traceroute,
+    traceroute_repeat, traceroute_repeat_with_coverage,
 };
 pub use tls::{TlsProbeOptions, TlsProtocol, TlsTrust};

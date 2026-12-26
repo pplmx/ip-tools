@@ -49,6 +49,7 @@ fn tls(cert: bool) -> TlsObservation {
             not_before_utc: Some("2026-01-01T00:00:00Z".into()),
             not_after_utc: Some("2027-01-01T00:00:00Z".into()),
             sans: vec!["example.com".into(), "www.example.com".into()],
+            ip_sans: Vec::new(),
         }),
         latency_ms: cert.then_some(42),
         failure: (!cert).then(|| ProbeError {

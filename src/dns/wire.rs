@@ -3,10 +3,10 @@ use crate::model::{DnsObservation, DnsRecord, DnsRecordType, FailureKind, ProbeE
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::LookupIpStrategy;
 use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query};
-use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
+use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -85,6 +85,10 @@ async fn doh_query_impl(
                 ..base
             };
         }
+    };
+    let _resolver_permit = match client {
+        Some(client) => client.acquire_resolver_permit().await,
+        None => None,
     };
 
     let roots = (!insecure).then(crate::tls::roots_ref);
@@ -270,6 +274,10 @@ async fn dot_query_impl(
             };
         }
     };
+    let _resolver_permit = match client {
+        Some(client) => client.acquire_resolver_permit().await,
+        None => None,
+    };
 
     let roots = (!insecure).then(crate::tls::roots_ref);
     let mode = roots.map_or(crate::tls::TlsMode::Insecure, crate::tls::TlsMode::Roots);
@@ -410,11 +418,11 @@ async fn connect_endpoint(
     Err(last_failure.unwrap_or_else(|| ProbeError {
         kind: FailureKind::Timeout,
         message: format!("{protocol} endpoint {endpoint} could not be connected within {timeout:?}"),
-        stage: None,
+        stage: Some(ProbeStage::Dns),
     }))
 }
 
-fn finish_wire_response(
+pub(super) fn finish_wire_response(
     protocol: &str,
     endpoint: &str,
     host: &str,
@@ -689,7 +697,7 @@ pub(super) async fn resolve_endpoint_host(
     let mut builder = TokioResolver::builder_tokio().map_err(|e| ProbeError {
         kind: FailureKind::Dns,
         message: format!("could not build resolver for DNS endpoint host: {e}"),
-        stage: None,
+        stage: Some(ProbeStage::Dns),
     })?;
     let options = builder.options_mut();
     options.timeout = timeout;
@@ -699,7 +707,7 @@ pub(super) async fn resolve_endpoint_host(
     let resolver = builder.build().map_err(|e| ProbeError {
         kind: FailureKind::Dns,
         message: format!("could not build resolver for DNS endpoint host: {e}"),
-        stage: None,
+        stage: Some(ProbeStage::Dns),
     })?;
     let lookup = async {
         match resolver.lookup_ip(host).await {
@@ -717,7 +725,7 @@ pub(super) async fn resolve_endpoint_host(
                     Err(ProbeError {
                         kind: FailureKind::Dns,
                         message: format!("DNS endpoint host {host:?} resolved to no addresses"),
-                        stage: None,
+                        stage: Some(ProbeStage::Dns),
                     })
                 } else {
                     Ok(ips)
@@ -726,17 +734,27 @@ pub(super) async fn resolve_endpoint_host(
             Err(err) if err.is_nx_domain() => Err(ProbeError {
                 kind: FailureKind::Dns,
                 message: format!("DNS endpoint host {host:?} does not exist (NXDOMAIN)"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             }),
             Err(hickory_resolver::net::NetError::Timeout) => Err(ProbeError {
                 kind: FailureKind::Timeout,
                 message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             }),
+            Err(hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(nr))) => {
+                Err(ProbeError {
+                    kind: FailureKind::Dns,
+                    message: format!(
+                        "DNS endpoint host {host:?} resolution failed: resolver answered {:?}",
+                        nr.response_code
+                    ),
+                    stage: Some(ProbeStage::Dns),
+                })
+            }
             Err(err) => Err(ProbeError {
                 kind: FailureKind::Dns,
                 message: format!("could not resolve DNS endpoint host {host:?} via the system resolver: {err}"),
-                stage: None,
+                stage: Some(ProbeStage::Dns),
             }),
         }
     };
@@ -744,7 +762,7 @@ pub(super) async fn resolve_endpoint_host(
         Err(ProbeError {
             kind: FailureKind::Timeout,
             message: format!("resolving DNS endpoint host {host:?} timed out after {timeout:?}"),
-            stage: None,
+            stage: Some(ProbeStage::Dns),
         })
     })?;
     store_endpoint_addresses(cache_key, &ips);
@@ -797,12 +815,10 @@ pub(super) fn parse_dot_endpoint(endpoint: &str) -> Result<(String, u16), String
 }
 
 pub(super) fn build_query(host: &str, record_type: DnsRecordType) -> Result<Vec<u8>, String> {
-    let name = Name::from_utf8(host).map_err(|e| format!("hostname {host:?} is not a valid DNS name: {e}"))?;
-    if name.is_root() || name.iter().next().is_none() {
-        return Err(format!(
-            "hostname {host:?} is empty or the DNS root, not a queryable host"
-        ));
+    if host.is_empty() {
+        return Err("hostname is empty, not a queryable host".to_string());
     }
+    let name = Name::from_utf8(host).map_err(|e| format!("hostname {host:?} is not a valid DNS name: {e}"))?;
     let mut message = Message::new(0, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
     message.add_query(Query::query(name, proto_record_type(record_type)));
@@ -854,29 +870,14 @@ pub(super) fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<Pa
         });
     };
 
-    let mut allowed = vec![query.name().clone()];
-    loop {
-        let before = allowed.len();
-        for rec in &message.answers {
-            if rec.dns_class == DNSClass::IN
-                && let RData::CNAME(target) = &rec.data
-                && allowed.iter().any(|name| names_equal_ci(name, &rec.name))
-                && !allowed.iter().any(|name| names_equal_ci(name, &target.0))
-            {
-                allowed.push(target.0.clone());
-            }
-        }
-        if allowed.len() == before {
-            break;
-        }
-    }
+    let allowed = allowed_cname_owner_keys(&message.answers, query.name());
 
     let mut records = Vec::new();
     let mut ttl = None;
     let mut saw_cname = false;
     let want_proto = proto_record_type(want);
     for rec in &message.answers {
-        let owner_allowed = allowed.iter().any(|name| names_equal_ci(name, &rec.name));
+        let owner_allowed = allowed.contains(&name_key(&rec.name));
         if rec.record_type() == RecordType::CNAME && rec.dns_class == DNSClass::IN && owner_allowed {
             saw_cname = true;
         }
@@ -910,20 +911,44 @@ pub(super) fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<Pa
     })
 }
 
+pub(super) type NameKey = Vec<Vec<u8>>;
+
+/// Case-insensitive canonical key for a DNS name.
+pub(super) fn name_key(name: &Name) -> NameKey {
+    name.iter()
+        .map(|label| label.iter().map(u8::to_ascii_lowercase).collect())
+        .collect()
+}
+
 pub(super) fn names_equal_ci(a: &Name, b: &Name) -> bool {
-    let mut left = a.iter();
-    let mut right = b.iter();
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(l), Some(r)) => {
-                if l.len() != r.len() || !l.iter().zip(r.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y)) {
-                    return false;
-                }
-            }
-            _ => return false,
+    name_key(a) == name_key(b)
+}
+
+/// Compute the set of owner names reachable from `start` through IN CNAME
+/// records using a hash-indexed BFS (linear in the number of answers).
+pub(super) fn allowed_cname_owner_keys(answers: &[Record], start: &Name) -> HashSet<NameKey> {
+    let mut cnames: HashMap<NameKey, NameKey> = HashMap::new();
+    for rec in answers {
+        if rec.dns_class == DNSClass::IN
+            && let RData::CNAME(target) = &rec.data
+        {
+            cnames.entry(name_key(&rec.name)).or_insert_with(|| name_key(&target.0));
         }
     }
+
+    let start_key = name_key(start);
+    let mut allowed = HashSet::new();
+    allowed.insert(start_key.clone());
+    let mut queue = VecDeque::new();
+    queue.push_back(start_key);
+    while let Some(owner) = queue.pop_front() {
+        if let Some(target) = cnames.get(&owner)
+            && allowed.insert(target.clone())
+        {
+            queue.push_back(target.clone());
+        }
+    }
+    allowed
 }
 
 pub(super) fn response_matches_query(
