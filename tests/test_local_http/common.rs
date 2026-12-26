@@ -11,6 +11,10 @@ pub use ip_x::tls::{self, TlsProbeOptions, TlsProtocol, TlsTrust};
 pub use std::net::SocketAddr;
 pub use std::time::Duration;
 
+#[path = "../support/closed_port.rs"]
+mod closed_port;
+pub use closed_port::closed_loopback_port;
+
 pub const fn timeout() -> Duration {
     Duration::from_secs(5)
 }

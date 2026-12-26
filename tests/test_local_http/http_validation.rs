@@ -123,9 +123,7 @@ async fn http3_rejects_tls12_option_before_network_io() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn http_h1_h2_pre_connect_failures_do_not_emit_failed_tls_evidence() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port probe");
-    let addr = listener.local_addr().expect("probe address");
-    drop(listener);
+    let addr = closed_loopback_port();
     let h1 = http_probe(addr, http_insecure("localhost", "GET", "/", Duration::from_millis(500))).await;
     let h2 = http2_probe(addr, http_insecure("localhost", "GET", "/", Duration::from_millis(500))).await;
     for (label, obs) in [("h1", h1), ("h2", h2)] {
