@@ -27,7 +27,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -44,7 +44,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -61,7 +61,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -78,7 +78,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -95,7 +95,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -114,16 +114,17 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     components: llvm-tools
                     cache: false
                     rustflags: ""
             -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Install cargo-llvm-cov
-                uses: taiki-e/install-action@9a29ce630c67077a359246f3e4f84941e05f28b5 # v1
+                uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
                 with:
-                    tool: cargo-llvm-cov@0.8.7
+                    tool: cargo-llvm-cov@0.9.4
+                    fallback: cargo-install
             -   name: Run coverage check
                 run: cargo llvm-cov --locked --all-features --workspace --fail-under-lines 80
 
@@ -136,7 +137,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -153,7 +154,7 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
@@ -168,14 +169,14 @@ jobs:
                 # pinned date matches the toolchain used to generate the
                 # committed api-baseline.txt so the -sss text comparison stays
                 # stable. Bump the date and regenerate the baseline together.
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
-                    toolchain: nightly-2026-11-23
+                    toolchain: nightly-2026-12-26
                     cache: false
                     rustflags: ""
             -   name: Check public API diff
                 env:
-                    RUSTUP_TOOLCHAIN: nightly-2026-11-23
+                    RUSTUP_TOOLCHAIN: nightly-2026-12-26
                 run: cargo public-api --manifest-path Cargo.toml --all-features -sss | diff - api-baseline.txt
 
     deny:
@@ -187,15 +188,16 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     cache: false
                     rustflags: ""
             -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Install cargo-deny
-                uses: taiki-e/install-action@9a29ce630c67077a359246f3e4f84941e05f28b5 # v1
+                uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
                 with:
-                    tool: cargo-deny@0.22.0
+                    tool: cargo-deny@0.22.3
+                    fallback: cargo-install
             -   name: Run cargo-deny
                 run: cargo deny check
 
@@ -208,6 +210,6 @@ jobs:
                 with:
                     persist-credentials: false
             -   name: Install uv
-                uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+                uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
             -   name: Check Markdown documents
                 run: uv tool run --from 'rumdl==0.4.4' rumdl check .

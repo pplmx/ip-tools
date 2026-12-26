@@ -1,5 +1,5 @@
 # ip-x justfile — network tool with library + binary
-nightly := "nightly-2026-11-23"
+nightly := "nightly-2026-12-26"
 
 default:
     @just --list
@@ -9,9 +9,9 @@ init:
     uv tool install rumdl==0.4.4
     rustup component add llvm-tools
     rustup toolchain install {{nightly}} --profile minimal
-    cargo install cargo-llvm-cov --version 0.8.7 --locked
+    cargo install cargo-llvm-cov --version 0.9.4 --locked
     cargo install cargo-audit --version 0.22.2 --locked
-    cargo install cargo-deny --version 0.22.0 --locked
+    cargo install cargo-deny --version 0.22.3 --locked
     cargo install cargo-public-api --version 0.52.0 --locked
     cargo test --no-run --workspace
     @echo "Setup complete. Run 'just quick' for fast checks or 'just ci' for the full gate."

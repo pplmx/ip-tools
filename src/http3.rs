@@ -433,9 +433,9 @@ async fn probe_impl(
                     chunk
                 }
                 Ok(Some(Ok(None))) => {
-                    // h3 0.0.8 reports `Ok(None)` once for a zero-length DATA frame instead of
-                    // continuing to the next frame. Re-poll a couple of times before treating it
-                    // as EOF so an empty DATA frame cannot truncate the response body.
+                    // h3 0.0.8 and 0.0.9 report `Ok(None)` once for a zero-length DATA frame
+                    // instead of continuing to the next frame. Re-poll a couple of times before
+                    // treating it as EOF so an empty DATA frame cannot truncate the response.
                     if empty_data_polls < 2 {
                         empty_data_polls += 1;
                         continue;

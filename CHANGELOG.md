@@ -34,6 +34,10 @@ All notable changes are documented here. The format follows
   preserves existing regular-file permissions; unclassified diagnose failures
   are reported alongside specific diagnoses; PTR-only evidence no longer
   raises Healthy confidence.
+- Updated the Rust toolchain/MSRV to 1.101, rustdoc nightly to 2026-12-26,
+  `h3` to 0.0.9, `h3-quinn` to 0.0.12, `cargo-llvm-cov` to 0.9.4, and
+  `cargo-deny` to 0.22.3; refreshed pinned GitHub Actions to
+  setup-rust-toolchain v2.0.2, install-action v2.91.10, and setup-uv v10.4.2.
 - Route repeat `--strict` requires clean runs and target reachability in every
   run, JSON `reached` reflects all runs, zero traceroute config values are
   rejected, and route aggregate deduplication is linear. Curated

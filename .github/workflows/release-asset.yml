@@ -51,7 +51,7 @@ jobs:
                     RELEASE_TAG: ${{ steps.release.outputs.tag }}
                 run: bash .github/scripts/validate-release.sh "$RELEASE_TAG"
             -   name: Install Rust toolchain
-                uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+                uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
                 with:
                     target: ${{ inputs.target }}
                     cache: false
