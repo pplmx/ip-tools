@@ -30,6 +30,6 @@ jobs:
             -   name: Install cargo-audit
                 uses: taiki-e/install-action@9a29ce630c67077a359246f3e4f84941e05f28b5 # v1
                 with:
-                    tool: cargo-audit@0.22.2
+                    tool: cargo-audit@0.23.0
             -   name: Run security audit
                 run: cargo audit
