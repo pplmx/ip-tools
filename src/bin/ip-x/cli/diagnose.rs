@@ -1,6 +1,6 @@
 use super::output::{JsonEnvelope, csv_field, print_json, print_stdout};
 use super::parallel::{note_concurrency_cap, parallel_map, parallel_map_with_limit, shared_semaphore};
-use super::resolve::dedup_preserving_order;
+use super::resolve::parse_resolver_endpoints;
 use clap::ArgMatches;
 use ip_x::diagnostics::{DiagnosticInput, diagnose};
 use ip_x::dns::DnsClient;
@@ -114,18 +114,9 @@ pub(super) async fn run_diagnose(sub_m: &ArgMatches, style: Style) -> ExitCode {
         Ok(v) => v,
         Err(e) => return super::usage_error(e),
     };
-    let doh_endpoints: Arc<[String]> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("doh")
-            .map_or_default(std::iter::Iterator::cloned),
-    )
-    .into();
-    let dot_eps: Arc<[String]> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("dot")
-            .map_or_default(std::iter::Iterator::cloned),
-    )
-    .into();
+    let (doh_endpoints, dot_eps) = parse_resolver_endpoints(sub_m);
+    let doh_endpoints: Arc<[String]> = doh_endpoints.into();
+    let dot_eps: Arc<[String]> = dot_eps.into();
     if !reverse
         && (!custom_servers.is_empty() || !doh_endpoints.is_empty() || !dot_eps.is_empty())
         && targets

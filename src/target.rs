@@ -1,3 +1,5 @@
+//! Target (`host[:port]`) parsing.
+
 use crate::error::{DiagError, Result};
 
 /// Parsed target `host[:port]`.

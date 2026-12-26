@@ -402,30 +402,6 @@ fn render_cert_shows_subject_alternative_names() {
 }
 
 #[test]
-fn cert_covers_hostname_matches_rfc6125_semantics() {
-    let sans = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
-    assert!(cert_covers_hostname(
-        "example.com",
-        &sans(&["example.com", "www.example.com"])
-    ));
-    assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com"])));
-    assert!(cert_covers_hostname("api.example.com", &sans(&["*.example.com"])));
-    assert!(!cert_covers_hostname("a.b.example.com", &sans(&["*.example.com"])));
-    assert!(!cert_covers_hostname("example.com", &sans(&["*.example.com"])));
-    assert!(!cert_covers_hostname(".example.com", &sans(&["*.example.com"])));
-    assert!(cert_covers_hostname("127.0.0.1", &sans(&["127.0.0.1"])));
-    assert!(!cert_covers_hostname("192.0.2.1", &sans(&["127.0.0.1"])));
-    assert!(!cert_covers_hostname("other.example", &sans(&["example.com"])));
-    assert!(cert_covers_hostname("example.com.", &sans(&["example.com"])));
-    assert!(cert_covers_hostname("EXAMPLE.COM", &sans(&["example.com."])));
-    assert!(cert_covers_hostname("127.0.0.1.", &sans(&["127.0.0.1"])));
-    assert!(!cert_covers_hostname("foo.com", &sans(&["*.com"])));
-    assert!(!cert_covers_hostname("foo.example", &sans(&["*.example"])));
-    assert!(!cert_covers_hostname("foo.example.com", &sans(&["*.example..com"])));
-    assert!(cert_covers_hostname("example.co.uk", &sans(&["*.co.uk"])));
-}
-
-#[test]
 fn certificate_summary_coverage_keeps_san_types_distinct() {
     let mut summary = CertificateSummary {
         subject: "CN=example.com".into(),
@@ -443,15 +419,6 @@ fn certificate_summary_coverage_keeps_san_types_distinct() {
     summary.ip_sans.push("127.0.0.1".into());
     assert!(summary.covers_hostname("127.0.0.1"));
     assert!(summary.covers_hostname("[127.0.0.1]"));
-}
-
-#[test]
-fn cert_covers_hostname_matches_bracketed_ipv6_literal_sni() {
-    let sans = |s: &[&str]| s.iter().map(ToString::to_string).collect::<Vec<_>>();
-    assert!(cert_covers_hostname("[2001:db8::1]", &sans(&["2001:db8::1"])));
-    assert!(!cert_covers_hostname("[2001:db8::1]", &sans(&["2001:db8::2"])));
-    assert!(cert_covers_hostname("[127.0.0.1]", &sans(&["127.0.0.1"])));
-    assert!(cert_covers_hostname("2001:db8::1", &sans(&["2001:db8::1"])));
 }
 
 #[test]

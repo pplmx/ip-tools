@@ -1,12 +1,8 @@
-<!-- Please explain the changes you made -->
+<!-- Describe the change and how you verified it. -->
 
 <!--
-Please, make sure:
-- you have read the contributing guidelines:
-  https://github.com/pplmx/ip-x/blob/main/CONTRIBUTING.md
-- you have formatted the code using rustfmt:
-  https://github.com/rust-lang/rustfmt
-- you have checked that all tests pass, by running `cargo test --all-features --workspace`
-- you have updated the changelog (if needed):
-  https://github.com/pplmx/ip-x/blob/main/CHANGELOG.md
+Before submitting:
+- read CONTRIBUTING.md: https://github.com/pplmx/ip-x/blob/main/CONTRIBUTING.md
+- run `just quick`, or `just ci` for the full gate
+- update CHANGELOG.md for user-visible changes
 -->

@@ -1,7 +1,7 @@
 use super::output::{JsonEnvelope, csv_field, failure_counts_csv, print_json, print_stdout, push_latency_csv};
 use super::parallel::{note_concurrency_cap, parallel_map};
 use super::parse_custom_servers;
-use super::resolve::dedup_preserving_order;
+use super::resolve::parse_resolver_endpoints;
 use clap::ArgMatches;
 use ip_x::dns::{DnsClient, aggregate_repeat};
 use ip_x::model::{DnsObservation, DnsRecord, DnsRecordType, DnsRepeatResult, LatencyStats, ResolverKind};
@@ -50,16 +50,7 @@ pub(super) async fn run_dns(sub_m: &ArgMatches, style: Style) -> ExitCode {
     let only_v4 = sub_m.get_flag("ipv4");
     let only_v6 = sub_m.get_flag("ipv6");
     let insecure = sub_m.get_flag("insecure");
-    let doh_endpoints: Vec<String> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("doh")
-            .map_or_default(std::iter::Iterator::cloned),
-    );
-    let dot_eps: Vec<String> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("dot")
-            .map_or_default(std::iter::Iterator::cloned),
-    );
+    let (doh_endpoints, dot_eps) = parse_resolver_endpoints(sub_m);
     let count = *sub_m.get_one::<usize>("count").expect("count has default");
     let concurrency = *sub_m.get_one::<usize>("concurrency").expect("concurrency has default");
     note_concurrency_cap(sub_m);

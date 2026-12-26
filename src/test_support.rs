@@ -307,84 +307,27 @@ async fn run_tcp_server(
                 let counters = Arc::clone(&counters);
                 async move {
                     use http_body_util::BodyExt as _;
-                    if req.uri().path().starts_with("/dns-query") {
-                        let sent = doh_body_for_request(&req, DOH_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh response");
-                        return Ok::<_, std::convert::Infallible>(resp);
+                    let dns_path = req.uri().path();
+                    for (prefix, template) in [
+                        ("/dns-query", DOH_RESPONSE),
+                        ("/dns-ptr-query", DOH_PTR_RESPONSE),
+                        ("/dns-empty", DOH_EMPTY_RESPONSE),
+                        ("/dns-cname", DOH_CNAME_RESPONSE),
+                        ("/dns-escape", DOH_ESCAPE_RESPONSE),
+                        ("/dns-nxdomain", DOH_NXDOMAIN_RESPONSE),
+                    ] {
+                        if dns_path.starts_with(prefix) {
+                            return Ok::<_, std::convert::Infallible>(doh_response(&req, template, 200));
+                        }
                     }
-                    if req.uri().path().starts_with("/dns-created") {
-                        let sent = doh_body_for_request(&req, DOH_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(203)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh 203 response");
-                        return Ok::<_, std::convert::Infallible>(resp);
+                    if dns_path.starts_with("/dns-created") {
+                        return Ok::<_, std::convert::Infallible>(doh_response(&req, DOH_RESPONSE, 203));
                     }
-                    if req.uri().path().starts_with("/dns-wrong-id") {
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from_static(DOH_RESPONSE)).boxed())
-                            .expect("doh wrong id response");
-                        return Ok::<_, std::convert::Infallible>(resp);
+                    if dns_path.starts_with("/dns-wrong-id") {
+                        return Ok::<_, std::convert::Infallible>(dns_message_response(200, DOH_RESPONSE.to_vec()));
                     }
-                    if req.uri().path().starts_with("/dns-ptr-query") {
-                        let sent = doh_body_for_request(&req, DOH_PTR_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh ptr response");
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-                    if req.uri().path().starts_with("/dns-empty") {
-                        let sent = doh_body_for_request(&req, DOH_EMPTY_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh empty response");
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-                    if req.uri().path().starts_with("/dns-cname") {
-                        let sent = doh_body_for_request(&req, DOH_CNAME_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh cname response");
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-                    if req.uri().path().starts_with("/dns-escape") {
-                        let sent = doh_body_for_request(&req, DOH_ESCAPE_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh escape response");
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-                    if req.uri().path().starts_with("/dns-nxdomain") {
-                        let sent = doh_body_for_request(&req, DOH_NXDOMAIN_RESPONSE);
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(sent)).boxed())
-                            .expect("doh nxdomain response");
-                        return Ok::<_, std::convert::Infallible>(resp);
-                    }
-                    if req.uri().path().starts_with("/dns-oversized") {
-                        let resp = hyper::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/dns-message")
-                            .body(http_body_util::Full::new(bytes::Bytes::from(vec![0u8; 70_000])).boxed())
-                            .expect("doh oversized response");
-                        return Ok::<_, std::convert::Infallible>(resp);
+                    if dns_path.starts_with("/dns-oversized") {
+                        return Ok::<_, std::convert::Infallible>(dns_message_response(200, vec![0u8; 70_000]));
                     }
                     match route_for(&req) {
                         FixtureRoute::Redirect => {
@@ -622,6 +565,25 @@ fn doh_body_for_request(req: &hyper::Request<hyper::body::Incoming>, template: &
         })
         .and_then(|message| dns_response_for_query(&message, template));
     query.unwrap_or_else(|| template.to_vec())
+}
+
+type FixtureBody = http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>;
+
+fn dns_message_response(status: u16, body: Vec<u8>) -> hyper::Response<FixtureBody> {
+    use http_body_util::BodyExt as _;
+    hyper::Response::builder()
+        .status(status)
+        .header("content-type", "application/dns-message")
+        .body(http_body_util::Full::new(bytes::Bytes::from(body)).boxed())
+        .expect("DNS fixture response")
+}
+
+fn doh_response(
+    req: &hyper::Request<hyper::body::Incoming>,
+    template: &'static [u8],
+    status: u16,
+) -> hyper::Response<FixtureBody> {
+    dns_message_response(status, doh_body_for_request(req, template))
 }
 
 async fn run_dot_server(listener: tokio::net::TcpListener, acceptor: tokio_rustls::TlsAcceptor) {

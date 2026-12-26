@@ -1,3 +1,5 @@
+//! Repeated probes and latency statistics.
+
 use crate::http::HttpProbeOptions;
 use crate::model::probe::{FailureCount, ProbeResult, StatusCount};
 use crate::model::{FailureKind, HttpObservation, LatencyStats};

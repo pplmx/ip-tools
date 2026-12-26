@@ -2,32 +2,24 @@
 
 mod cert;
 pub mod diagnostics;
-/// DNS resolution probes.
 pub mod dns;
 pub mod error;
 pub mod http;
-/// HTTP/2 probes.
 pub mod http2;
-/// HTTP/3 / QUIC probes.
 pub mod http3;
 mod local_ip;
 pub mod model;
-/// Repeated probes and latency statistics.
 pub mod probe;
 pub mod report;
-/// Hop-by-hop traceroute.
 pub mod route;
 pub mod style;
-/// Target (`host[:port]`) parsing.
 pub mod target;
-/// TCP probes.
 pub mod tcp;
-#[cfg(feature = "test-server")]
 /// Local TLS/HTTP test fixtures.
+#[cfg(feature = "test-server")]
 pub mod test_support;
 pub mod text;
 mod time;
-/// TLS probes.
 pub mod tls;
 
 pub use diagnostics::{DiagnosticInput, diagnose};

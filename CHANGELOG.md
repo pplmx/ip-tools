@@ -39,6 +39,13 @@ All notable changes are documented here. The format follows
   rejected, and route aggregate deduplication is linear. Curated
   response-header matching is shared by reports and CSVs.
 
+### Removed
+
+- Removed the legacy `report::cert_covers_hostname` combined-SAN helper in
+  favor of `CertificateSummary::covers_hostname`.
+- Removed redundant DNS record-conversion aliases and duplicated release
+  packaging logic.
+
 ### Fixed
 
 - HTTP/3 CLI concurrency no longer deadlocks while resolving hostname DoH/DoT
@@ -47,6 +54,9 @@ All notable changes are documented here. The format follows
   assets; manual crate publishing verifies the input points at a real tag and
   omits registry credentials from dry runs; public-API gates cover all
   features; release binaries are architecture-checked where available.
+- The Security audit workflow installs the pinned `cargo-audit` with
+  `cargo install` instead of the failing cargo-binstall fallback, and release
+  workflows share validation, cross-dependency, and packaging scripts.
 - README and contributor docs document the revised CLI, HTTP, DNS, diagnose,
   and route contracts; `AGENTS.md` records the actual release-asset inputs.
 

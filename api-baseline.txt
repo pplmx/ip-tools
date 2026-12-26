@@ -479,7 +479,6 @@ pub async fn ip_x::probe::http_repeat(core::net::socket_addr::SocketAddr, ip_x::
 pub async fn ip_x::probe::tcp_repeat(core::net::socket_addr::SocketAddr, usize, core::time::Duration) -> ip_x::model::probe::ProbeResult
 pub async fn ip_x::probe::tls_repeat(core::net::socket_addr::SocketAddr, ip_x::tls::TlsProbeOptions<'_>, usize) -> ip_x::model::probe::ProbeResult
 pub mod ip_x::report
-pub fn ip_x::report::cert_covers_hostname(&str, &[alloc::string::String]) -> bool
 pub fn ip_x::report::curated_response_header(&str) -> bool
 pub fn ip_x::report::render_diagnoses(&ip_x::style::Style, &[ip_x::model::diagnosis::Diagnosis]) -> alloc::string::String
 pub fn ip_x::report::render_dns(&ip_x::style::Style, &str, &[ip_x::model::dns::DnsObservation]) -> alloc::string::String

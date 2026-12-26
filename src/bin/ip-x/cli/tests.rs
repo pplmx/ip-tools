@@ -28,7 +28,7 @@ fn resolver_dedup_preserves_first_seen_order() {
     .into_iter()
     .map(str::to_string);
     assert_eq!(
-        dedup_preserving_order(values),
+        super::resolve::dedup_preserving_order(values),
         vec!["https://b.example/dns-query", "https://a.example/dns-query"]
     );
 }

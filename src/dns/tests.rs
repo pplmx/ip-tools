@@ -919,9 +919,6 @@ fn name_matching_is_case_insensitive_and_display_drops_root_dot() {
         "www.example.com"
     );
     assert_eq!(name_text(&Name::root()), ".");
-    assert_eq!(wire_name_text(&Name::root()), ".");
-    let host = Name::from_utf8("www.example.com.").unwrap();
-    assert_eq!(wire_name_text(&host), name_text(&host));
 }
 
 #[test]

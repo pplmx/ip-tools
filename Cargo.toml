@@ -14,11 +14,11 @@ exclude = [
     ".github/**",
     ".gitignore",
     ".husky/**",
+    ".rumdl.toml",
     "AGENTS.md",
     "api-baseline.txt",
     "deny.toml",
     "justfile",
-    ".rumdl.toml",
     "rust-toolchain.toml",
     "rustfmt.toml",
 ]

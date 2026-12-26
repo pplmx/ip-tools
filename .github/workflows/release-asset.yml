@@ -49,18 +49,7 @@ jobs:
                 shell: bash
                 env:
                     RELEASE_TAG: ${{ steps.release.outputs.tag }}
-                run: |
-                    set -euo pipefail
-                    tag="$RELEASE_TAG"
-                    version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-                    if [[ -z "$version" || "${tag#v}" != "$version" ]]; then
-                      echo "release tag '$tag' does not match Cargo.toml version '$version'" >&2
-                      exit 1
-                    fi
-                    if ! grep -Fq "## [$version]" CHANGELOG.md; then
-                      echo "CHANGELOG.md is missing a '## [$version]' release section" >&2
-                      exit 1
-                    fi
+                run: bash .github/scripts/validate-release.sh "$RELEASE_TAG"
             -   name: Install Rust toolchain
                 uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
                 with:
@@ -72,18 +61,7 @@ jobs:
                 shell: bash
                 env:
                     TARGET: ${{ inputs.target }}
-                run: |
-                    set -euo pipefail
-                    case "$TARGET" in
-                      aarch64-unknown-linux-gnu)
-                        sudo apt-get update
-                        sudo apt-get install -y binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
-                        ;;
-                      i686-unknown-linux-gnu)
-                        sudo apt-get update
-                        sudo apt-get install -y gcc-multilib libc6-dev-i386
-                        ;;
-                    esac
+                run: bash .github/scripts/install-cross-deps.sh "$TARGET"
             -   name: Build release binary
                 shell: bash
                 env:
@@ -101,42 +79,7 @@ jobs:
                 env:
                     TARGET: ${{ inputs.target }}
                     RELEASE_TAG: ${{ steps.release.outputs.tag }}
-                run: |
-                    set -euo pipefail
-                    case "$TARGET" in
-                      x86_64-apple-darwin) OS_NAME=macos; ARCH=x86_64; postfix="" ;;
-                      aarch64-apple-darwin) OS_NAME=macos; ARCH=arm64; postfix="" ;;
-                      x86_64-unknown-linux-gnu) OS_NAME=linux; ARCH=x86_64; postfix="" ;;
-                      aarch64-unknown-linux-gnu) OS_NAME=linux; ARCH=arm64; postfix="" ;;
-                      i686-unknown-linux-gnu) OS_NAME=linux; ARCH=i686; postfix="" ;;
-                      x86_64-pc-windows-msvc) OS_NAME=windows; ARCH=x86_64; postfix=".exe" ;;
-                      *) echo "unsupported target $TARGET" >&2; exit 1 ;;
-                    esac
-
-                    cd "target/$TARGET/release"
-                    binary="ip-x$postfix"
-                    case "$TARGET" in
-                      aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "$binary" ;;
-                      x86_64-unknown-linux-gnu|i686-unknown-linux-gnu) strip "$binary" ;;
-                      *-apple-darwin) strip "$binary" ;;
-                    esac
-                    case "$TARGET" in
-                      x86_64-apple-darwin) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
-                      aarch64-apple-darwin) file -b "$binary" | grep -Eiq 'arm64|aarch64' ;;
-                      x86_64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
-                      aarch64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'aarch64' ;;
-                      i686-unknown-linux-gnu) file -b "$binary" | grep -Eiq '80386|i386' ;;
-                      x86_64-pc-windows-msvc) ;;
-                      *) echo "unsupported target $TARGET" >&2; exit 1 ;;
-                    esac
-
-                    release_name="ip-x-${RELEASE_TAG}-${OS_NAME}-${ARCH}"
-                    tar czvf "$release_name.tar.gz" "$binary"
-                    if command -v sha256sum >/dev/null 2>&1; then
-                      sha256sum "$release_name.tar.gz" > "$release_name.sha256"
-                    else
-                      shasum -a 256 "$release_name.tar.gz" > "$release_name.sha256"
-                    fi
+                run: bash .github/scripts/package-release.sh "$TARGET" "$RELEASE_TAG"
             -   name: Upload release assets
                 uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:

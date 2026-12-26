@@ -107,7 +107,7 @@ pub fn rfc3339_is_in_past(rfc3339: &str) -> bool {
     days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s <= now_secs
 }
 
-/// Days from today until an RFC 3339 UTC date; `None` when unparseable.
+/// Days from today until an RFC 3339 UTC date; `None` when unparsable.
 pub fn days_until_from_rfc3339(rfc3339: &str) -> Option<i64> {
     let (year, month, day, _, _, _) = rfc3339_fields(rfc3339)?;
     let now_days = i64::try_from(

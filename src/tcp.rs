@@ -1,3 +1,5 @@
+//! TCP probes.
+
 use crate::model::{FailureKind, ProbeError, ProbeStage, TcpObservation};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};

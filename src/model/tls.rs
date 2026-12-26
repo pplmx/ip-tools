@@ -26,7 +26,7 @@ impl CertificateSummary {
     /// Whether any typed SAN covers the presented hostname/SNI.
     #[must_use]
     pub fn covers_hostname(&self, host: &str) -> bool {
-        crate::cert::cert_covers_hostname_typed(host, &self.sans, &self.ip_sans)
+        crate::cert::cert_covers_hostname(host, &self.sans, &self.ip_sans)
     }
 }
 

@@ -1,3 +1,5 @@
+//! Hop-by-hop traceroute.
+
 use crate::model::{LatencyStats, LatencySummary};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;

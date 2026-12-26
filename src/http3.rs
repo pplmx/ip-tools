@@ -1,3 +1,5 @@
+//! HTTP/3 / QUIC probes.
+
 use crate::http::HttpProbeOptions;
 use crate::http::shared::{
     BodyCollector, body_write_failure, collect_response_headers, parse_content_length, response_has_no_body,

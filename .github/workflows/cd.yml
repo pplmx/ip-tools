@@ -57,7 +57,7 @@ jobs:
                     body: ${{ steps.extract_release_notes.outputs.release_notes }}
 
     publish:
-        name: Publishing for ${{ matrix.job.os-name }}-${{ matrix.job.architecture }}
+        name: Publishing for ${{ matrix.job.target }}
         needs: [test, release]
         runs-on: ${{ matrix.job.os }}
         permissions:
@@ -67,35 +67,17 @@ jobs:
             matrix:
                 job:
                     -   os: macos-15-intel
-                        os-name: macos
                         target: x86_64-apple-darwin
-                        architecture: x86_64
-                        binary-postfix: ""
                     -   os: macos-15-intel
-                        os-name: macos
                         target: aarch64-apple-darwin
-                        architecture: arm64
-                        binary-postfix: ""
                     -   os: ubuntu-latest
-                        os-name: linux
                         target: x86_64-unknown-linux-gnu
-                        architecture: x86_64
-                        binary-postfix: ""
                     -   os: windows-latest
-                        os-name: windows
                         target: x86_64-pc-windows-msvc
-                        architecture: x86_64
-                        binary-postfix: ".exe"
                     -   os: ubuntu-latest
-                        os-name: linux
                         target: aarch64-unknown-linux-gnu
-                        architecture: arm64
-                        binary-postfix: ""
                     -   os: ubuntu-latest
-                        os-name: linux
                         target: i686-unknown-linux-gnu
-                        architecture: i686
-                        binary-postfix: ""
 
         steps:
             -   name: Checkout repository
@@ -113,18 +95,7 @@ jobs:
                 shell: bash
                 env:
                     TARGET: ${{ matrix.job.target }}
-                run: |
-                    set -euo pipefail
-                    case "$TARGET" in
-                      aarch64-unknown-linux-gnu)
-                        sudo apt-get update
-                        sudo apt-get install -y binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
-                        ;;
-                      i686-unknown-linux-gnu)
-                        sudo apt-get update
-                        sudo apt-get install -y gcc-multilib libc6-dev-i386
-                        ;;
-                    esac
+                run: bash .github/scripts/install-cross-deps.sh "$TARGET"
             -   name: Cargo build
                 shell: bash
                 env:
@@ -142,35 +113,8 @@ jobs:
                 shell: bash
                 env:
                     TARGET: ${{ matrix.job.target }}
-                    OS_NAME: ${{ matrix.job.os-name }}
-                    ARCHITECTURE: ${{ matrix.job.architecture }}
-                    BINARY_POSTFIX: ${{ matrix.job.binary-postfix }}
                     RELEASE_TAG: ${{ github.ref_name }}
-                run: |
-                    set -euo pipefail
-                    cd "target/$TARGET/release"
-                    binary="ip-x$BINARY_POSTFIX"
-                    case "$TARGET" in
-                      aarch64-unknown-linux-gnu) aarch64-linux-gnu-strip "$binary" ;;
-                      x86_64-unknown-linux-gnu|i686-unknown-linux-gnu) strip "$binary" ;;
-                      *-apple-darwin) strip "$binary" ;;
-                    esac
-                    case "$TARGET" in
-                      x86_64-apple-darwin) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
-                      aarch64-apple-darwin) file -b "$binary" | grep -Eiq 'arm64|aarch64' ;;
-                      x86_64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'x86_64|x86-64' ;;
-                      aarch64-unknown-linux-gnu) file -b "$binary" | grep -Eiq 'aarch64' ;;
-                      i686-unknown-linux-gnu) file -b "$binary" | grep -Eiq '80386|i386' ;;
-                      *-windows-*) ;;
-                    esac
-
-                    release_name="ip-x-${RELEASE_TAG}-${OS_NAME}-${ARCHITECTURE}"
-                    tar czvf "$release_name.tar.gz" "$binary"
-                    if command -v sha256sum >/dev/null 2>&1; then
-                      sha256sum "$release_name.tar.gz" > "$release_name.sha256"
-                    else
-                      shasum -a 256 "$release_name.tar.gz" > "$release_name.sha256"
-                    fi
+                run: bash .github/scripts/package-release.sh "$TARGET" "$RELEASE_TAG"
             -   name: Upload release assets
                 uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
                 with:

@@ -1,3 +1,5 @@
+//! TLS probes.
+
 use crate::model::tls::{CertificateSummary, TlsObservation};
 use crate::model::{FailureKind, ProbeError, ProbeStage};
 use crate::tcp::classify_io_error;

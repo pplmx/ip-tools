@@ -20,6 +20,14 @@ pub(super) fn dedup_preserving_order(values: impl IntoIterator<Item = String>) -
     values.into_iter().filter(|value| seen.insert(value.clone())).collect()
 }
 
+/// Collect repeatable `--doh` and `--dot` values without duplicates, keeping
+/// first-seen order for deterministic resolver ordering and error messages.
+pub(super) fn parse_resolver_endpoints(sub_m: &ArgMatches) -> (Vec<String>, Vec<String>) {
+    let collect =
+        |id: &str| dedup_preserving_order(sub_m.get_many::<String>(id).map_or_default(std::iter::Iterator::cloned));
+    (collect("doh"), collect("dot"))
+}
+
 pub(super) fn record_resolution(
     obs: &DnsObservation,
     addrs: &mut Vec<IpAddr>,

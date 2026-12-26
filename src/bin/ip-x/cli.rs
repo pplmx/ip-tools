@@ -27,7 +27,7 @@ use output::{JsonEnvelope, JsonTarget, print_json, print_stdout};
 use parallel::{note_concurrency_cap, parallel_map_with_limit, shared_semaphore};
 use progress::Progress;
 use resolve::{
-    check_stdin_conflict, dedup_preserving_order, parse_body, parse_custom_headers, parse_custom_servers,
+    check_stdin_conflict, parse_body, parse_custom_headers, parse_custom_servers, parse_resolver_endpoints,
     parse_targets_with_port, preflight_output_body, resolve_dns_sources, resolve_target_addresses,
     resolve_target_with_client,
 };
@@ -174,18 +174,9 @@ where
         Ok(v) => v,
         Err(e) => return usage_error(e),
     };
-    let doh_endpoints: std::sync::Arc<[String]> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("doh")
-            .map_or_default(std::iter::Iterator::cloned),
-    )
-    .into();
-    let dot_eps: std::sync::Arc<[String]> = dedup_preserving_order(
-        sub_m
-            .get_many::<String>("dot")
-            .map_or_default(std::iter::Iterator::cloned),
-    )
-    .into();
+    let (doh_endpoints, dot_eps) = parse_resolver_endpoints(sub_m);
+    let doh_endpoints: std::sync::Arc<[String]> = doh_endpoints.into();
+    let dot_eps: std::sync::Arc<[String]> = dot_eps.into();
     let insecure = sub_m
         .try_get_one::<bool>("insecure")
         .ok()

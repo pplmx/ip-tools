@@ -20,7 +20,7 @@ ip-x probe example.com --protocol tls --count 20 --expect-rate 0.99
 ip-x route example.com        # Linux, root or CAP_NET_RAW
 ```
 
-Requires the Rust toolchain pinned in `rust-toolchain.toml` (edition 2024;
+Built with the Rust toolchain pinned in `rust-toolchain.toml` (edition 2024;
 `rust-version` in `Cargo.toml` is the MSRV). Run `ip-x <command> --help` for
 flags.
 
@@ -188,11 +188,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `just quick` runs fmt, clippy, Markdown, docs, doctests, and tests; `just ci`
 runs the full gate. Tests use local in-process fixtures (`test-server` feature)
-and need no external service; a few resolver/route tests also exercise the host
+and need no external service; a few resolver/route tests exercise the host
 resolver and TEST-NET addresses, so they assume normal local resolver behavior
- for `.example`/`.invalid` names. See [CONTRIBUTING.md](CONTRIBUTING.md) and
- [AGENTS.md](https://github.com/pplmx/ip-x/blob/main/AGENTS.md) for
- repository-specific agent rules.
+for `.example`/`.invalid` names. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[AGENTS.md](https://github.com/pplmx/ip-x/blob/main/AGENTS.md) for
+repository-specific agent rules.
 
 ## License
 

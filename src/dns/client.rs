@@ -958,10 +958,6 @@ pub(super) fn name_text(name: &Name) -> String {
     text.strip_suffix('.').unwrap_or(&text).to_string()
 }
 
-pub(super) fn wire_name_text(name: &Name) -> String {
-    name_text(name)
-}
-
 async fn resolver_lookup(
     resolver: &TokioResolver,
     host: &str,
@@ -999,25 +995,13 @@ async fn resolver_lookup(
 }
 
 pub(super) fn record_from_rdata(record_type: DnsRecordType, rdata: &RData) -> Option<DnsRecord> {
-    record_from_rdata_with(record_type, rdata, name_text)
-}
-
-pub(super) fn wire_record_from_rdata(record_type: DnsRecordType, rdata: &RData) -> Option<DnsRecord> {
-    record_from_rdata_with(record_type, rdata, wire_name_text)
-}
-
-pub(super) fn record_from_rdata_with(
-    record_type: DnsRecordType,
-    rdata: &RData,
-    name_of: fn(&Name) -> String,
-) -> Option<DnsRecord> {
     match (record_type, rdata) {
         (DnsRecordType::A, RData::A(ip)) => Some(DnsRecord::A(**ip)),
         (DnsRecordType::Aaaa, RData::AAAA(ip)) => Some(DnsRecord::Aaaa(**ip)),
-        (DnsRecordType::Cname, RData::CNAME(name)) => Some(DnsRecord::Cname(name_of(name))),
+        (DnsRecordType::Cname, RData::CNAME(name)) => Some(DnsRecord::Cname(name_text(name))),
         (DnsRecordType::Mx, RData::MX(mx)) => Some(DnsRecord::Mx {
             preference: mx.preference,
-            exchange: name_of(&mx.exchange),
+            exchange: name_text(&mx.exchange),
         }),
         (DnsRecordType::Txt, RData::TXT(txt)) => {
             let mut bytes = Vec::new();
@@ -1026,11 +1010,11 @@ pub(super) fn record_from_rdata_with(
             }
             Some(DnsRecord::Txt(String::from_utf8_lossy(&bytes).into_owned()))
         }
-        (DnsRecordType::Ns, RData::NS(name)) => Some(DnsRecord::Ns(name_of(name))),
+        (DnsRecordType::Ns, RData::NS(name)) => Some(DnsRecord::Ns(name_text(name))),
         (DnsRecordType::Soa, RData::SOA(soa)) => Some(DnsRecord::Soa(format!(
             "{} {} serial {} refresh {} retry {} expire {} minimum {}",
-            name_of(&soa.mname),
-            name_of(&soa.rname),
+            name_text(&soa.mname),
+            name_text(&soa.rname),
             soa.serial,
             soa.refresh,
             soa.retry,
@@ -1045,12 +1029,12 @@ pub(super) fn record_from_rdata_with(
                 value: String::from_utf8_lossy(&caa.value).into_owned(),
             })
         }
-        (DnsRecordType::Ptr, RData::PTR(name)) => Some(DnsRecord::Ptr(name_of(name))),
+        (DnsRecordType::Ptr, RData::PTR(name)) => Some(DnsRecord::Ptr(name_text(name))),
         (DnsRecordType::Srv, RData::SRV(srv)) => Some(DnsRecord::Srv {
             priority: srv.priority,
             weight: srv.weight,
             port: srv.port,
-            target: name_of(&srv.target),
+            target: name_text(&srv.target),
         }),
         _ => None,
     }

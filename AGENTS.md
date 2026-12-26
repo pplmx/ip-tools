@@ -39,8 +39,8 @@
 - 公共 API 基线：`api-baseline.txt`。不要手工编辑；有意改动公共 API 后
   运行 `just public-api-baseline` 并检查 diff。
 - 发布流程的权威实现：`.github/workflows/cd.yml`、
-  `.github/workflows/publish.yml`、`.github/workflows/release-asset.yml`；
-  发布说明正文来自 `CHANGELOG.md`。
+  `.github/workflows/publish.yml`、`.github/workflows/release-asset.yml`
+  以及 `.github/scripts/` 中的发布脚本；发布说明正文来自 `CHANGELOG.md`。
 
 ## 开发检查
 

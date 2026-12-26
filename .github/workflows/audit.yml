@@ -11,7 +11,9 @@ on:
         paths:
             - '**/Cargo.toml'
             - '**/Cargo.lock'
+            - '.github/workflows/audit.yml'
     pull_request:
+    workflow_dispatch:
 
 jobs:
     audit:
@@ -28,8 +30,6 @@ jobs:
                     rustflags: ""
             -   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
             -   name: Install cargo-audit
-                uses: taiki-e/install-action@9a29ce630c67077a359246f3e4f84941e05f28b5 # v1
-                with:
-                    tool: cargo-audit@0.22.2
+                run: cargo install --locked cargo-audit --version 0.22.2
             -   name: Run security audit
                 run: cargo audit

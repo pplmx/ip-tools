@@ -1,4 +1,4 @@
-use super::client::{DnsClient, interleave_addresses, proto_record_type, wire_record_from_rdata};
+use super::client::{DnsClient, interleave_addresses, proto_record_type, record_from_rdata};
 use crate::model::{DnsObservation, DnsRecord, DnsRecordType, FailureKind, ProbeError, ProbeStage, ResolverKind};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::LookupIpStrategy;
@@ -893,7 +893,7 @@ pub(super) fn parse_dns_response(bytes: &[u8], want: DnsRecordType) -> Result<Pa
         if rec.dns_class != DNSClass::IN {
             return Err(format!("{want} answer has class {:?} (expected IN=1)", rec.dns_class));
         }
-        let Some(record) = wire_record_from_rdata(want, &rec.data) else {
+        let Some(record) = record_from_rdata(want, &rec.data) else {
             return Err(format!("invalid {want} rdata in answer for {}", rec.name));
         };
         if ttl.is_none() {

@@ -1,3 +1,5 @@
+//! HTTP/2 probes.
+
 use crate::http::HttpProbeOptions;
 use crate::http::shared::{
     BodyCollector, body_write_failure, build_tls_observation, collect_response_headers, http_error,
