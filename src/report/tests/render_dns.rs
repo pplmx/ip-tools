@@ -143,6 +143,44 @@ fn render_dns_shows_non_address_record_types() {
 }
 
 #[test]
+fn render_dns_shows_service_binding_records() {
+    let https = DnsObservation {
+        hostname: "example.com".into(),
+        resolver: ResolverKind::System,
+        record_type: DnsRecordType::Https,
+        ttl: Some(300),
+        records: vec![DnsRecord::Svc {
+            priority: 1,
+            target: "alt.example".into(),
+            params: "alpn=h3,h2 port=8443".into(),
+        }],
+        latency_ms: Some(4),
+        error: None,
+    };
+    let svcb = DnsObservation {
+        hostname: "_svc.example.com".into(),
+        resolver: ResolverKind::System,
+        record_type: DnsRecordType::Svcb,
+        ttl: Some(300),
+        records: vec![DnsRecord::Svc {
+            priority: 0,
+            target: ".".into(),
+            params: String::new(),
+        }],
+        latency_ms: Some(4),
+        error: None,
+    };
+    let out = render_dns(&Style::plain(), "example.com", &[https, svcb]);
+    assert!(out.contains("HTTPS"), "HTTPS row missing: {out}");
+    assert!(
+        out.contains("1 alt.example alpn=h3,h2 port=8443"),
+        "HTTPS record missing: {out}"
+    );
+    assert!(out.contains("SVCB"), "SVCB row missing: {out}");
+    assert!(out.contains("0 ."), "SVCB record missing: {out}");
+}
+
+#[test]
 fn render_dns_shows_caa_and_srv() {
     let caa = DnsObservation {
         hostname: "example.com".into(),

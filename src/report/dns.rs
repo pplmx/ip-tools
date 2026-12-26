@@ -129,12 +129,14 @@ const fn rt_label(rt: DnsRecordType) -> &'static str {
         DnsRecordType::Soa => "SOA",
         DnsRecordType::Caa => "CAA",
         DnsRecordType::Srv => "SRV",
+        DnsRecordType::Https => "HTTPS",
+        DnsRecordType::Svcb => "SVCB",
         DnsRecordType::Ptr => "PTR",
     }
 }
 
 /// Canonical order in which DNS record types are rendered.
-const ALL_DNS_RECORD_TYPES: [DnsRecordType; 10] = [
+const ALL_DNS_RECORD_TYPES: [DnsRecordType; 12] = [
     DnsRecordType::A,
     DnsRecordType::Aaaa,
     DnsRecordType::Cname,
@@ -144,6 +146,8 @@ const ALL_DNS_RECORD_TYPES: [DnsRecordType; 10] = [
     DnsRecordType::Soa,
     DnsRecordType::Caa,
     DnsRecordType::Srv,
+    DnsRecordType::Https,
+    DnsRecordType::Svcb,
     DnsRecordType::Ptr,
 ];
 /// Render repeated DNS resolution results (`dns --count N`) as human text.

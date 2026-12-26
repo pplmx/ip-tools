@@ -946,6 +946,8 @@ pub(super) const fn proto_record_type(record_type: DnsRecordType) -> RecordType 
         DnsRecordType::Soa => RecordType::SOA,
         DnsRecordType::Caa => RecordType::CAA,
         DnsRecordType::Srv => RecordType::SRV,
+        DnsRecordType::Https => RecordType::HTTPS,
+        DnsRecordType::Svcb => RecordType::SVCB,
         DnsRecordType::Ptr => RecordType::PTR,
     }
 }
@@ -1036,6 +1038,28 @@ pub(super) fn record_from_rdata(record_type: DnsRecordType, rdata: &RData) -> Op
             port: srv.port,
             target: name_text(&srv.target),
         }),
+        (DnsRecordType::Https, RData::HTTPS(https)) => Some(service_binding_record(&https.0)),
+        (DnsRecordType::Svcb, RData::SVCB(svcb)) => Some(service_binding_record(svcb)),
         _ => None,
+    }
+}
+
+fn service_binding_record(svcb: &hickory_resolver::proto::rr::rdata::SVCB) -> DnsRecord {
+    use hickory_resolver::proto::rr::rdata::svcb::SvcParamValue;
+
+    let params = svcb
+        .svc_params
+        .iter()
+        .map(|(key, value)| match value {
+            SvcParamValue::NoDefaultAlpn => key.to_string(),
+            SvcParamValue::Alpn(alpn) => format!("{key}={}", alpn.0.join(",")),
+            _ => format!("{key}={value}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    DnsRecord::Svc {
+        priority: svcb.svc_priority,
+        target: name_text(&svcb.target_name),
+        params,
     }
 }

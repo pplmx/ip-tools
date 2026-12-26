@@ -139,6 +139,71 @@ fn custom(servers: &[SocketAddr], timeout: Duration) -> DnsClient {
 }
 
 #[tokio::test]
+async fn resolves_https_and_svcb_service_binding_records_from_custom_server() {
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::svcb::{Alpn, SvcParamKey, SvcParamValue};
+    use hickory_resolver::proto::rr::rdata::{HTTPS, SVCB};
+
+    for (host, record_type) in [
+        ("host.example", DnsRecordType::Https),
+        ("host.example", DnsRecordType::Svcb),
+        // RFC 6761 names use the raw custom UDP parser instead of hickory's cache.
+        ("foo.invalid", DnsRecordType::Https),
+        ("foo.invalid", DnsRecordType::Svcb),
+    ] {
+        let fake = FakeDns::spawn(move |query| {
+            let svcb = SVCB::new(
+                1,
+                Name::from_utf8("alt.example.").unwrap(),
+                vec![
+                    (
+                        SvcParamKey::Alpn,
+                        SvcParamValue::Alpn(Alpn(vec!["h3".into(), "h2".into()])),
+                    ),
+                    (SvcParamKey::Port, SvcParamValue::Port(8443)),
+                ],
+            );
+            let rdata = match record_type {
+                DnsRecordType::Https => RData::HTTPS(HTTPS(svcb)),
+                _ => RData::SVCB(svcb),
+            };
+            fake_dns_reply(
+                query,
+                vec![Record::from_rdata(
+                    Name::from_utf8(format!("{host}.")).unwrap(),
+                    60,
+                    rdata,
+                )],
+            )
+        });
+        let client = custom(&[fake.addr()], Duration::from_secs(2));
+        let observations = client.resolve(host, record_type).await;
+        let observation = observations
+            .iter()
+            .find(|o| o.resolver == ResolverKind::Custom(fake.addr()))
+            .expect("custom resolver observation");
+        assert!(observation.error.is_none(), "{record_type}: {:?}", observation.error);
+        assert_eq!(observation.ttl, Some(60));
+        assert_eq!(
+            observation.records,
+            vec![DnsRecord::Svc {
+                priority: 1,
+                target: "alt.example".into(),
+                params: "alpn=h3,h2 port=8443".into(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn build_query_encodes_https_and_svcb_types() {
+    for (record_type, type_code) in [(DnsRecordType::Https, 65u16), (DnsRecordType::Svcb, 64u16)] {
+        let query = build_query("example.com", record_type).unwrap();
+        assert_eq!(&query[query.len() - 4..query.len() - 2], &type_code.to_be_bytes());
+    }
+}
+
+#[tokio::test]
 async fn resolves_a_records_from_custom_server() {
     let fake = FakeDns::start(&["192.0.2.1", "192.0.2.2"], &[]);
     let client = custom(&[fake.addr()], Duration::from_secs(2));

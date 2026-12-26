@@ -96,7 +96,8 @@ ip-x probe example.com --protocol http2 --count 50 --expect-status 2xx
 ip-x route example.com --count 5
 ```
 
-- `dns` queries A/AAAA by default or `--record-type A|AAAA|CNAME|MX|TXT|NS|SOA|CAA|SRV|PTR`.
+- `dns` queries A/AAAA by default or
+  `--record-type A|AAAA|CNAME|MX|TXT|NS|SOA|CAA|SRV|HTTPS|SVCB|PTR`.
   NOERROR with no records is NODATA (successful empty answer); NXDOMAIN,
   SERVFAIL, REFUSED, timeouts, and CNAME-only wire answers fail. IP-literal
   targets support A/AAAA and PTR only; other forward record types are rejected
@@ -104,6 +105,7 @@ ip-x route example.com --count 5
   split-horizon system misses answered by an explicit resolver. DNS names are
   rendered consistently for system/custom and DoH/DoT paths, including root
   `"."`; TXT JSON values are plain text while human/CSV display quotes them.
+  HTTPS and SVCB records render as `priority target [key=value ...]` (RFC 9460).
   Explicit `--server` resolvers are queried for RFC 6761 special-use names
   (such as `localhost` and `.invalid`) instead of returning synthetic answers.
   Custom UDP lookups keep the full timeout and hedge a TCP fallback after half

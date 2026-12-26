@@ -59,6 +59,10 @@ pub enum DnsRecordType {
     Caa,
     /// Service (SRV) record.
     Srv,
+    /// HTTPS service binding (HTTPS), RFC 9460.
+    Https,
+    /// Service binding (SVCB), RFC 9460.
+    Svcb,
     /// Reverse-lookup (PTR) pointer record.
     Ptr,
 }
@@ -77,9 +81,11 @@ impl std::str::FromStr for DnsRecordType {
             "SOA" => Ok(Self::Soa),
             "CAA" => Ok(Self::Caa),
             "SRV" => Ok(Self::Srv),
+            "HTTPS" => Ok(Self::Https),
+            "SVCB" => Ok(Self::Svcb),
             "PTR" => Ok(Self::Ptr),
             _ => Err(format!(
-                "unsupported record type {s:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV or PTR)"
+                "unsupported record type {s:?} (try A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV, HTTPS, SVCB or PTR)"
             )),
         }
     }
@@ -97,6 +103,8 @@ impl std::fmt::Display for DnsRecordType {
             Self::Soa => "SOA",
             Self::Caa => "CAA",
             Self::Srv => "SRV",
+            Self::Https => "HTTPS",
+            Self::Svcb => "SVCB",
             Self::Ptr => "PTR",
         })
     }
@@ -145,6 +153,15 @@ pub enum DnsRecord {
         port: u16,
         /// Target hostname.
         target: String,
+    },
+    /// Service binding (HTTPS/SVCB): priority, target and formatted params.
+    Svc {
+        /// `SvcPriority` value; 0 indicates `AliasMode`.
+        priority: u16,
+        /// `TargetName` (root is rendered as `.`).
+        target: String,
+        /// Whitespace-separated `SvcParams`, empty when absent.
+        params: String,
     },
     /// Reverse-lookup pointer (PTR): the hostname mapped to the queried
     /// address (used for reverse DNS).
@@ -197,6 +214,17 @@ impl std::fmt::Display for DnsRecord {
                 port,
                 target,
             } => write!(f, "{priority} {weight} {port} {}", esc_present(target)),
+            Self::Svc {
+                priority,
+                target,
+                params,
+            } => {
+                if params.is_empty() {
+                    write!(f, "{priority} {}", esc_present(target))
+                } else {
+                    write!(f, "{priority} {} {}", esc_present(target), esc_present(params))
+                }
+            }
         }
     }
 }

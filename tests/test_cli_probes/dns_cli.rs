@@ -2,7 +2,7 @@ use crate::common::*;
 
 #[test]
 fn dns_cli_rejects_unusable_record_types_for_ip_literals() {
-    for rt in ["MX", "CNAME", "TXT", "SOA"] {
+    for rt in ["MX", "CNAME", "TXT", "SOA", "HTTPS", "SVCB"] {
         cmd()
             .args(["dns", "127.0.0.1", "--record-type", rt])
             .assert()
@@ -20,6 +20,33 @@ fn dns_cli_rejects_unusable_record_types_for_ip_literals() {
         out.contains("127.0.0.1"),
         "literal A record must remain available: {out}"
     );
+}
+
+#[test]
+fn dns_cli_queries_https_and_svcb_service_binding_records() {
+    let server = service_binding_dns_server();
+    for record_type in ["HTTPS", "SVCB"] {
+        let out = stdout(
+            &cmd()
+                .args([
+                    "dns",
+                    "host.example",
+                    "--server",
+                    &server.to_string(),
+                    "--record-type",
+                    record_type,
+                    "--timeout",
+                    "1200",
+                ])
+                .assert()
+                .success(),
+        );
+        assert!(out.contains(record_type), "{record_type} label missing: {out}");
+        assert!(
+            out.contains("1 alt.example alpn=h3,h2 port=8443"),
+            "{record_type} record missing: {out}"
+        );
+    }
 }
 
 #[test]

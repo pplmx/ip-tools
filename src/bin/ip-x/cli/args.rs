@@ -682,7 +682,7 @@ pub(super) fn dns_record_type_arg() -> Arg {
         .value_parser(record_type_arg)
         .conflicts_with("ipv4")
         .conflicts_with("ipv6")
-        .help("query a single record type (A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV, PTR); default both A and AAAA")
+        .help("query a single record type (A, AAAA, CNAME, MX, TXT, NS, SOA, CAA, SRV, HTTPS, SVCB, PTR); default both A and AAAA")
 }
 
 pub(super) fn record_type_arg(s: &str) -> Result<String, String> {

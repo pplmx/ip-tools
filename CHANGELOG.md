@@ -12,6 +12,8 @@ All notable changes are documented here. The format follows
   `RouteRepeatCoverage` and `traceroute_repeat_with_coverage` expose per-run
   strict-mode route coverage; `DnsClient::with_resolver_limit` bounds resolver
   concurrency.
+- Added DNS `HTTPS` and `SVCB` (RFC 9460) record support across system/custom
+  resolvers, DoH/DoT wire responses, `--record-type`, and human/JSON/CSV output.
 
 ### Changed
 

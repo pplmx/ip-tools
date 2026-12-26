@@ -32,6 +32,38 @@ fn resolver_json_is_a_stable_string_not_a_type_swapping_tagged_object() {
 }
 
 #[test]
+fn service_binding_record_types_and_values_are_supported() {
+    assert_eq!("https".parse::<DnsRecordType>().unwrap(), DnsRecordType::Https);
+    assert_eq!("SVCB".parse::<DnsRecordType>().unwrap(), DnsRecordType::Svcb);
+    assert_eq!(DnsRecordType::Https.to_string(), "HTTPS");
+    assert_eq!(DnsRecordType::Svcb.to_string(), "SVCB");
+    assert_eq!(serde_json::to_string(&DnsRecordType::Https).unwrap(), "\"HTTPS\"");
+
+    let alias = DnsRecord::Svc {
+        priority: 0,
+        target: ".".into(),
+        params: String::new(),
+    };
+    assert_eq!(alias.to_string(), "0 .");
+    let service = DnsRecord::Svc {
+        priority: 1,
+        target: "alt.example".into(),
+        params: "alpn=h3,h2 port=8443".into(),
+    };
+    assert_eq!(service.to_string(), "1 alt.example alpn=h3,h2 port=8443");
+    assert_eq!(
+        serde_json::to_string(&service).unwrap(),
+        "\"1 alt.example alpn=h3,h2 port=8443\""
+    );
+    let escaped = DnsRecord::Svc {
+        priority: 2,
+        target: "alt\u{1b}.example".into(),
+        params: "alpn=h3".into(),
+    };
+    assert!(!escaped.to_string().contains('\u{1b}'));
+}
+
+#[test]
 fn dns_record_display_escapes_bidi_format_characters() {
     let evil = DnsRecord::Cname("safe\u{202e}txt.example".into());
     assert_eq!(evil.to_string(), "safe\\u{202e}txt.example");

@@ -158,8 +158,7 @@ pub fn barrier_dns_server(ipv4: &[&str], ipv6: &[&str]) -> SocketAddr {
     addr
 }
 
-/// Build a standard DNS response to one A/AAAA query.
-pub fn response(query: &[u8], ipv4: &[IpAddr], ipv6: &[IpAddr]) -> Option<Vec<u8>> {
+fn split_query(query: &[u8]) -> Option<([u8; 2], u16, &[u8], u16)> {
     if query.len() < 12 {
         return None;
     }
@@ -180,8 +179,14 @@ pub fn response(query: &[u8], ipv4: &[IpAddr], ipv6: &[IpAddr]) -> Option<Vec<u8
         }
         pos += len;
     }
-    let question = &query[12..pos + 4];
-    let qtype = u16::from_be_bytes([query[pos], query[pos + 1]]);
+    let question = query.get(12..pos + 4)?;
+    let qtype = u16::from_be_bytes([*query.get(pos)?, *query.get(pos + 1)?]);
+    Some((id, qdcount, question, qtype))
+}
+
+/// Build a standard DNS response to one A/AAAA query.
+pub fn response(query: &[u8], ipv4: &[IpAddr], ipv6: &[IpAddr]) -> Option<Vec<u8>> {
+    let (id, qdcount, question, qtype) = split_query(query)?;
     let answers: Vec<IpAddr> = match qtype {
         1 => ipv4.to_vec(),
         28 => ipv6.to_vec(),
@@ -208,6 +213,54 @@ pub fn response(query: &[u8], ipv4: &[IpAddr], ipv6: &[IpAddr]) -> Option<Vec<u8
         }
     }
     Some(out)
+}
+
+fn service_binding_response(query: &[u8]) -> Option<Vec<u8>> {
+    let (id, qdcount, question, qtype) = split_query(query)?;
+    if !matches!(qtype, 64 | 65) {
+        return response(query, &[], &[]);
+    }
+    let mut rdata = vec![0, 1]; // SvcPriority 1
+    for label in [b"alt".as_slice(), b"example".as_slice()] {
+        rdata.push(u8::try_from(label.len()).expect("short label"));
+        rdata.extend_from_slice(label);
+    }
+    rdata.push(0);
+    rdata.extend_from_slice(&[0, 1, 0, 6, 2, b'h', b'3', 2, b'h', b'2']); // alpn=h3,h2
+    rdata.extend_from_slice(&[0, 3, 0, 2]);
+    rdata.extend_from_slice(&8443u16.to_be_bytes()); // port=8443
+
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&qdcount.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(question);
+    out.extend_from_slice(&[0xC0, 0x0C]);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&[0, 1]);
+    out.extend_from_slice(&60u32.to_be_bytes());
+    let rdlen = u16::try_from(rdata.len()).expect("short service binding data");
+    out.extend_from_slice(&rdlen.to_be_bytes());
+    out.extend_from_slice(&rdata);
+    Some(out)
+}
+
+/// A local DNS server answering HTTPS/SVCB queries with a deterministic RFC
+/// 9460 service binding record.
+pub fn service_binding_dns_server() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind dns server");
+    let addr = sock.local_addr().expect("dns server address");
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            if let Some(resp) = service_binding_response(&buf[..n]) {
+                let _ = sock.send_to(&resp, peer);
+            }
+        }
+    });
+    addr
 }
 
 /// A minimal in-process DNS server answering every query with a single CNAME
