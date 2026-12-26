@@ -14,6 +14,8 @@ All notable changes are documented here. The format follows
   concurrency.
 - Added DNS `HTTPS` and `SVCB` (RFC 9460) record support across system/custom
   resolvers, DoH/DoT wire responses, `--record-type`, and human/JSON/CSV output.
+- Added Linux IPv6 traceroute support alongside IPv4, including ICMPv6 error
+  parsing, hop-limit configuration, and IPv6 loopback coverage.
 
 ### Changed
 

@@ -171,40 +171,34 @@ fn route_csv_runtime_failure_emits_an_error_row() {
 }
 
 #[test]
-fn route_cli_rejects_ipv6_target() {
-    let err = stderr(
-        &cmd()
-            .args(["route", "::1", "--max-hops", "2", "--timeout", "300"])
-            .assert()
-            .failure(),
-    );
-    assert!(err.contains("IPv4"), "expected IPv4-only guard error: {err}");
-}
-
-#[test]
-fn route_cli_runs_or_errors_gracefully_on_loopback() {
-    let assert = cmd()
-        .args([
-            "route",
-            "127.0.0.1",
-            "--max-hops",
-            "3",
-            "--probes-per-hop",
-            "1",
-            "--timeout",
-            "300",
-        ])
-        .assert();
-    let code = assert.get_output().status.code().unwrap_or(-999);
-    let text = format!("{}\n{}", stdout(&assert), stderr(&assert));
-    let lower = text.to_lowercase();
-    if code == 0 {
-        assert!(text.contains("Traceroute"), "expected traceroute output: {text}");
-    } else {
-        assert!(
-            lower.contains("icmp") || lower.contains("root") || lower.contains("linux"),
-            "route must explain it needs ICMP/root (linux) or is unsupported: {text}"
-        );
+fn route_cli_runs_or_errors_gracefully_on_ipv4_and_ipv6_loopback() {
+    for target in ["127.0.0.1", "::1"] {
+        let assert = cmd()
+            .args([
+                "route",
+                target,
+                "--max-hops",
+                "3",
+                "--probes-per-hop",
+                "1",
+                "--timeout",
+                "300",
+            ])
+            .assert();
+        let code = assert.get_output().status.code().unwrap_or(-999);
+        let text = format!("{}\n{}", stdout(&assert), stderr(&assert));
+        let lower = text.to_lowercase();
+        if code == 0 {
+            assert!(
+                text.contains("Traceroute"),
+                "expected traceroute output for {target}: {text}"
+            );
+        } else {
+            assert!(
+                lower.contains("icmp") || lower.contains("root") || lower.contains("linux"),
+                "route for {target} must explain it needs ICMP/root (linux) or is unsupported: {text}"
+            );
+        }
     }
 }
 

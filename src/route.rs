@@ -4,7 +4,7 @@ use crate::model::{LatencyStats, LatencySummary};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 #[cfg(target_os = "linux")]
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 /// One traceroute hop.
@@ -219,11 +219,8 @@ pub fn traceroute(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop
 
 #[cfg(target_os = "linux")]
 fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteHop>, String> {
-    let IpAddr::V4(target_v4) = target else {
-        return Err("route diagnostics are currently IPv4-only on Linux".to_string());
-    };
-
-    let icmp_fd = open_icmp_socket()?;
+    let ipv6 = target.is_ipv6();
+    let icmp_fd = open_icmp_socket(ipv6)?;
     let mut hops = Vec::new();
     let mut recv_buf = [0u8; ICMP_RECV_BUFFER];
 
@@ -238,7 +235,12 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
         };
 
         for probe in 0..cfg.probes_per_hop {
-            let udp = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)) {
+            let unspecified = if ipv6 {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            };
+            let udp = match UdpSocket::bind(SocketAddr::new(unspecified, 0)) {
                 Ok(u) => u,
                 Err(e) => return Err(format!("failed to bind UDP probe socket: {e}")),
             };
@@ -246,7 +248,9 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
                 Ok(a) => a.port(),
                 Err(e) => return Err(format!("failed to read UDP probe socket port: {e}")),
             };
-            if let Err(e) = udp.set_ttl(u32::from(ttl)) {
+            if ipv6 {
+                set_ipv6_hop_limit(&udp, ttl)?;
+            } else if let Err(e) = udp.set_ttl(u32::from(ttl)) {
                 return Err(format!("failed to set TTL {ttl}: {e}"));
             }
             let probe_dest = SocketAddr::new(target, probe_destination_port(ttl, probe));
@@ -260,14 +264,14 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
                 .checked_add(cfg.timeout)
                 .unwrap_or_else(|| start + Duration::from_hours(365 * 24));
             while std::time::Instant::now() < deadline {
-                match recv_icmp(icmp_fd.0, &mut recv_buf, deadline) {
+                match recv_icmp(icmp_fd.0, &mut recv_buf, deadline, ipv6) {
                     Ok(None) => break, // timeout
                     Ok(Some((src, reply))) => {
-                        if icmp_reply_matches(&reply, target_v4, local_port, probe_dest.port(), probe_payload) {
+                        if icmp_reply_matches(&reply, target, local_port, probe_dest.port(), probe_payload) {
                             hop.addr = Some(src);
                             hop.rtt_ms = Some(start.elapsed().as_millis() as u64);
                             hop.lost = false;
-                            terminal_reply = is_terminal_icmp_reply(&reply, src, target_v4);
+                            terminal_reply = is_terminal_icmp_reply(&reply, src, target);
                             break;
                         }
                     }
@@ -289,6 +293,30 @@ fn traceroute_linux(target: IpAddr, cfg: &TracerouteConfig) -> Result<Vec<RouteH
 }
 
 #[cfg(target_os = "linux")]
+fn set_ipv6_hop_limit(udp: &UdpSocket, ttl: u8) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+
+    let hop_limit = libc::c_int::from(ttl);
+    // SAFETY: the fd is owned by `udp`, and the pointer/length point to a live c_int.
+    let rc = unsafe {
+        libc::setsockopt(
+            udp.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_UNICAST_HOPS,
+            (&raw const hop_limit).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "failed to set IPv6 hop limit {ttl}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn probe_destination_port(ttl: u8, probe: u8) -> u16 {
     (u16::from(ttl) << 8) | u16::from(probe)
 }
@@ -307,12 +335,17 @@ impl Drop for RawSocket {
 }
 
 #[cfg(target_os = "linux")]
-fn open_icmp_socket() -> Result<RawSocket, String> {
-    use libc::{AF_INET, IPPROTO_ICMP, socket};
+fn open_icmp_socket(ipv6: bool) -> Result<RawSocket, String> {
+    use libc::{AF_INET, AF_INET6, IPPROTO_ICMP, IPPROTO_ICMPV6, socket};
     use std::io;
 
-    // SAFETY: `socket` takes no pointers and the constants are valid for an ICMP socket.
-    let fd = unsafe { socket(AF_INET, ICMP_SOCKET_TYPE, IPPROTO_ICMP) };
+    let (domain, protocol) = if ipv6 {
+        (AF_INET6, IPPROTO_ICMPV6)
+    } else {
+        (AF_INET, IPPROTO_ICMP)
+    };
+    // SAFETY: `socket` takes no pointers and the constants are valid for the selected ICMP domain.
+    let fd = unsafe { socket(domain, ICMP_SOCKET_TYPE, protocol) };
     if fd < 0 {
         return Err(format!(
             "failed to open raw ICMP socket (requires root/CAP_NET_RAW): {}",
@@ -352,16 +385,21 @@ fn set_icmp_recv_timeout(fd: i32, timeout: Duration) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::Result<Option<(IpAddr, IcmpReply)>> {
-    // SAFETY: `sockaddr_in` is plain-old-data and valid when zero-initialized.
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut addr_len: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+fn recv_icmp(
+    fd: i32,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+    ipv6: bool,
+) -> std::io::Result<Option<(IpAddr, IcmpReply)>> {
+    // SAFETY: `sockaddr_storage` is plain-old-data and valid when zero-initialized.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             return Ok(None);
         }
         set_icmp_recv_timeout(fd, deadline.saturating_duration_since(now))?;
+        let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         // SAFETY: `buf` and `addr` are live for the call; lengths match their sizes.
         let n = unsafe {
             libc::recvfrom(
@@ -377,7 +415,12 @@ fn recv_icmp(fd: i32, buf: &mut [u8], deadline: std::time::Instant) -> std::io::
             let Some(src) = decode_icmp_source(&addr, addr_len) else {
                 continue;
             };
-            if let Some(reply) = parse_icmp_reply(buf, n as usize) {
+            let reply = if ipv6 {
+                parse_icmpv6_reply(buf, n as usize)
+            } else {
+                parse_icmp_reply(buf, n as usize)
+            };
+            if let Some(reply) = reply {
                 return Ok(Some((src, reply)));
             }
             continue;
@@ -415,7 +458,24 @@ fn next_probe_payload() -> [u8; 8] {
 }
 
 #[cfg(target_os = "linux")]
-fn decode_icmp_source(addr: &libc::sockaddr_in, addr_len: libc::socklen_t) -> Option<IpAddr> {
+fn decode_icmp_source(addr: &libc::sockaddr_storage, addr_len: libc::socklen_t) -> Option<IpAddr> {
+    match libc::c_int::from(addr.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family is AF_INET and `sockaddr_storage` is suitably aligned.
+            let addr = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_in>() };
+            decode_ipv4_source(addr, addr_len)
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family is AF_INET6 and `sockaddr_storage` is suitably aligned.
+            let addr = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_in6>() };
+            decode_ipv6_source(addr, addr_len)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_ipv4_source(addr: &libc::sockaddr_in, addr_len: libc::socklen_t) -> Option<IpAddr> {
     if addr.sin_family != libc::AF_INET as libc::sa_family_t
         || addr_len < std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
     {
@@ -425,23 +485,37 @@ fn decode_icmp_source(addr: &libc::sockaddr_in, addr_len: libc::socklen_t) -> Op
 }
 
 #[cfg(target_os = "linux")]
+fn decode_ipv6_source(addr: &libc::sockaddr_in6, addr_len: libc::socklen_t) -> Option<IpAddr> {
+    if addr.sin6_family != libc::AF_INET6 as libc::sa_family_t
+        || addr_len < std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+    {
+        return None;
+    }
+    Some(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)))
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IcmpReply {
     icmp_type: u8,
     icmp_code: u8,
     src_port: u16,
     dst_port: u16,
-    quoted_dst: Ipv4Addr,
+    quoted_dst: IpAddr,
     payload: Option<[u8; 8]>,
 }
 
 #[cfg(target_os = "linux")]
-fn is_terminal_icmp_reply(reply: &IcmpReply, src: IpAddr, target: Ipv4Addr) -> bool {
-    src == IpAddr::V4(target) || (reply.icmp_type == 3 && reply.icmp_code == 3)
+fn is_terminal_icmp_reply(reply: &IcmpReply, src: IpAddr, target: IpAddr) -> bool {
+    let port_unreachable = match target {
+        IpAddr::V4(_) => reply.icmp_type == 3 && reply.icmp_code == 3,
+        IpAddr::V6(_) => reply.icmp_type == 1 && reply.icmp_code == 4,
+    };
+    src == target || port_unreachable
 }
 
 #[cfg(target_os = "linux")]
-fn icmp_reply_matches(reply: &IcmpReply, target: Ipv4Addr, local_port: u16, dst_port: u16, payload: [u8; 8]) -> bool {
+fn icmp_reply_matches(reply: &IcmpReply, target: IpAddr, local_port: u16, dst_port: u16, payload: [u8; 8]) -> bool {
     reply.src_port == local_port
         && reply.dst_port == dst_port
         && reply.quoted_dst == target
@@ -497,7 +571,55 @@ fn parse_icmp_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
         icmp_code,
         src_port,
         dst_port,
-        quoted_dst,
+        quoted_dst: IpAddr::V4(quoted_dst),
+        payload,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_icmpv6_reply(buf: &[u8], len: usize) -> Option<IcmpReply> {
+    if len < 8 || len > buf.len() {
+        return None;
+    }
+    // Linux raw ICMPv6 sockets normally deliver the ICMPv6 message without
+    // an outer IPv6 header, but some configurations include it.
+    let outer_header = if buf[0] >> 4 == 6 {
+        if len < 40 {
+            return None;
+        }
+        40usize
+    } else {
+        0usize
+    };
+    let quoted_start = outer_header + 8;
+    if len < quoted_start + 48 {
+        return None;
+    }
+    let icmp_type = buf[outer_header];
+    let icmp_code = buf[outer_header + 1];
+    if icmp_type != 1 && icmp_type != 3 {
+        return None;
+    }
+    if buf[quoted_start] >> 4 != 6 || buf[quoted_start + 6] != 17 {
+        return None;
+    }
+    let quoted_dst = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[quoted_start + 24..quoted_start + 40]).ok()?);
+    let udp_start = quoted_start + 40;
+    let src_port = u16::from_be_bytes([buf[udp_start], buf[udp_start + 1]]);
+    let dst_port = u16::from_be_bytes([buf[udp_start + 2], buf[udp_start + 3]]);
+    let payload = if len >= udp_start + 16 {
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&buf[udp_start + 8..udp_start + 16]);
+        Some(value)
+    } else {
+        None
+    };
+    Some(IcmpReply {
+        icmp_type,
+        icmp_code,
+        src_port,
+        dst_port,
+        quoted_dst: IpAddr::V6(quoted_dst),
         payload,
     })
 }

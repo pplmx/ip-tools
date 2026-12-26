@@ -47,8 +47,8 @@ pub(super) async fn run_route(sub_m: &ArgMatches, style: Style) -> ExitCode {
             Ok(addrs) => addrs,
             Err(err) => return report_route_error(json, csv, &reported_target, count, &err),
         };
-    let Some(&dest_ip) = addresses.iter().find(|a| a.is_ipv4()) else {
-        let error = format!("route diagnostics need an IPv4 address for {}", target.host);
+    let Some(&dest_ip) = addresses.iter().find(|a| a.is_ipv4()).or_else(|| addresses.first()) else {
+        let error = format!("route diagnostics need an IPv4 or IPv6 address for {}", target.host);
         return report_route_error(json, csv, &reported_target, count, &error);
     };
 

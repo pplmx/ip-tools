@@ -1,6 +1,7 @@
 use super::{
-    ICMP_RECV_BUFFER, ICMP_SOCKET_TYPE, IcmpReply, RouteHop, aggregate_runs, decode_icmp_source, icmp_reply_matches,
-    is_terminal_icmp_reply, next_probe_payload, parse_icmp_reply, probe_destination_port,
+    ICMP_RECV_BUFFER, ICMP_SOCKET_TYPE, IcmpReply, RouteHop, aggregate_runs, decode_ipv4_source, decode_ipv6_source,
+    icmp_reply_matches, is_terminal_icmp_reply, next_probe_payload, parse_icmp_reply, parse_icmpv6_reply,
+    probe_destination_port,
 };
 
 #[test]
@@ -58,7 +59,7 @@ fn parses_inner_udp_source_port() {
         (reply.icmp_type, reply.icmp_code, reply.src_port, reply.dst_port),
         (11, 0, 0x1234, 0x829a)
     );
-    assert_eq!(reply.quoted_dst, std::net::Ipv4Addr::UNSPECIFIED);
+    assert_eq!(reply.quoted_dst, std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     assert_eq!(reply.payload, None, "UDP-header-only quote has no payload");
     assert_eq!(parse_icmp_reply(&p[..20], p.len()), None, "len must not exceed buffer");
 }
@@ -70,8 +71,8 @@ fn parses_quoted_payload_and_matches_by_nonce() {
     p.extend_from_slice(&nonce);
     let reply = parse_icmp_reply(&p, p.len()).expect("valid reply");
     assert_eq!(reply.payload, Some(nonce));
-    let target = std::net::Ipv4Addr::UNSPECIFIED;
-    assert!(icmp_reply_matches(&reply, target, 0x1234, 0x829a, nonce,));
+    let target = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    assert!(icmp_reply_matches(&reply, target, 0x1234, 0x829a, nonce));
     assert!(
         !icmp_reply_matches(&reply, target, 0x1234, 0x829a, *b"other-01"),
         "a wrong nonce must never match"
@@ -81,7 +82,13 @@ fn parses_quoted_payload_and_matches_by_nonce() {
         "a wrong local port must never match"
     );
     assert!(
-        !icmp_reply_matches(&reply, std::net::Ipv4Addr::new(192, 0, 2, 7), 0x1234, 0x829a, nonce),
+        !icmp_reply_matches(
+            &reply,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)),
+            0x1234,
+            0x829a,
+            nonce
+        ),
         "a mismatched quoted destination must never match"
     );
     let minimal = build_icmp_time_exceeded(0x1234);
@@ -94,9 +101,10 @@ fn parses_quoted_payload_and_matches_by_nonce() {
 
 #[test]
 fn terminal_icmp_requires_destination_or_port_unreachable() {
-    let target = std::net::Ipv4Addr::new(192, 0, 2, 9);
+    let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 9));
+    let v6 = std::net::IpAddr::V6("2001:db8::9".parse().unwrap());
     let router: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-    let reply = |icmp_type, icmp_code| IcmpReply {
+    let reply = |target, icmp_type, icmp_code| IcmpReply {
         icmp_type,
         icmp_code,
         src_port: 1,
@@ -104,28 +112,45 @@ fn terminal_icmp_requires_destination_or_port_unreachable() {
         quoted_dst: target,
         payload: None,
     };
-    assert!(is_terminal_icmp_reply(&reply(3, 3), router, target));
-    assert!(!is_terminal_icmp_reply(&reply(3, 4), router, target));
-    assert!(!is_terminal_icmp_reply(&reply(3, 9), router, target));
-    assert!(!is_terminal_icmp_reply(&reply(11, 0), router, target));
-    assert!(is_terminal_icmp_reply(&reply(3, 4), target.into(), target));
-    assert!(is_terminal_icmp_reply(&reply(11, 0), target.into(), target));
+    assert!(is_terminal_icmp_reply(&reply(v4, 3, 3), router, v4));
+    assert!(!is_terminal_icmp_reply(&reply(v4, 3, 4), router, v4));
+    assert!(!is_terminal_icmp_reply(&reply(v4, 3, 9), router, v4));
+    assert!(!is_terminal_icmp_reply(&reply(v4, 11, 0), router, v4));
+    assert!(is_terminal_icmp_reply(&reply(v4, 3, 4), v4, v4));
+    assert!(is_terminal_icmp_reply(&reply(v4, 11, 0), v4, v4));
+
+    assert!(is_terminal_icmp_reply(&reply(v6, 1, 4), router, v6));
+    assert!(!is_terminal_icmp_reply(&reply(v6, 1, 3), router, v6));
+    assert!(!is_terminal_icmp_reply(&reply(v6, 3, 0), router, v6));
+    assert!(is_terminal_icmp_reply(&reply(v6, 1, 4), v6, v6));
+    assert!(is_terminal_icmp_reply(&reply(v6, 3, 0), v6, v6));
 }
 
 #[test]
 fn source_address_validation_rejects_bad_family_and_short_length() {
-    // SAFETY: `sockaddr_in` is plain-old-data and valid when zero-initialized.
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    addr.sin_family = libc::AF_INET as libc::sa_family_t;
-    addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::new(192, 0, 2, 5)).to_be();
-    let full = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: both sockaddr structs are plain-old-data and valid when zero-initialized.
+    let mut addr4: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    addr4.sin_family = libc::AF_INET as libc::sa_family_t;
+    addr4.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::new(192, 0, 2, 5)).to_be();
+    let full4 = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
     assert_eq!(
-        decode_icmp_source(&addr, full),
+        decode_ipv4_source(&addr4, full4),
         Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 5)))
     );
-    assert_eq!(decode_icmp_source(&addr, full - 1), None);
-    addr.sin_family = libc::AF_INET6 as libc::sa_family_t;
-    assert_eq!(decode_icmp_source(&addr, full), None);
+    assert_eq!(decode_ipv4_source(&addr4, full4 - 1), None);
+    addr4.sin_family = libc::AF_INET6 as libc::sa_family_t;
+    assert_eq!(decode_ipv4_source(&addr4, full4), None);
+
+    // SAFETY: `sockaddr_in6` is plain-old-data and valid when zero-initialized.
+    let mut addr6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    addr6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    let ipv6: std::net::Ipv6Addr = "2001:db8::5".parse().unwrap();
+    addr6.sin6_addr.s6_addr = ipv6.octets();
+    let full6 = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    assert_eq!(decode_ipv6_source(&addr6, full6), Some(std::net::IpAddr::V6(ipv6)));
+    assert_eq!(decode_ipv6_source(&addr6, full6 - 1), None);
+    addr6.sin6_family = libc::AF_INET as libc::sa_family_t;
+    assert_eq!(decode_ipv6_source(&addr6, full6), None);
 }
 
 #[test]
@@ -191,6 +216,72 @@ fn rejects_short_buffers() {
     assert_eq!(parse_icmp_reply(&[0u8; 8], 8), None);
 }
 
+fn build_icmpv6_time_exceeded(inner_udp_src: u16, dst: std::net::Ipv6Addr) -> Vec<u8> {
+    let mut packet = vec![3, 0, 0, 0, 0, 0, 0, 0]; // ICMPv6 time exceeded
+    packet.extend_from_slice(&[0x60, 0, 0, 0, 0, 16, 17, 64]);
+    packet.extend_from_slice(&[0u8; 16]); // quoted source address
+    packet.extend_from_slice(&dst.octets()); // quoted destination address
+    packet.extend_from_slice(&inner_udp_src.to_be_bytes());
+    packet.extend_from_slice(&[0x82, 0x9a, 0, 16, 0, 0]);
+    packet
+}
+
+#[test]
+fn parses_icmpv6_quotes_with_and_without_outer_header() {
+    let target: std::net::IpAddr = "2001:db8::9".parse().unwrap();
+    let mut packet = build_icmpv6_time_exceeded(0x1234, "2001:db8::9".parse().unwrap());
+    let nonce = *b"nonce-v6";
+    packet.extend_from_slice(&nonce);
+    let reply = parse_icmpv6_reply(&packet, packet.len()).expect("valid ICMPv6 reply");
+    assert_eq!(
+        (reply.icmp_type, reply.icmp_code, reply.src_port, reply.dst_port),
+        (3, 0, 0x1234, 0x829a)
+    );
+    assert_eq!(reply.quoted_dst, target);
+    assert_eq!(reply.payload, Some(nonce));
+    assert!(icmp_reply_matches(&reply, target, 0x1234, 0x829a, nonce));
+    assert!(!icmp_reply_matches(
+        &reply,
+        "2001:db8::10".parse().unwrap(),
+        0x1234,
+        0x829a,
+        nonce
+    ));
+    assert!(!icmp_reply_matches(&reply, target, 0x1234, 0x829a, *b"other-v6"));
+
+    let minimal = build_icmpv6_time_exceeded(0x1234, "2001:db8::9".parse().unwrap());
+    let no_payload = parse_icmpv6_reply(&minimal, minimal.len()).expect("header-only quote");
+    assert!(no_payload.payload.is_none());
+    assert!(icmp_reply_matches(&no_payload, target, 0x1234, 0x829a, nonce));
+
+    let mut with_outer = vec![0u8; 40];
+    with_outer[0] = 0x60;
+    with_outer.extend_from_slice(&packet);
+    let wrapped = parse_icmpv6_reply(&with_outer, with_outer.len()).expect("outer IPv6 header");
+    assert_eq!(wrapped.quoted_dst, target);
+    assert_eq!(wrapped.payload, Some(nonce));
+}
+
+#[test]
+fn rejects_malformed_icmpv6_quotes() {
+    let target = "2001:db8::9".parse().unwrap();
+    let base = build_icmpv6_time_exceeded(0x1234, target);
+    assert_eq!(parse_icmpv6_reply(&base[..8], 8), None);
+    assert_eq!(parse_icmpv6_reply(&base[..40], 40), None);
+
+    let mut not_udp = base.clone();
+    not_udp[8 + 6] = 6; // quoted IPv6 next header is TCP
+    assert_eq!(parse_icmpv6_reply(&not_udp, not_udp.len()), None);
+
+    let mut not_ipv6 = base.clone();
+    not_ipv6[8] = 0x40; // quoted version 4
+    assert_eq!(parse_icmpv6_reply(&not_ipv6, not_ipv6.len()), None);
+
+    let mut echo = base;
+    echo[0] = 128; // ICMPv6 echo request is not an error reply
+    assert_eq!(parse_icmpv6_reply(&echo, echo.len()), None);
+}
+
 #[test]
 fn rejects_zero_header_lengths() {
     let mut outer = build_icmp_time_exceeded(0x1234);
@@ -217,5 +308,7 @@ fn parse_icmp_reply_survives_arbitrary_fuzz_inputs() {
         let reported = if len == 0 { 0 } else { (next() as usize) % (len + 8) };
         let _ = parse_icmp_reply(&bytes, reported);
         let _ = parse_icmp_reply(&bytes, len);
+        let _ = parse_icmpv6_reply(&bytes, reported);
+        let _ = parse_icmpv6_reply(&bytes, len);
     }
 }

@@ -31,7 +31,7 @@ flags.
 | `tcp`, `tls`             | Connect and handshake probes                    |
 | `http`, `http2`, `http3` | HTTP/1.1 (incl. `--plain`), HTTP/2, HTTP/3/QUIC |
 | `probe`                  | Repeated probes with latency/status statistics  |
-| `route`                  | Linux traceroute and path stability             |
+| `route`                  | Linux IPv4/IPv6 traceroute and path stability   |
 | `get`, `list`            | Local IP and interfaces                         |
 | `completions`            | Shell completions                               |
 
@@ -155,8 +155,10 @@ ip-x route example.com --count 5
   failures. When a captured body snippet is capped (`body_capped` or larger
   than 1 KiB), a missing `--expect-contains` needle is annotated as possibly
   lying beyond the snippet.
-- `route` is Linux/IPv4 only (target port ignored) and resolves the target via
-  the system resolver (it does not accept `--server`/`--doh`/`--dot`). Lost hops
+- `route` is Linux-only, supports IPv4 and IPv6 targets, and requires
+  root/CAP_NET_RAW for raw ICMP/ICMPv6 sockets (target port ignored). It resolves
+  the target via the system resolver (it does not accept
+  `--server`/`--doh`/`--dot`). Lost hops
   are recorded; `--strict` requires no lost hop in any run and a reply from the
   destination address in every run; JSON `reached` is true only when every run
   reached the destination alongside the normalized target host. A silent hop
