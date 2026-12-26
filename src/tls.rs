@@ -563,11 +563,54 @@ const fn cipher_name(cs: rustls::CipherSuite) -> &'static str {
     }
 }
 
+fn signature_algorithm_name(oid: &str) -> String {
+    match oid {
+        "1.2.840.113549.1.1.5" => "sha1WithRSAEncryption",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.113549.1.1.11" => "sha256WithRSAEncryption",
+        "1.2.840.113549.1.1.12" => "sha384WithRSAEncryption",
+        "1.2.840.113549.1.1.13" => "sha512WithRSAEncryption",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        _ => oid,
+    }
+    .to_string()
+}
+
+fn public_key_algorithm_name(oid: &str) -> String {
+    match oid {
+        "1.2.840.113549.1.1.1" => "RSA",
+        "1.2.840.10045.2.1" => "ECDSA",
+        "1.2.840.10040.4.1" => "DSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        _ => oid,
+    }
+    .to_string()
+}
+
 pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option<CertificateSummary> {
     use x509_parser::prelude::*;
     let (_, cert) = parse_x509_certificate(der.as_ref()).ok()?;
     let subject = escape_control_chars(&cert.subject().to_string());
     let issuer = escape_control_chars(&cert.issuer().to_string());
+    let signature_algorithm = signature_algorithm_name(&cert.signature_algorithm.algorithm.to_id_string());
+    let key_oid = cert.public_key().algorithm.algorithm.to_id_string();
+    let public_key_algorithm = public_key_algorithm_name(&key_oid);
+    let public_key_bits = cert
+        .public_key()
+        .parsed()
+        .ok()
+        .map(|key| key.key_size())
+        .filter(|&bits| bits > 0)
+        .or(match key_oid.as_str() {
+            "1.3.101.112" => Some(256),
+            "1.3.101.113" => Some(456),
+            _ => None,
+        });
     let mut sans = Vec::new();
     let mut ip_sans = Vec::new();
     if let Some(san) = cert.subject_alternative_name().ok().flatten() {
@@ -585,6 +628,10 @@ pub(crate) fn cert_summary(der: &rustls_pki_types::CertificateDer<'_>) -> Option
     Some(CertificateSummary {
         subject,
         issuer,
+        serial_number: Some(cert.raw_serial_as_string()),
+        signature_algorithm: Some(signature_algorithm),
+        public_key_algorithm: Some(public_key_algorithm),
+        public_key_bits,
         not_before_utc: format_utc(cert.validity().not_before.timestamp()),
         not_after_utc: format_utc(cert.validity().not_after.timestamp()),
         sans,

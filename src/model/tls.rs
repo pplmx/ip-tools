@@ -9,6 +9,14 @@ pub struct CertificateSummary {
     pub subject: String,
     /// Raw issuer (DN).
     pub issuer: String,
+    /// Certificate serial number in colon-separated hex form.
+    pub serial_number: Option<String>,
+    /// Signature algorithm name or OID when not recognized.
+    pub signature_algorithm: Option<String>,
+    /// Subject public key algorithm name or OID when not recognized.
+    pub public_key_algorithm: Option<String>,
+    /// Subject public key size in bits when known.
+    pub public_key_bits: Option<usize>,
     /// `notBefore` as an RFC 3339 UTC timestamp, when available.
     pub not_before_utc: Option<String>,
     /// `notAfter` as an RFC 3339 UTC timestamp, when available.

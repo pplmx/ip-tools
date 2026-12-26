@@ -110,6 +110,10 @@ mod tests {
                 not_after_utc: Some("2027-01-01T00:00:00Z".into()),
                 sans: vec!["example.com".into()],
                 ip_sans: Vec::new(),
+                serial_number: None,
+                signature_algorithm: None,
+                public_key_algorithm: None,
+                public_key_bits: None,
             }),
             latency_ms: success.then_some(7),
             failure: (!success).then(|| ProbeError {

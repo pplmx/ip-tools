@@ -109,6 +109,41 @@ fn certificate_san_extraction_only_keeps_dns_and_ip_names() {
 }
 
 #[test]
+fn certificate_algorithm_names_cover_common_and_unknown_oids() {
+    assert_eq!(
+        signature_algorithm_name("1.2.840.113549.1.1.11"),
+        "sha256WithRSAEncryption"
+    );
+    assert_eq!(signature_algorithm_name("1.2.840.10045.4.3.4"), "ecdsa-with-SHA512");
+    assert_eq!(signature_algorithm_name("1.3.101.112"), "Ed25519");
+    assert_eq!(signature_algorithm_name("1.2.3.4"), "1.2.3.4");
+    assert_eq!(public_key_algorithm_name("1.2.840.113549.1.1.1"), "RSA");
+    assert_eq!(public_key_algorithm_name("1.2.840.10045.2.1"), "ECDSA");
+    assert_eq!(public_key_algorithm_name("1.3.101.112"), "Ed25519");
+    assert_eq!(public_key_algorithm_name("1.2.3.4"), "1.2.3.4");
+}
+
+#[cfg(feature = "test-server")]
+#[test]
+fn cert_summary_extracts_serial_signature_and_key_metadata() {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("generate certificate");
+    let der = rustls_pki_types::CertificateDer::from(certified.cert.der().to_vec());
+    let summary = cert_summary(&der).expect("parse generated certificate");
+    assert!(
+        summary.serial_number.as_deref().is_some_and(|s| !s.is_empty()),
+        "serial number missing: {summary:?}"
+    );
+    assert_eq!(summary.signature_algorithm.as_deref(), Some("ecdsa-with-SHA384"));
+    assert_eq!(summary.public_key_algorithm.as_deref(), Some("ECDSA"));
+    assert_eq!(summary.public_key_bits, Some(384));
+    let json = serde_json::to_value(&summary).expect("serialize certificate summary");
+    assert_eq!(json["signature_algorithm"], "ecdsa-with-SHA384");
+    assert_eq!(json["public_key_algorithm"], "ECDSA");
+    assert_eq!(json["public_key_bits"], 384);
+    assert!(json["serial_number"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
 fn default_verifier_and_insecure_configs_are_cached() {
     let (Some(a), Some(b)) = (default_server_verifier(), default_server_verifier()) else {
         panic!("system trust store must build a verifier in this environment");

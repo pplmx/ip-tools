@@ -106,11 +106,25 @@ pub fn render_cert(style: Style, cert: &CertificateSummary) -> String {
             .filter(|&days| days > 0 || (days == 0 && !rfc3339_is_in_past(not_before)))
             .map_or_else(String::new, |_| style.fail(" (not yet valid)"))
     });
+    let serial = cert.serial_number.as_deref().map_or_else(String::new, |serial| {
+        format!("; serial {}", escape_control_chars(serial))
+    });
+    let key = match (&cert.public_key_algorithm, cert.public_key_bits) {
+        (Some(algorithm), Some(bits)) => format!("; key {} {bits}-bit", escape_control_chars(algorithm)),
+        (Some(algorithm), None) => format!("; key {}", escape_control_chars(algorithm)),
+        (None, _) => String::new(),
+    };
+    let signature = cert
+        .signature_algorithm
+        .as_deref()
+        .map_or_else(String::new, |algorithm| {
+            format!("; sig {}", escape_control_chars(algorithm))
+        });
     let sans = if cert.sans.is_empty() {
         String::new()
     } else {
         let sans: Vec<String> = cert.sans.iter().map(|s| escape_control_chars(s)).collect();
         format!("; sans: {}", sans.join(", "))
     };
-    format!("{subject} issued by {issuer}{valid}{lifetime}{not_yet_valid}{sans}")
+    format!("{subject} issued by {issuer}{valid}{lifetime}{not_yet_valid}{serial}{key}{signature}{sans}")
 }

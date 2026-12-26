@@ -263,6 +263,10 @@ fn colored_marks_route_losses_expiry_and_cert_coverage() {
         not_after_utc: Some(days_out_rfc3339(-3)),
         sans: Vec::new(),
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     assert!(render_cert(colored, &expired).contains("\x1b[31m (expired)\x1b[0m"));
     let near = CertificateSummary {
@@ -285,6 +289,10 @@ fn colored_marks_route_losses_expiry_and_cert_coverage() {
             not_after_utc: None,
             sans: vec!["example.com".into()],
             ip_sans: Vec::new(),
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         }),
         latency_ms: Some(1),
         failure: None,
@@ -302,6 +310,10 @@ fn render_cert_escapes_server_controlled_control_characters() {
         not_after_utc: None,
         sans: vec!["ok.example\x1b[0m".into()],
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     let out = render_cert(Style::plain(), &cert);
     assert!(!out.contains('\x1b'), "raw ESC must not reach the terminal: {out:?}");

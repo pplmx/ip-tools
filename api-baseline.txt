@@ -250,7 +250,11 @@ pub ip_x::model::tls::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string
 pub ip_x::model::tls::CertificateSummary::issuer: alloc::string::String
 pub ip_x::model::tls::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::public_key_algorithm: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::public_key_bits: core::option::Option<usize>
 pub ip_x::model::tls::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::serial_number: core::option::Option<alloc::string::String>
+pub ip_x::model::tls::CertificateSummary::signature_algorithm: core::option::Option<alloc::string::String>
 pub ip_x::model::tls::CertificateSummary::subject: alloc::string::String
 impl ip_x::model::tls::CertificateSummary
 pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool
@@ -381,7 +385,11 @@ pub ip_x::model::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string::Str
 pub ip_x::model::CertificateSummary::issuer: alloc::string::String
 pub ip_x::model::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::model::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::model::CertificateSummary::public_key_algorithm: core::option::Option<alloc::string::String>
+pub ip_x::model::CertificateSummary::public_key_bits: core::option::Option<usize>
 pub ip_x::model::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::model::CertificateSummary::serial_number: core::option::Option<alloc::string::String>
+pub ip_x::model::CertificateSummary::signature_algorithm: core::option::Option<alloc::string::String>
 pub ip_x::model::CertificateSummary::subject: alloc::string::String
 impl ip_x::model::tls::CertificateSummary
 pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool
@@ -721,7 +729,11 @@ pub ip_x::CertificateSummary::ip_sans: alloc::vec::Vec<alloc::string::String>
 pub ip_x::CertificateSummary::issuer: alloc::string::String
 pub ip_x::CertificateSummary::not_after_utc: core::option::Option<alloc::string::String>
 pub ip_x::CertificateSummary::not_before_utc: core::option::Option<alloc::string::String>
+pub ip_x::CertificateSummary::public_key_algorithm: core::option::Option<alloc::string::String>
+pub ip_x::CertificateSummary::public_key_bits: core::option::Option<usize>
 pub ip_x::CertificateSummary::sans: alloc::vec::Vec<alloc::string::String>
+pub ip_x::CertificateSummary::serial_number: core::option::Option<alloc::string::String>
+pub ip_x::CertificateSummary::signature_algorithm: core::option::Option<alloc::string::String>
 pub ip_x::CertificateSummary::subject: alloc::string::String
 impl ip_x::model::tls::CertificateSummary
 pub fn ip_x::model::tls::CertificateSummary::covers_hostname(&self, &str) -> bool

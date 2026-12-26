@@ -308,6 +308,34 @@ fn days_until_measures_expiry_relative_to_today() {
 }
 
 #[test]
+fn render_cert_shows_serial_key_and_signature_metadata() {
+    let cert = CertificateSummary {
+        subject: "CN=example.com".into(),
+        issuer: "CN=CA".into(),
+        serial_number: Some("01:ab:cd".into()),
+        signature_algorithm: Some("ecdsa-with-SHA384".into()),
+        public_key_algorithm: Some("ECDSA".into()),
+        public_key_bits: Some(384),
+        not_before_utc: None,
+        not_after_utc: None,
+        sans: Vec::new(),
+        ip_sans: Vec::new(),
+    };
+    let out = render_cert(Style::plain(), &cert);
+    assert_eq!(
+        out,
+        "CN=example.com issued by CN=CA; serial 01:ab:cd; key ECDSA 384-bit; sig ecdsa-with-SHA384"
+    );
+    let escaped = CertificateSummary {
+        serial_number: Some("01\u{1b}[31m".into()),
+        ..cert
+    };
+    let out = render_cert(Style::plain(), &escaped);
+    assert!(!out.contains('\u{1b}'), "serial must be escaped: {out:?}");
+    assert!(out.contains("01\\x1b[31m"), "{out}");
+}
+
+#[test]
 fn render_cert_annotates_expiry_lifetime() {
     let cert = |days: i64| CertificateSummary {
         subject: "CN=x".into(),
@@ -316,6 +344,10 @@ fn render_cert_annotates_expiry_lifetime() {
         not_after_utc: Some(days_out_rfc3339(days)),
         sans: Vec::new(),
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     let far = render_cert(Style::plain(), &cert(400));
     assert!(!far.contains("expires in"), "far expiry has no annotation: {far}");
@@ -333,6 +365,10 @@ fn render_cert_annotates_expiry_lifetime() {
         not_after_utc: None,
         sans: Vec::new(),
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     let future = render_cert(Style::plain(), &not_yet_valid);
     assert!(
@@ -360,6 +396,10 @@ fn render_cert_reads_a_passed_same_day_expiry_as_expired() {
         not_after_utc: Some(rfc3339_relative(-3600)),
         sans: Vec::new(),
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     let plain = render_cert(Style::plain(), &cert);
     assert!(
@@ -383,6 +423,10 @@ fn render_cert_shows_subject_alternative_names() {
         not_after_utc: None,
         sans: vec!["example.com".into(), "127.0.0.1".into()],
         ip_sans: vec!["127.0.0.1".into()],
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     let out = render_cert(Style::plain(), &with_sans);
     assert!(
@@ -397,6 +441,10 @@ fn render_cert_shows_subject_alternative_names() {
         not_after_utc: None,
         sans: Vec::new(),
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     assert_eq!(render_cert(Style::plain(), &none), "CN=x issued by CN=y");
 }
@@ -410,6 +458,10 @@ fn certificate_summary_coverage_keeps_san_types_distinct() {
         not_after_utc: None,
         sans: vec!["127.0.0.1".into(), "example.com".into()],
         ip_sans: Vec::new(),
+        serial_number: None,
+        signature_algorithm: None,
+        public_key_algorithm: None,
+        public_key_bits: None,
     };
     assert!(
         !summary.covers_hostname("127.0.0.1"),
@@ -437,6 +489,10 @@ fn render_tls_failure_keeps_captured_certificate_evidence() {
             not_after_utc: None,
             sans: vec!["other.example".into()],
             ip_sans: Vec::new(),
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         }),
         latency_ms: None,
         failure: Some(ProbeError {
@@ -474,6 +530,10 @@ fn render_tls_reports_cert_hostname_coverage_verdict() {
             not_after_utc: None,
             sans: vec!["example.com".into(), "127.0.0.1".into()],
             ip_sans: vec!["127.0.0.1".into()],
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         }),
         latency_ms: Some(7),
         failure: None,

@@ -124,7 +124,9 @@ ip-x route example.com --count 5
   response `body_capped: true`; HTTP/1.1 and HTTP/2 retain a failed TLS
   observation (including a captured certificate) when the failure is a
   certificate failure or a leaf certificate was captured, not for pre-connect
-  TCP or SNI errors. HTTP/1.1, HTTP/2, and HTTP/3 validate response
+  TCP or SNI errors. Certificate summaries include serial number, signature and
+  public-key algorithms, key size when known, validity dates, and SANs.
+  HTTP/1.1, HTTP/2, and HTTP/3 validate response
   `Content-Length`, reject non-zero lengths on 204/205 responses, and report
   malformed, conflicting, truncated, or overlong bodies as failures. HTTP/2
   disables push and allows one concurrent stream; HTTP/2 and HTTP/3 cap the

@@ -322,6 +322,10 @@ mod tests {
                 .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
                 .map(|s| (*s).to_string())
                 .collect(),
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         }
     }
 

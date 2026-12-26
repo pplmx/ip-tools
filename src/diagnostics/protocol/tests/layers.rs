@@ -697,6 +697,10 @@ fn tls_layer_recognizes_failed_certificate_embedded_in_http_observation() {
             not_after_utc: Some("2030-01-01T00:00:00Z".into()),
             sans: vec!["example.com".into()],
             ip_sans: Vec::new(),
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         }),
         latency_ms: None,
         failure: Some(ProbeError {

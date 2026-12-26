@@ -65,6 +65,10 @@ fn render_tls_covers_success_and_failure() {
             not_after_utc: None,
             sans: Vec::new(),
             ip_sans: Vec::new(),
+            serial_number: None,
+            signature_algorithm: None,
+            public_key_algorithm: None,
+            public_key_bits: None,
         },
     );
     assert_eq!(no_validity, "CN=x issued by CN=y");
